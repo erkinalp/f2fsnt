@@ -1,23 +1,133 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! `f2fsnt` — inspect F2FS volumes.
+//! `f2fsnt` — inspect and audit F2FS volumes.
 //!
-//! Subcommands are added as the corresponding core functionality lands.
+//! The commands themselves live in the library so they can be tested without
+//! spawning a process; this file only parses arguments and maps results onto exit
+//! statuses.
+//!
+//! Exit status: `0` success, `1` a command failed or the audit found problems, `2`
+//! usage.
 
 #![deny(missing_docs)]
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("version") | Some("--version") | Some("-V") => {
-            println!("f2fsnt {}", env!("CARGO_PKG_VERSION"));
-        }
-        Some(other) => {
-            eprintln!("f2fsnt: unknown subcommand {other:?}");
-            std::process::exit(2);
-        }
-        None => {
-            eprintln!("usage: f2fsnt <command> [args]");
-            std::process::exit(2);
+use std::io;
+use std::process::ExitCode;
+
+use f2fs_cli::CliResult;
+use f2fs_host::FileDevice;
+
+fn main() -> ExitCode {
+    match dispatch() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("f2fsnt: {e}");
+            ExitCode::from(1)
         }
     }
+}
+
+fn dispatch() -> CliResult<ExitCode> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some((cmd, rest)) = argv.split_first() else {
+        usage();
+        return Ok(ExitCode::from(2));
+    };
+    // Flags and positionals are separated rather than parsed in order: no command here
+    // takes a value that could be mistaken for a flag.
+    let flags: Vec<&str> = rest
+        .iter()
+        .filter(|a| a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let pos: Vec<&str> = rest
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let recursive = flags
+        .iter()
+        .any(|f| matches!(*f, "-R" | "-r" | "--recursive"));
+
+    // The volume is always opened read-only: every command inspects, and `extract`
+    // writes only outside the volume.
+    let device = |idx: usize| -> CliResult<FileDevice> {
+        let path = pos
+            .get(idx)
+            .ok_or_else(|| format!("{cmd}: a volume (image or device path) is required"))?;
+        Ok(FileDevice::open_read_only(path)?)
+    };
+    let path_arg = |idx: usize| -> String { pos.get(idx).copied().unwrap_or("").to_string() };
+
+    match cmd.as_str() {
+        "version" | "--version" | "-V" => {
+            println!("f2fsnt {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
+        "help" | "--help" | "-h" => {
+            usage();
+            Ok(ExitCode::SUCCESS)
+        }
+        "info" => {
+            f2fs_cli::info(&device(0)?, &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "ls" => {
+            f2fs_cli::ls(&device(0)?, &path_arg(1), recursive, &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "cat" => {
+            f2fs_cli::cat(&device(0)?, &path_arg(1), &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "stat" => {
+            f2fs_cli::stat(&device(0)?, &path_arg(1), &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "xattr" => {
+            f2fs_cli::xattr(&device(0)?, &path_arg(1), &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        // `fsck` is accepted as an alias because that is the word a user reaches for,
+        // but this is a read-only audit: it reports and never repairs.
+        "check" | "fsck" => {
+            let problems = f2fs_cli::check(&device(0)?, &mut io::stdout())?;
+            Ok(if problems == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        "extract" => {
+            let dest = pos
+                .get(2)
+                .ok_or_else(|| String::from("extract: a destination directory is required"))?;
+            let written =
+                f2fs_cli::extract(&device(0)?, &path_arg(1), std::path::Path::new(dest))?;
+            println!("extracted {written} file(s) to {dest}");
+            Ok(ExitCode::SUCCESS)
+        }
+        other => {
+            eprintln!("f2fsnt: unknown command {other:?}\n");
+            usage();
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+fn usage() {
+    println!(
+        "usage: f2fsnt <command> <volume> [args]\n\
+         \n\
+         commands:\n\
+         \x20 info    <volume>              superblock, layout and checkpoint summary\n\
+         \x20 ls  [-R] <volume> [path]      list a directory, recursively with -R\n\
+         \x20 cat     <volume> <path>       write a file's content to stdout\n\
+         \x20 stat    <volume> <path>       one inode in detail\n\
+         \x20 xattr   <volume> <path>       list extended attributes\n\
+         \x20 check   <volume>              read-only consistency audit\n\
+         \x20 extract <volume> <path> <dir>  copy a file or tree out of the volume\n\
+         \x20 version\n\
+         \n\
+         A <volume> is an image file or a device path; it is always opened read-only."
+    );
 }

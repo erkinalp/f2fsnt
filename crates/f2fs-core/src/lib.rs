@@ -24,6 +24,26 @@
 //! a port of that specification: the on-disk layout, the checksum, the
 //! directory hash and the block-mapping algorithm are implemented to match
 //! `fs/f2fs/` and `f2fs-tools` byte for byte.  See `NOTICE`.
+//!
+//! # The reuse seam
+//!
+//! A **second, differently-architected NT-compatible target is expected**, so the
+//! boundary matters more than any one host.  Everything host-specific is behind one
+//! trait:
+//!
+//! * [`BlockDevice`] — `block_count`, `read_block`, and optionally `write_block`,
+//!   `is_writable`, `flush`, `read_blocks`.  That is the whole contract: a kernel
+//!   driver, a user-mode server, a Windows device handle or a file on Linux is a
+//!   `BlockDevice` and nothing else.
+//! * The **policy API** — [`probe_volume`], [`resolve_nt_path`],
+//!   [`nt_attributes`], [`volume_flags`] — is platform-neutral *logic*, decided here
+//!   so it can be tested against real images on any host.
+//!
+//! NT-specific *concepts* live only in [`nt`] and [`vfs`]: the `STATUS_*` names,
+//! `FILE_ATTRIBUTE_*`, and the IRP codes.  Nothing in the format code knows what
+//! Windows is, this crate has **no dependencies at all**, and it is `no_std` apart
+//! from `alloc`.  A new host implements `BlockDevice` and calls the same functions;
+//! it must not need to change anything below it.
 
 #![no_std]
 #![forbid(unsafe_code)]
