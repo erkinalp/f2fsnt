@@ -75,6 +75,14 @@ pub enum Query {
     EndOfFile,
     /// `FileNameInformation`, whose buffer may hold part of the name.
     Name,
+    /// `FileFsSizeInformation`, whose units are the volume's rather than bytes.
+    FsSize,
+    /// `FileFsVolumeInformation`.
+    FsVolume,
+    /// `FileFsAttributeInformation`.
+    FsAttribute,
+    /// `FileFsDeviceInformation`.
+    FsDevice,
 }
 
 /// Everything a query about one file can need.
@@ -114,7 +122,90 @@ pub const fn size_of_query(query: Query) -> usize {
         Query::Position | Query::EndOfFile => 8,
         // The fixed part of the name class; the name itself is the variable part.
         Query::Name => 4,
+        // Volume classes are served by `serve_volume`, and their fixed parts are here for a
+        // caller sizing a retry.  The label and the file-system name are variable.
+        Query::FsSize => 24,
+        Query::FsDevice => 8,
+        Query::FsVolume => 18,
+        Query::FsAttribute => 12,
     }
+}
+
+/// Everything a query about the volume can need.
+///
+/// The values arrive rather than being read here, for the same reason [`FileFacts`] does: the
+/// arithmetic is testable on any host and the reading of a superblock is not this module's job.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VolumeFacts {
+    /// `VolumeCreationTime`.
+    pub creation_time: i64,
+    /// `VolumeSerialNumber`, which the mount manager gives out and an FSD carries in its VPB.
+    pub serial: u32,
+    /// The label, from the superblock's volume name.
+    pub label: Vec<u16>,
+    /// The file-system name, which is `F2FS`.
+    pub file_system_name: Vec<u16>,
+    /// `FileSystemAttributes`.
+    pub attributes: u32,
+    /// `MaximumComponentNameLength`.
+    pub component_name_limit: u32,
+    /// The allocation unit is a 4096-byte block: `bytes_per_sector * sectors_per_unit`.
+    pub total_units: u64,
+    /// Units not in use, from the SIT's free segments.
+    pub available_units: u64,
+    /// `SectorsPerAllocationUnit`.
+    pub sectors_per_unit: u32,
+    /// `BytesPerSector`.
+    pub bytes_per_sector: u32,
+    /// `DeviceType`.
+    pub device_type: u32,
+    /// `Characteristics`.
+    pub characteristics: u32,
+}
+
+/// Serves one volume query into `buffer`.
+///
+/// Every volume class is treated as **all or nothing**, including the two whose label and name
+/// are variable: a caller that receives half a volume label cannot tell how much of it it has,
+/// and NT's own protocol for these classes is to report the size needed.  That is a decision,
+/// stated here because the alternative -- truncating the label the way a file name is truncated
+/// -- would be defensible and would disagree with what a caller expects.
+#[must_use]
+pub fn serve_volume(query: Query, facts: &VolumeFacts, buffer: &mut [u8]) -> Served {
+    use crate::info::{FsAttributeInformation, FsDeviceInformation, FsSizeInformation, FsVolumeInformation};
+    let bytes: Vec<u8> = match query {
+        Query::FsSize => FsSizeInformation {
+            total_allocation_units: facts.total_units as i64,
+            available_allocation_units: facts.available_units as i64,
+            sectors_per_allocation_unit: facts.sectors_per_unit,
+            bytes_per_sector: facts.bytes_per_sector,
+        }
+        .encode(),
+        Query::FsVolume => FsVolumeInformation {
+            volume_creation_time: facts.creation_time,
+            volume_serial_number: facts.serial,
+            supports_objects: 0,
+            volume_label: facts.label.clone(),
+        }
+        .encode(),
+        Query::FsAttribute => FsAttributeInformation {
+            file_system_attributes: facts.attributes,
+            maximum_component_name_length: facts.component_name_limit,
+            file_system_name: facts.file_system_name.clone(),
+        }
+        .encode(),
+        Query::FsDevice => FsDeviceInformation {
+            device_type: facts.device_type,
+            characteristics: facts.characteristics,
+        }
+        .encode(),
+        _ => return Served::needs(0),
+    };
+    if buffer.len() < bytes.len() {
+        return Served::needs(bytes.len());
+    }
+    buffer[..bytes.len()].copy_from_slice(&bytes);
+    Served::wrote(bytes.len())
 }
 
 /// Serves one fixed-size query into `buffer`.
@@ -144,6 +235,11 @@ pub fn serve(query: Query, facts: &FileFacts, buffer: &mut [u8]) -> Served {
         Query::Position => PositionInformation { current_byte_offset: facts.position }.encode(),
         Query::EndOfFile => EndOfFileInformation { end_of_file: facts.standard.end_of_file }.encode(),
         Query::Name => crate::info::NameInformation { file_name: Vec::new() }.encode(),
+        // A volume class belongs to `serve_volume`.  This function refuses it rather than
+        // answering something of the wrong shape, and the two functions are exact inverses.
+        Query::FsSize | Query::FsVolume | Query::FsAttribute | Query::FsDevice => {
+            return Served::needs(0);
+        }
     };
     if buffer.len() < bytes.len() {
         // All or nothing: the caller is told the size to retry with, and its buffer is left
@@ -342,4 +438,69 @@ mod tests {
         assert_eq!(served.information, 4 + name.len() * 2, "the size a full name needs");
         assert!(tiny.iter().all(|b| *b == 0xAA));
     }
+    /// The volume classes, including the two whose label and name are variable.
+    #[test]
+    fn the_volume_classes_are_all_or_nothing() {
+        let facts = VolumeFacts {
+            creation_time: 7,
+            serial: 0x1234_5678,
+            label: "f2fsnt".encode_utf16().collect(),
+            file_system_name: "F2FS".encode_utf16().collect(),
+            attributes: 0x0080_0003,
+            component_name_limit: 255,
+            total_units: 65536,
+            available_units: 40000,
+            sectors_per_unit: 8,
+            bytes_per_sector: 512,
+            // A disk device type, chosen by the caller rather than read from a header.
+            device_type: 7,
+            characteristics: 0,
+        };
+        // The size class: 24 bytes, and the units are the volume's.
+        assert_eq!(size_of_query(Query::FsSize), 24);
+        let mut buffer = vec![0u8; 24];
+        let served = serve_volume(Query::FsSize, &facts, &mut buffer);
+        assert_eq!(served.status, status::STATUS_SUCCESS);
+        assert_eq!(served.information, 24);
+        assert_eq!(&buffer[..8], &65536i64.to_le_bytes(), "TotalAllocationUnits");
+        assert_eq!(&buffer[8..16], &40000i64.to_le_bytes(), "AvailableAllocationUnits");
+        assert_eq!(&buffer[16..20], &8u32.to_le_bytes(), "SectorsPerAllocationUnit");
+        assert_eq!(&buffer[20..24], &512u32.to_le_bytes(), "BytesPerSector");
+
+        // The label class: 18 bytes plus the label, and nothing partial.
+        let want = 18 + 12;
+        assert_eq!(facts.label.len(), 6, "f2fsnt is six characters");
+        let mut roomy = vec![0u8; want];
+        let served = serve_volume(Query::FsVolume, &facts, &mut roomy);
+        assert_eq!(served.status, status::STATUS_SUCCESS);
+        assert_eq!(served.information, want);
+        assert_eq!(&roomy[12..16], &12u32.to_le_bytes(), "VolumeLabelLength is in bytes");
+        assert_eq!(&roomy[18..20], &(b'f' as u16).to_le_bytes(), "the label at 18");
+        // One byte short: the caller is told the size and gets nothing.
+        let mut short = vec![0xAAu8; want - 1];
+        let served = serve_volume(Query::FsVolume, &facts, &mut short);
+        assert_eq!(served.status, status::STATUS_BUFFER_OVERFLOW);
+        assert_eq!(served.information, want);
+        assert!(short.iter().all(|b| *b == 0xAA), "and nothing is written");
+
+        // The attribute class: 12 bytes plus the name.
+        let mut attributes = vec![0u8; 12 + 8];
+        let served = serve_volume(Query::FsAttribute, &facts, &mut attributes);
+        assert_eq!(served.information, 20);
+        assert_eq!(&attributes[..4], &0x0080_0003u32.to_le_bytes(), "FileSystemAttributes");
+        assert_eq!(&attributes[8..12], &8u32.to_le_bytes(), "FileSystemNameLength in bytes");
+        assert_eq!(&attributes[12..14], &(b'F' as u16).to_le_bytes(), "F2FS at 12");
+
+        // The device class: eight bytes, no variable part.
+        assert_eq!(size_of_query(Query::FsDevice), 8);
+        let mut device = vec![0u8; 8];
+        serve_volume(Query::FsDevice, &facts, &mut device);
+        // `DEVICE_TYPE` is the *driver's* to supply -- `FILE_DEVICE_DISK` is not in the headers
+        // available here, so this test checks that the field round-trips rather than asserting
+        // a value it cannot ground.  The driver sets it from its own knowledge of the device.
+        assert_eq!(&device[..4], &facts.device_type.to_le_bytes());
+        // And a file query is not a volume query: it is refused rather than mis-served.
+        assert_eq!(serve_volume(Query::Basic, &facts, &mut device).information, 0);
+    }
+
 }

@@ -2729,3 +2729,100 @@ fn the_directory_records_match_the_reference_directory() {
     assert_eq!(walked_count(b"."), 1, "there is exactly one `.`");
     assert_eq!(walked_count(b".."), 1, "and exactly one `..`");
 }
+
+/// The volume-information facts, built from the reference superblock and SIT.
+///
+/// Two of these are exact and worth insisting on: the label, because the fixture was formatted
+/// with `-l f2fsnt` and a wrong byte order or offset would show it, and the total allocation
+/// units, because the volume's unit is a 4096-byte block and multiplying by the image's size is
+/// an identity rather than a guess.  `AvailableAllocationUnits` can only be a bound -- free
+/// segments are whole, and a partly used one is neither free nor full.
+#[test]
+fn the_volume_facts_come_from_the_reference_superblock() {
+    let image = workspace_root().join("oracle/img/f2fs-base.img");
+    if !image.is_file() {
+        eprintln!("SKIP: build the oracle first (oracle/build-image.sh)");
+        return;
+    }
+    let dev = FileDevice::open_read_only(&image).expect("open read-only");
+    let sb = f2fs_core::superblock::Superblock::read(&dev).expect("superblock");
+    let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("checkpoint");
+    let sit = f2fs_core::sit::Sit::load(&dev, &sb.geometry, &ck).expect("sit");
+
+    // The label is UTF-16 in the superblock and zero-padded to its maximum.
+    let label: Vec<u16> = sb
+        .raw
+        .volume_name
+        .iter()
+        .copied()
+        .take_while(|u| *u != 0)
+        .collect();
+    assert_eq!(
+        String::from_utf16(&label).expect("a UTF-16 label"),
+        "f2fsnt",
+        "the fixture was formatted with that label"
+    );
+
+    let facts = f2fs_nt::serve::VolumeFacts {
+        creation_time: 0,
+        serial: 0x1234_5678,
+        label: label.clone(),
+        file_system_name: "F2FS".encode_utf16().collect(),
+        // The three claims this driver can substantiate: F2FS is case-sensitive and
+        // case-preserving, and it carries extended attributes -- which this project writes and
+        // verifies.  `FILE_NAMED_STREAMS` and `FILE_PERSISTENT_ACLS` are deliberately absent:
+        // alternate data streams are not mapped on disk and the security-descriptor handlers do
+        // not exist, and an attribute word is how an application finds that out.
+        attributes: 0x0000_0001 | 0x0000_0002 | 0x0080_0000,
+        component_name_limit: 255,
+        total_units: sb.geometry.block_count,
+        available_units: u64::from(sit.free_segment_count())
+            * u64::from(sb.geometry.blocks_per_seg),
+        sectors_per_unit: 8,
+        bytes_per_sector: 512,
+        device_type: 7,
+        characteristics: 0,
+    };
+
+    let image_bytes = std::fs::metadata(&image).expect("metadata").len();
+    assert_eq!(
+        facts.total_units * 4096,
+        image_bytes,
+        "a unit is a 4096-byte block, so the units times 4096 are the image"
+    );
+    assert!(facts.available_units > 0, "a fresh volume has free space");
+    assert!(
+        facts.available_units <= facts.total_units,
+        "free space cannot exceed the volume: {} > {}",
+        facts.available_units,
+        facts.total_units
+    );
+    assert_eq!(facts.available_units % u64::from(sb.geometry.blocks_per_seg), 0, "whole segments");
+
+    // The structures themselves.
+    let mut size = vec![0u8; 24];
+    let served = f2fs_nt::serve::serve_volume(f2fs_nt::serve::Query::FsSize, &facts, &mut size);
+    assert_eq!(served.status, 0, "STATUS_SUCCESS");
+    assert_eq!(served.information, 24);
+    assert_eq!(&size[..8], &(facts.total_units as i64).to_le_bytes(), "TotalAllocationUnits");
+    assert_eq!(&size[8..16], &(facts.available_units as i64).to_le_bytes(), "Available");
+
+    let want = 18 + label.len() * 2;
+    let mut volume = vec![0u8; want];
+    let served = f2fs_nt::serve::serve_volume(f2fs_nt::serve::Query::FsVolume, &facts, &mut volume);
+    assert_eq!(served.information, want);
+    assert_eq!(&volume[12..16], &((label.len() * 2) as u32).to_le_bytes(), "the label's bytes");
+    assert_eq!(&volume[18..20], &(b'f' as u16).to_le_bytes(), "and the label itself");
+
+    let mut attribute = vec![0u8; 12 + 8];
+    let served =
+        f2fs_nt::serve::serve_volume(f2fs_nt::serve::Query::FsAttribute, &facts, &mut attribute);
+    assert_eq!(served.information, 20);
+    assert_eq!(&attribute[12..14], &(b'F' as u16).to_le_bytes(), "F2FS");
+    // A buffer one byte short gets nothing and the size it needs.
+    let mut short = vec![0xAAu8; want - 1];
+    let served = f2fs_nt::serve::serve_volume(f2fs_nt::serve::Query::FsVolume, &facts, &mut short);
+    assert_eq!(served.status as u32, 0x8000_0005, "STATUS_BUFFER_OVERFLOW");
+    assert_eq!(served.information, want);
+    assert!(short.iter().all(|b| *b == 0xAA));
+}

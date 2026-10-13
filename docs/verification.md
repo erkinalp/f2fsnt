@@ -523,6 +523,48 @@ enlarged to hold thirteen, and two more of the same in the fixture cross-check b
 one was arithmetic I had done in my head rather than in the test.  The tests now compute what
 they assert.
 
+
+## The volume-information classes, and a refusal
+
+`f2fs-nt::serve::serve_volume` fills `FILE_FS_SIZE_INFORMATION`, `FILE_FS_VOLUME_INFORMATION`,
+`FILE_FS_ATTRIBUTE_INFORMATION` and `FILE_FS_DEVICE_INFORMATION` from a `VolumeFacts`, which the
+driver assembles.  Every volume class is treated as all or nothing, the variable label and name
+included: a caller that receives half a volume label cannot tell how much of it it has.
+
+`the_volume_facts_come_from_the_reference_superblock` builds those facts from the fixture image
+and insists on two things that are exact rather than plausible:
+
+* the **label** is `f2fsnt`, read out of the superblock's `volume_name` as UTF-16 -- the fixture
+  was formatted with `-l f2fsnt`, so a wrong offset or byte order shows;
+* `total_allocation_units * 4096` **is the image's size**, because the volume's unit is a
+  4096-byte block and `BytesPerSector * SectorsPerAllocationUnit` says so.  This is an identity,
+  not an estimate.
+
+`AvailableAllocationUnits` is only a bound -- free segments are whole, and a partly used one is
+neither free nor full -- so the test asserts the bound, the whole-segment alignment and the
+positivity rather than a number.
+
+**The attribute word is reasoned, not copied.**  `FILE_CASE_SENSITIVE_SEARCH` and
+`FILE_CASE_PRESERVED_NAMES` are F2FS's, and `FILE_SUPPORTS_EXTENDED_ATTRIBUTES` is claimed
+because this project writes and verifies xattrs.  `FILE_NAMED_STREAMS` and `FILE_PERSISTENT_ACLS`
+are **deliberately absent**: alternate data streams are not mapped on disk and the
+security-descriptor handlers do not exist.  An attribute word is how an application discovers
+what a volume can do, so claiming a capability that is not there is worse than claiming none.
+
+## What is refused, and why
+
+The handlers themselves are **not written**.  Reading `FileInformationClass` and the caller's
+buffer out of an `IRP_MJ_QUERY_INFORMATION` needs the `IRP` and `IO_STACK_LOCATION` layouts, and
+mingw's DDK headers -- `ddk/wdm.h`, `ddk/ntddk.h`, `ddk/ntifs.h` -- are not reachable from this
+environment (all three answer 404).  Hand-writing those structures from memory is refused rather
+than attempted: a wrong `IRP::UserBuffer` offset is not a wrong answer, it is memory corruption
+inside a kernel driver, and nothing here can catch it.  The verified functions are ready for the
+wiring; the wiring needs the DDK headers or a Windows host.
+
+The same reasoning applies to `DEVICE_TYPE`: `FILE_DEVICE_DISK` is not in the headers available
+here, so `VolumeFacts::device_type` is the driver's value to supply and no test asserts what it
+is.  A constant I cannot ground does not go into the code.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run
