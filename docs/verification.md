@@ -99,6 +99,8 @@ any of them would misread a real volume.
 | a missing address is legal twice over: a sparse hole, and a hashed directory's unused bucket slot | `f2fsnt check` |
 | `i_blocks` counts the direct node as well as the inode's own node | `mutate.rs::create_block_file` |
 | an emptied segment that is not a *current* segment becomes free, because fsck recomputes that count | `mutate.rs::free_block` |
+| a compacted pack's summary blocks are located **arithmetically** from the checkpoint: `start_sum_block` is `cp + cp_pack_start_sum`, and `sum_blk_addr(sbi, NR_CURSEG_NODE_TYPE, i)` is `cp + cp_pack_total_block_count - 4 + i`, with `alloc_type = SSR` giving each data cursor a whole block and `LFS` packing them flat | `format.rs::write_pack`, `mutate.rs::commit` |
+| a **current** segment's summary lives only in the checkpoint pack -- the kernel writes a segment's SSA block when the segment is *closed* -- so a writer rebuilding a pack from the SSA area must first complete those entries from the live pack | `mutate.rs::complete_current_summaries` |
 | a name belongs in the block its **hash and level** select, not in whichever block has room: level 0 covers blocks 0-1, level 1 covers each bucket's two, and a directory therefore has **legitimate holes** | `dir.rs::dir_block_index`, `mutate.rs::place_dentry` |
 
 ## Boundaries — what is *not* verified
@@ -113,31 +115,13 @@ Stated plainly, because a boundary that is not written down looks like coverage.
 * **No live mount.** `/dev/fuse`, `/dev/loop*` and root are all absent on the build
   host, so no kernel ever mounts one of these volumes. All access is through the
   crate's own `BlockDevice` and the reference tools.
-* **Writing into a volume this repository did not format still fails, and the cause is now
-  measured rather than guessed.**  `fsck.f2fs -f` on a copy of the pristine fixture reports
-  zero fixes.  Then `Writer::open` followed by `commit` -- **with no operation at all** --
-  changes exactly five blocks, all in the checkpoint area, and makes fsck act: the pack was
-  rebuilt from state the writer did not have.  Two separate faults came out of that, and
-  both were fixed and measured:
-  * `commit` left the incoming `cp_pack_total_block_count` and `ckpt_flags` in place while
-    writing the *compacted* layout.  The reference *locates* a summary block from those
-    fields (`sum_blk_addr(sbi, NR_CURSEG_NODE_TYPE, i)` is
-    `cp + cp_pack_total_block_count - 4 + i`), so its node summaries ended up where nothing
-    would look.  Every volume this repository formats is compacted, which is why it never
-    showed.  `commit` now declares the layout it writes; the node fixes went from 124 to
-    **zero**.
-  * A **current** segment's summary lives only in the checkpoint pack: the kernel writes a
-    segment's SSA block when the segment is *closed*, so on a foreign volume the SSA area
-    lacks the entries for the blocks those segments already held -- and the next pack is
-    built from the SSA area.  `commit` now completes those entries from the live pack
-    first, merging field by field (the pack supplies the holder, the SSA area keeps a
-    version this session may have carried to it).  Verified directly: after a no-op commit,
-    `SSA[segment 20]` reads `nid 28` with `ofs_in_node 971..976`, exactly what fsck asks
-    for.
-  **What is left**: 98 fixes, all `is_valid_ssa_data_blk` for segment 20 -- the WARM_DATA
-  cursor.  The SSA area for it is right, so the last piece is inside `commit`'s own packing
-  of the three data cursors into the compacted block, which does not yet reproduce the
-  reference's walk for a cursor other than the first.
+"* **Writing into a volume built by the reference tools is verified too.**  Every
+  write-path test used to begin with `format`, which hid two faults that only a *foreign*
+  volume can show -- its cursors one and two are empty on a volume this repository
+  formats, so parts of the pack layout are unobservable, and it declares LFS where
+  `sload.f2fs` declares SSR.  `fsck_f2fs_accepts_a_volume_from_sload_that_this_writer_renamed_in`
+  now renames names inside the fixture's 601-entry directory and requires fsck to be
+  silent.
 
 * **Indirect nodes are one level deep.** A file past `923 + 1018` blocks is refused
   (`a_file_needing_a_second_level_of_indirect_nodes_is_refused`), not truncated.

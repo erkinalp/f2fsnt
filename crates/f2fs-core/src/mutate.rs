@@ -1526,6 +1526,13 @@ impl<'d> Writer<'d> {
         // in place produced a pack whose node summaries sat where nothing would look for
         // them, and `fsck.f2fs` reported every entry of those segments as wrong.
         ck.ckpt_flags |= crate::layout::CP_COMPACT_SUM_FLAG;
+        // `alloc_type` is what tells a reader how the compacted data summary is packed:
+        // SSR (1) gives each cursor a whole block, LFS (0) packs them flat.  This writer
+        // appends and packs flat, so it must say LFS -- it used to leave the incoming
+        // value alone, and a volume built by `sload.f2fs` declares SSR, so the reference
+        // then looked for the second cursor's entries in a block of its own and found the
+        // node summaries instead.
+        ck.alloc_type = [0u8; crate::layout::MAX_ACTIVE_LOGS];
         ck.cp_pack_start_sum = 1;
         ck.cp_pack_total_block_count = 6;
         ck.cur_node_segno[..3].copy_from_slice(&self.cur_node_segno);
@@ -1739,7 +1746,17 @@ impl<'d> Writer<'d> {
                         let at = j * F2fsSummary::SIZE;
                         entries.extend_from_slice(&block[at..at + F2fsSummary::SIZE]);
                     }
+                } else if compacted && self.ck.raw.alloc_type[index] == 1 {
+                    // SSR: each cursor owns a whole block, entries from offset zero.
+                    let block =
+                        self.read_block(base + self.ck.raw.cp_pack_start_sum + index as u32)?;
+                    for j in 0..usize::from(want) {
+                        let at = j * F2fsSummary::SIZE;
+                        entries.extend_from_slice(&block[at..at + F2fsSummary::SIZE]);
+                    }
                 } else if compacted {
+                    // LFS: the cursors are packed flat, after two 507-byte journals, which
+                    // is how this writer packs them.
                     let mut addr = base + self.ck.raw.cp_pack_start_sum;
                     let mut block = self.read_block(addr)?;
                     let mut offset = 2 * SUM_JOURNAL;

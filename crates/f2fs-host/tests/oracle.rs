@@ -2199,3 +2199,85 @@ fn fsck_f2fs_accepts_a_volume_this_writer_grew_a_directory_in() {
         assert!(line.contains("[Ok..]"), "{what}: {line}");
     }
 }
+
+/// Writing into a volume this repository did **not** format.
+///
+/// Every other write-path test begins with `format`, and that is how two pack-layout
+/// faults survived.  A volume this repository formats has cursors one and two empty, so
+/// its compacted summary is indistinguishable whether the cursors are packed flat or one
+/// per block -- and it declares LFS, while `sload.f2fs` declares SSR.  The fixture is the
+/// case that tells them apart, and `many` is the right subject: 601 entries across five
+/// dentry blocks, with a non-empty second data cursor.
+#[test]
+fn fsck_f2fs_accepts_a_volume_from_sload_that_this_writer_renamed_in() {
+    let root = workspace_root();
+    let base = root.join("oracle/img/f2fs-base.img");
+    if !base.is_file() {
+        eprintln!("SKIP: build the oracle first (oracle/build-image.sh)");
+        return;
+    }
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-many-rename.img");
+    std::fs::copy(&base, &image).expect("copy the fixture");
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    let (many, tail) = {
+        let fs = F2fs::mount(&dev).expect("mount");
+        let root_ino = fs.inode(3).expect("root");
+        let many = fs.lookup(&root_ino, b"many", false).expect("lookup").expect("many");
+        let inode = fs.inode(many).expect("many inode");
+        assert!(inode.size() > (f2fs_core::layout::BLK_SIZE as u64), "directory must span blocks");
+        let mut names = Vec::new();
+        fs.readdir(&inode, |e| {
+            if !f2fs_core::nt::is_dot_entry(&e.name) {
+                names.push(e.name.clone());
+            }
+            Ok(())
+        })
+        .expect("readdir");
+        assert!(names.len() > 400, "found {} entries", names.len());
+        (many, names[names.len() - 25..].to_vec())
+    };
+
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        for (i, name) in tail.iter().enumerate() {
+            let new = format!("renamed-{i:03}").into_bytes();
+            w.rename(many, name, many, &new)
+                .unwrap_or_else(|e| panic!("renaming {} failed: {e}", String::from_utf8_lossy(name)));
+        }
+        w.commit().expect("commit");
+        dev.flush().expect("flush");
+    }
+
+    let fs = F2fs::mount(&dev).expect("mount");
+    let inode = fs.inode(many).expect("many");
+    for (i, name) in tail.iter().enumerate() {
+        assert!(fs.lookup(&inode, name, false).expect("lookup").is_none(), "{name:?} should be gone");
+        let new = format!("renamed-{i:03}");
+        assert!(
+            fs.lookup(&inode, new.as_bytes(), false).expect("lookup").is_some(),
+            "{new} was placed where a lookup does not find it"
+        );
+    }
+
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after renaming 25 names in a sload-built directory ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.starts_with("[FIX]")
+                || l.starts_with("[ASSERT]")
+                || l.starts_with("Error:")
+                || l.contains("[Not Ok")
+                || l.contains("[Fail]")
+        })
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+}
