@@ -148,6 +148,30 @@ Stated plainly, because a boundary that is not written down looks like coverage.
   feature is refused by name, because claiming a feature the writer does not honour
   produces a volume that is wrong from birth.
 
+## Extended attributes: what is measured, and what is not
+
+Reading them is oracle-verified (`xattrs_agree_with_dump_f2fs`).  **Writing** them is not
+implemented, and an attempt to add it was reverted rather than shipped unverified.  What
+that attempt did establish, by reading a real xattr node out of
+`oracle/img/f2fs-xattr.img`, is worth recording because three of these contradict what the
+code around them suggests:
+
+* the footer's `flag` carries the marker in its **high bits**:
+  `flag >> OFFSET_BIT_SHIFT == XATTR_NODE_OFFSET`, whose value is **524287**, not the 8191
+  the low-bit reading gives.  A real node has `flag = 0xFFFFFFF8`;
+* the xattr node's **NAT entry names the owning inode** (`nat.ino = 3` for the fixture's
+  root), exactly as a direct node's does -- `fsck_chk_xattr_blk` passing `F2FS_FT_XATTR` to
+  `sanity_check_nid` does *not* mean the entry holds that type;
+* the header is **24** bytes (`h_magic`, `h_refcount`, and `h_reserved[4]`), the entry
+  header is 4, and the stride is `align4(4 + name + value)` with a zero entry terminating;
+* the node **counts in `i_blocks`**, because `fsck_chk_xattr_blk` increments the count it
+  later compares against the tree.
+
+And one methodology trap, hit three times in this project's later rounds: `fsck.f2fs`
+**repairs in place**, and a failure at `fsck_chk_xattr_blk` zeroes `i_xattr_nid`.  Two
+comparisons of "my node" against the fixture's were therefore readings of the *repaired*
+image, showing nothing.  Preserve a copy before running fsck, or measure a different one.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run
