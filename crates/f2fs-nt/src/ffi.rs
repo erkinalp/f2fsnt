@@ -75,8 +75,101 @@ unsafe extern "system" {
     pub fn ExFreePoolWithTag(P: PVOID, Tag: ULONG);
     /// Writes to the kernel debugger.
     pub fn DbgPrint(Format: *const u8, ...) -> ULONG;
+    pub fn IoBuildSynchronousFsdRequest(
+        MajorFunction: ULONG,
+        DeviceObject: PVOID,
+        Buffer: PVOID,
+        Length: ULONG,
+        StartingOffset: *mut LargeInteger,
+        Event: *mut KEvent,
+        IoStatusBlock: *mut IoStatusBlock,
+    ) -> PVOID;
+    pub fn IoCallDriver(DeviceObject: PVOID, Irp: PVOID) -> NTSTATUS;
+    pub fn IoFreeIrp(Irp: PVOID);
+    pub fn KeInitializeEvent(Event: *mut KEvent, Type: ULONG, State: bool);
+    pub fn KeWaitForSingleObject(
+        Object: PVOID,
+        WaitReason: ULONG,
+        WaitMode: u8,
+        Alertable: bool,
+        Timeout: *const LargeInteger,
+    ) -> NTSTATUS;
+    pub fn KeGetCurrentIrql() -> u8;
 }
 
 // The values are re-exported so the kernel-facing code keeps reading `ffi::STATUS_*`; they
 // are *defined* in `status` because the platform-neutral code needs them too.
 pub use crate::status::*;
+
+/// `LARGE_INTEGER`, whose only field is the quadword; the union around it is a compiler
+/// detail.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LargeInteger {
+    /// `QuadPart`.
+    pub QuadPart: i64,
+}
+
+/// `IO_STATUS_BLOCK`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IoStatusBlock {
+    /// `Status`.
+    pub Status: NTSTATUS,
+    /// `Information`: the bytes transferred, for a read or write.
+    pub Information: usize,
+}
+
+/// `LIST_ENTRY`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ListEntry {
+    /// `Flink`.
+    pub Flink: PVOID,
+    /// `Blink`.
+    pub Blink: PVOID,
+}
+
+/// `DISPATCHER_HEADER`, whose widest member is a `LONG`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DispatcherHeader {
+    /// The type/size union, whose widest member is four bytes.
+    pub Kind: u32,
+    /// `SignalState`.
+    pub SignalState: i32,
+    /// `WaitListHead`.
+    pub WaitListHead: ListEntry,
+}
+
+/// `KEVENT`.
+///
+/// Its size is **derived from its fields** rather than asserted: four bytes of union, a
+/// `LONG`, and a two-pointer `LIST_ENTRY` -- 24 bytes on x64, which is what a `KEVENT`
+/// occupies.  A `[u8; 24]` blob would have compiled just as happily with a wrong length, and
+/// the kernel writes to this structure; fields let the compiler check the arithmetic.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct KEvent {
+    /// `Header`.
+    pub Header: DispatcherHeader,
+}
+
+/// `Executive`: the wait reason for an ordinary driver wait.
+pub const EXECUTIVE: u32 = 0;
+/// `KernelMode`: the wait mode a driver waits in.
+pub const KERNEL_MODE: u8 = 0;
+/// `NotificationEvent`: what a driver's own event should be.
+pub const NOTIFICATION_EVENT: u32 = 0;
+
+/// `PASSIVE_LEVEL`, the only IRQL at which this crate's blocking waits are legal.
+pub const PASSIVE_LEVEL: u8 = 0;
+
+/// `IRP_MJ_READ`.
+pub const IRP_MJ_READ: ULONG = 0x03;
+/// `IRP_MJ_WRITE`.
+pub const IRP_MJ_WRITE: ULONG = 0x04;
+/// `IRP_MJ_FLUSH_BUFFERS`.
+pub const IRP_MJ_FLUSH_BUFFERS: ULONG = 0x09;
+/// `STATUS_PENDING`.
+pub const STATUS_PENDING: NTSTATUS = 0x0000_0103;

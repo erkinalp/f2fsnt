@@ -70,6 +70,8 @@ mod dispatch;
 #[cfg(windows)]
 mod ffi;
 #[cfg(windows)]
+pub mod io;
+#[cfg(windows)]
 pub mod mount;
 
 #[cfg(windows)]

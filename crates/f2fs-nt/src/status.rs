@@ -11,6 +11,11 @@
 /// distinguishable by sign as well as by the severity bits.
 pub type NTSTATUS = i32;
 
+/// `STATUS_INSUFFICIENT_RESOURCES`.
+pub const STATUS_INSUFFICIENT_RESOURCES: NTSTATUS = 0xC000_009Au32 as NTSTATUS;
+/// `STATUS_PENDING`.
+pub const STATUS_PENDING: NTSTATUS = 0x0000_0103;
+
 /// `STATUS_SUCCESS`.
 pub const STATUS_SUCCESS: NTSTATUS = 0;
 /// `STATUS_NOT_IMPLEMENTED`.

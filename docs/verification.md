@@ -371,6 +371,35 @@ about 7.9 MiB.  A third level -- `NODE_DIND_BLOCK` and beyond, which F2FS suppor
 **refused** with a clear error rather than approximated, and that refusal is the next boundary:
 a file of 4 GiB or more.
 
+
+## The IRP layer, and why the Windows check runs in release
+
+`f2fs-nt::io::IrpBlockDevice` issues `IRP_MJ_READ`, `IRP_MJ_WRITE` and `IRP_MJ_FLUSH_BUFFERS`
+to the disk device the volume lives on, and **nothing in this environment can run it**: it is
+compile-verified against `x86_64-pc-windows-msvc` and no further.  Three things in it are the
+kind that are invisible in a type signature and are therefore written down in the module:
+
+* a blocking wait is only legal at `PASSIVE_LEVEL`; waiting above it faults rather than fails,
+  so `KeGetCurrentIrql` is checked first and the request is refused with a status instead;
+* who frees the IRP depends on the return value -- `STATUS_PENDING` means the completing driver
+  owns it, anything else means this code does -- and freeing it twice, or not at all, is the
+  classic driver defect;
+* a short transfer is a failure, so the device's byte count is compared with the requested
+  length rather than trusted.
+
+The block-to-byte conversion it depends on *is* tested on Linux
+(`volume::byte_offset`), including the overflow case: a volume claiming more than 8 EiB would
+otherwise wrap into a **negative** offset, which the device layer reads as a request before the
+start of the disk, and that is a wrong read or a corrupted volume rather than an error.
+
+**The Windows check is `cargo check --release --target x86_64-pc-windows-msvc`; the same
+command without `--release` fails, and has always failed**, with *unwinding panics are not
+supported without std*.  That is not a workaround: `Cargo.toml` sets
+`[profile.release] panic = "abort"`, and abort-on-panic is what kernel-mode code **requires** --
+a driver cannot unwind through kernel frames.  The debug profile cannot express that, so the
+release profile is the only one in which a driver-shaped crate is even meaningful.  Worth
+knowing before someone "fixes" the debug build.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run

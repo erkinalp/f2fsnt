@@ -121,6 +121,26 @@ pub fn ntstatus_for(error: &Error) -> i32 {
     }
 }
 
+/// The byte offset of a block inside a volume, as the I/O manager wants it.
+///
+/// Every request to the underlying device is addressed in **bytes**, not blocks, so this is
+/// where a block number becomes one -- and where an overflow has to be refused rather than
+/// allowed to wrap.  A wrapped offset is negative, which the device layer reads as a request
+/// before the start of the disk: the wrong data, silently, or a corrupted volume on a write.
+/// `None` means the volume claims more addressable space than an `LARGE_INTEGER` can hold,
+/// which is a corrupt superblock rather than a large disk -- a 4 KiB block volume would have
+/// to claim more than 8 EiB.
+#[must_use]
+pub fn byte_offset(block: u64) -> Option<i64> {
+    block
+        .checked_mul(crate::volume::BLOCK_SIZE)?
+        .try_into()
+        .ok()
+}
+
+/// The size of a block, and the unit every `BlockDevice` is addressed in.
+pub const BLOCK_SIZE: u64 = 4096;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,4 +221,19 @@ mod tests {
             ffi::STATUS_DISK_FULL as u32
         );
     }
+    /// A block number becomes a byte offset, and one that would not fit is refused rather
+    /// than wrapped into a negative offset.
+    #[test]
+    fn a_block_becomes_a_byte_offset_or_is_refused() {
+        assert_eq!(byte_offset(0), Some(0));
+        assert_eq!(byte_offset(1), Some(4096));
+        assert_eq!(byte_offset(1024), Some(4_194_304));
+        // The largest block an i64 can address: i64::MAX / 4096, rounded down.
+        let last = (i64::MAX as u64) / BLOCK_SIZE;
+        assert_eq!(byte_offset(last), Some((last * BLOCK_SIZE) as i64));
+        // One block further overflows, and must not wrap into a negative offset.
+        assert_eq!(byte_offset(last + 1), None);
+        assert_eq!(byte_offset(u64::MAX), None);
+    }
+
 }
