@@ -984,3 +984,104 @@ fn a_formatted_volume_is_accepted_by_fsck_f2fs() {
     }
     eprintln!("fsck.f2fs repairs: {} (expected <=1, a recomputation of identical bytes)", fixes.len());
 }
+
+/// The NT border, verified against a real image.
+///
+/// The fixture was built to contain exactly the names that make this hard: a
+/// non-ASCII UTF-8 name, a 255-byte (maximum length) name, and a name containing
+/// a literal `:`, which Win32 rejects but F2FS and the FSD must keep reachable.
+#[test]
+fn every_name_survives_the_utf16_boundary() {
+    use f2fs_core::nt;
+
+    let Some((image, _dump, _fixture)) = ensure_image() else { return };
+    let dev = FileDevice::open_read_only(&image).expect("open image");
+    let fs = F2fs::mount(&dev).expect("mount");
+
+    let mut checked = 0usize;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![fs.root_ino()];
+    while let Some(ino) = stack.pop() {
+        if !visited.insert(ino) {
+            continue;
+        }
+        let inode = fs.inode(ino).expect("inode");
+        if !inode.is_dir() {
+            continue;
+        }
+        fs.readdir_utf16(&inode, |name16, e| {
+            let raw = &e.name;
+            if nt::name_is_lossless(raw) {
+                // Decoding then re-encoding must reproduce the on-disk bytes
+                // exactly, or an open by name would miss the file on disk.
+                let back = nt::encode_name(name16, f2fs_core::Purpose::Lookup)
+                    .unwrap_or_else(|err| panic!("re-encoding failed: {err}"));
+                assert_eq!(
+                    &back,
+                    raw,
+                    "round-trip failed for {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            // An NT-side lookup by the decoded name must find the same inode.
+            let found = fs
+                .lookup_utf16(&inode, name16, false)
+                .unwrap_or_else(|err| panic!("lookup_utf16 failed: {err}"));
+            assert_eq!(
+                found,
+                Some(e.ino),
+                "lookup_utf16 missed {:?}",
+                String::from_utf8_lossy(raw)
+            );
+            checked += 1;
+            if inode.is_dir() && !nt::is_dot_entry(raw) {
+                stack.push(e.ino);
+            }
+            Ok(())
+        })
+        .expect("readdir_utf16");
+    }
+    assert!(checked > 600, "only {checked} names checked");
+    eprintln!("verified {checked} names across the UTF-16 boundary");
+
+    // The specific traps, named.
+    let root = fs.inode(fs.root_ino()).expect("root");
+    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+
+    // A non-ASCII name.
+    assert!(
+        fs.lookup_utf16(&root, &utf16("dosya-ığüşöç.txt"), false).unwrap().is_some(),
+        "the Turkish name must be reachable through UTF-16"
+    );
+    // A literal colon, which Win32 would refuse to parse.
+    assert!(
+        fs.lookup_utf16(&root, &utf16("colon:name.txt"), false).unwrap().is_some(),
+        "a colon in a name must stay reachable"
+    );
+    // Exactly 255 bytes: the maximum, and reachable.
+    let max = "a".repeat(255);
+    assert!(
+        fs.lookup_utf16(&root, &utf16(&max), false).unwrap().is_some(),
+        "the 255-byte name must be reachable"
+    );
+    // 256 bytes: refused, with the byte/unit distinction reported.
+    match f2fs_core::encode_name(&utf16(&"a".repeat(256)), f2fs_core::Purpose::Lookup) {
+        Err(f2fs_core::NameError::TooLongBytes { bytes, utf16_units }) => {
+            assert_eq!((bytes, utf16_units), (256, 256));
+        }
+        other => panic!("expected TooLongBytes, got {other:?}"),
+    }
+
+    // Case-insensitive lookup is the NT default and must find a differently
+    // cased name; the case-sensitive path must not, which is what makes the
+    // first assertion meaningful rather than vacuous.
+    let upper = utf16("HELLO.TXT");
+    assert!(
+        fs.lookup_utf16(&root, &upper, true).unwrap().is_some(),
+        "case-insensitive lookup must find hello.txt"
+    );
+    assert!(
+        fs.lookup_utf16(&root, &upper, false).unwrap().is_none(),
+        "case-sensitive lookup must not find HELLO.TXT"
+    );
+}
