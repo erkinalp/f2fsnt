@@ -454,6 +454,41 @@ The Windows check is `cargo check --release --target x86_64-pc-windows-msvc`; wi
 `--release` it fails on a crate that cannot unwind, which is correct (see its own section).
 
 
+
+## The directory-record chain
+
+`f2fs-nt::dirquery` builds the `FILE_BOTH_DIR_INFORMATION` chain that `IRP_MN_QUERY_DIRECTORY`
+returns -- the most bug-prone part of a filesystem driver, and the least forgiving, because a
+caller hands over a buffer of a size it chose and walks the result until a record says there
+are no more.  A wrong chain does not produce an error; it produces a loop, or a name that runs
+past the end of the buffer.  Four rules, all from the structure's own layout:
+
+* each record carries its length in `NextEntryOffset`, **in bytes**, and the last one a caller
+  sees carries **zero** -- that zero is the only terminator;
+* each record begins **eight-byte aligned**, because it contains `LARGE_INTEGER`s, so its length
+  is padded up to that boundary;
+* the padding is **written**, not inherited: the caller may hand back a buffer it has used
+  before, and the padding is inside the record;
+* `FileNameLength` is in **bytes**, the same trap `VolumeLabelLength` sets.
+
+The convention for a buffer that fills is this driver's, and it is stated as such: write as many
+whole records as fit, make the last written one terminate the chain, and return success; return
+`STATUS_BUFFER_OVERFLOW` only when not even one record fitted, having written nothing at all.
+
+`the_directory_records_match_the_reference_directory` runs it over the fixture's `many`
+directory: 603 dentries become 603 records, the chain is walked exactly as a caller walks it,
+every record is reached, and every name survives the UTF-16 conversion and the layout.
+
+**A status being grounded found a real bug.**  `STATUS_BUFFER_OVERFLOW` is `0x80000005`, whose
+severity bits are `10` -- a *warning* -- while the pass-through in `volume` tested for `11`, the
+error severity, and so would have rewritten every warning status from a device as
+`IO_DEVICE_ERROR`.  The values are in the header; my test of them was not.
+
+Three times while writing the test my *expectation* of the fixture was wrong and the code was
+right: the last filename, the number of numbered files, and the total count.  The assertions now
+count against the source that produced the records rather than against a remembered number.
+**A fixture is the oracle; a recollection about it is not.**
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run

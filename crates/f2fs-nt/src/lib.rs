@@ -59,6 +59,7 @@
 
 extern crate alloc;
 
+pub mod dirquery;
 pub mod info;
 pub mod query;
 pub mod status;

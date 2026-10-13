@@ -107,10 +107,13 @@ pub fn ntstatus_for(error: &Error) -> i32 {
         }
         Error::Unsupported { .. } => ffi::STATUS_NOT_IMPLEMENTED,
         Error::Io(io) => {
-            // An NTSTATUS is recognised by its severity: bits 30 and 31 are `11` for every
-            // error and warning, which no other convention this field might hold shares.
+            // An NTSTATUS is recognised by its severity in bits 30 and 31: `00` success, `01`
+            // informational, `10` **warning**, `11` error.  Testing for `11` alone -- which
+            // this did at first -- silently rewrites every *warning* status as
+            // `IO_DEVICE_ERROR`, and `STATUS_BUFFER_OVERFLOW` is a warning.  Anything that is
+            // not success or informational is a status worth passing through.
             let code = io.code as u32;
-            if code >> 30 == 0b11 {
+            if code >> 30 >= 0b10 {
                 io.code as i32
             } else {
                 ffi::STATUS_IO_DEVICE_ERROR
@@ -206,6 +209,13 @@ mod tests {
         assert_eq!(ntstatus_for(&error) as u32, 0xC000_00CD);
         // ...and one that is not becomes an I/O error rather than being invented as a status.
         let error = Error::Io(IoError::other(5));
+        assert_eq!(ntstatus_for(&error) as u32, ffi::STATUS_IO_DEVICE_ERROR as u32);
+        // A *warning* status is a status too: `STATUS_BUFFER_OVERFLOW` is `0x80000005`, whose
+        // severity is `10`, and an error-only test would have flattened it.
+        let error = Error::Io(IoError::other(i64::from(0x8000_0005u32)));
+        assert_eq!(ntstatus_for(&error) as u32, 0x8000_0005);
+        // ...and an informational one, `0x00000000`-severity, is not.
+        let error = Error::Io(IoError::other(i64::from(0x4000_0000u32)));
         assert_eq!(ntstatus_for(&error) as u32, ffi::STATUS_IO_DEVICE_ERROR as u32);
 
         assert_eq!(

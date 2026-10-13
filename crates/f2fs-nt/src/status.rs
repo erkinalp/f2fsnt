@@ -13,6 +13,12 @@ pub type NTSTATUS = i32;
 
 /// `STATUS_INSUFFICIENT_RESOURCES`.
 pub const STATUS_INSUFFICIENT_RESOURCES: NTSTATUS = 0xC000_009Au32 as NTSTATUS;
+/// `STATUS_BUFFER_OVERFLOW`.
+///
+/// A **warning**, severity `10`, which is why the status pass-through in `volume` must not
+/// test for the error severity alone.
+pub const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005u32 as NTSTATUS;
+
 /// `STATUS_PENDING`.
 pub const STATUS_PENDING: NTSTATUS = 0x0000_0103;
 

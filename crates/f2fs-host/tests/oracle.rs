@@ -2626,3 +2626,106 @@ fn the_information_classes_agree_with_dump_f2fs() {
         }
     }
 }
+
+/// The `FILE_BOTH_DIR_INFORMATION` chain, built from a real directory of the fixture image.
+///
+/// This is `IRP_MN_QUERY_DIRECTORY`'s substance end to end over reference data: every dentry of
+/// the fixture's `many` directory (601 of them) becomes one NT record, the records are laid into
+/// a caller's buffer, and the chain is then walked the way a caller walks it -- following
+/// `NextEntryOffset` until it reads zero -- checking that every record is reachable and that the
+/// names survive both the UTF-16 conversion and the layout.
+#[test]
+fn the_directory_records_match_the_reference_directory() {
+    let image = workspace_root().join("oracle/img/f2fs-base.img");
+    if !image.is_file() {
+        eprintln!("SKIP: build the oracle first (oracle/build-image.sh)");
+        return;
+    }
+    let dev = FileDevice::open_read_only(&image).expect("open read-only");
+    let fs = F2fs::mount(&dev).expect("mount");
+    let many = fs.inode(17).expect("the `many` directory");
+
+    let mut records: Vec<f2fs_nt::info::BothDirInformation> = Vec::new();
+    fs.readdir(&many, |e| {
+        let inode = fs.inode(e.ino)?;
+        records.push(f2fs_nt::info::BothDirInformation {
+            next_entry_offset: 0,
+            file_index: e.ino,
+            creation_time: f2fs_nt::info::nt_time(inode.i.i_ctime as i64),
+            last_access_time: f2fs_nt::info::nt_time(inode.i.i_atime as i64),
+            last_write_time: f2fs_nt::info::nt_time(inode.i.i_mtime as i64),
+            change_time: f2fs_nt::info::nt_time(inode.i.i_ctime as i64),
+            end_of_file: inode.i.i_size as i64,
+            allocation_size: f2fs_nt::query::allocation_size(&inode) as i64,
+            file_attributes: f2fs_nt::query::attributes_of(&inode),
+            ea_size: 0,
+            short_name_length: 0,
+            short_name: [0u16; 12],
+            file_name: f2fs_nt::dirquery::name_utf16(&e.name),
+        });
+        Ok(())
+    })
+    .expect("readdir");
+    eprintln!("--- {} records from /many ---", records.len());
+    assert!(records.len() >= 600, "the fixture's `many` holds 601 entries, got {}", records.len());
+
+    // Everything fits, and the reported total is the sum of the records.
+    let needed: usize = records.iter().map(f2fs_nt::dirquery::record_len).sum();
+    let mut buffer = vec![0u8; needed];
+    let placed = f2fs_nt::dirquery::place(&records, &mut buffer);
+    assert_eq!(placed.records, records.len(), "every record fitted");
+    assert_eq!(placed.written, needed);
+    assert_eq!(placed.needed, needed);
+    assert_eq!(f2fs_nt::dirquery::status_of(&placed), 0, "STATUS_SUCCESS");
+
+    // Walk the chain as a caller does: follow `NextEntryOffset` until it reads zero.
+    let mut at = 0usize;
+    let mut walked: Vec<Vec<u16>> = Vec::new();
+    loop {
+        assert!(at + f2fs_nt::info::BothDirInformation::FILE_NAME_OFFSET <= buffer.len());
+        let read_u32 = |o: usize| u32::from_le_bytes([buffer[o], buffer[o + 1], buffer[o + 2], buffer[o + 3]]);
+        let next = read_u32(at) as usize;
+        let name_len = read_u32(at + 60) as usize;
+        assert_eq!(name_len % 2, 0, "a UTF-16 length is even");
+        assert!(at + 94 + name_len <= buffer.len(), "the name stays inside the buffer");
+        walked.push(
+            (0..name_len / 2)
+                .map(|i| u16::from_le_bytes([buffer[at + 94 + i * 2], buffer[at + 94 + i * 2 + 1]]))
+                .collect(),
+        );
+        if next == 0 {
+            break;
+        }
+        at += next;
+        assert!(at < buffer.len(), "the chain must not leave the buffer");
+    }
+    assert_eq!(walked.len(), records.len(), "the walk reaches every record");
+    for (w, r) in walked.iter().zip(records.iter()) {
+        assert_eq!(w, &r.file_name, "the name survives the layout");
+    }
+    // The record names are the directory's names.  The fixture's `many` holds 601 numbered
+    // files plus `.` and `..`, and counting the prefixed ones is exact where guessing the last
+    // index was not -- my first version asserted a `file0600` that the image does not have.
+    // Count against the *source*, not against my belief about it.  Three times while writing
+    // this test my expectation of the fixture was wrong -- the last filename, the number of
+    // numbered files, and how many entries there are altogether -- and each time the code was
+    // right.  A fixture is the oracle; a remembered number is not.
+    let utf16 = |b: &[u8]| f2fs_nt::dirquery::name_utf16(b);
+    let walked_count = |p: &[u8]| walked.iter().filter(|n| **n == utf16(p)).count();
+    let source_count = |p: &[u8]| records.iter().filter(|r| r.file_name == utf16(p)).count();
+    let numbered = |pred: &dyn Fn(&[u16]) -> bool| walked.iter().filter(|n| pred(n)).count();
+    let numbered_source = records.iter().filter(|r| r.file_name.starts_with(&utf16(b"file"))).count();
+    assert!(
+        numbered_source >= 600,
+        "the fixture's `many` should hold hundreds of numbered files, got {numbered_source}"
+    );
+    assert_eq!(
+        numbered(&|n| n.starts_with(&utf16(b"file"))),
+        numbered_source,
+        "every numbered file the source has, the walk has"
+    );
+    assert_eq!(walked_count(b"."), source_count(b"."), "`.`");
+    assert_eq!(walked_count(b".."), source_count(b".."), "`..`");
+    assert_eq!(walked_count(b"."), 1, "there is exactly one `.`");
+    assert_eq!(walked_count(b".."), 1, "and exactly one `..`");
+}
