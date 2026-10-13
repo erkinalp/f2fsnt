@@ -51,6 +51,19 @@ use crate::BlockDevice;
 /// because a driver would supply the current time here.
 pub const CREATE_TIMESTAMP: u64 = 1_791_916_481;
 
+/// A prepared dentry insertion point.
+#[derive(Debug)]
+struct DentryTarget {
+    /// The dentry block's address.
+    addr: u32,
+    /// Its current contents, to be modified and written back.
+    block: Vec<u8>,
+    /// The first slot of the free run the name will occupy.
+    slot: usize,
+    /// `f2fs_dentry_hash` of the name.
+    hash: u32,
+}
+
 /// Cumulative counters the checkpoint carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counters {
@@ -158,6 +171,187 @@ impl<'d> Writer<'d> {
         self.counters
     }
 
+    /// Creates a regular file in `parent_ino`, choosing how to store `content`.
+    ///
+    /// Content that fits in the inode is stored inline; anything larger gets
+    /// data blocks appended to the HOT_DATA current segment.  The choice is
+    /// observable through `i_inline` and `i_blocks`, and it matters to a reader
+    /// because an inline file's content lives in the node block while a
+    /// block-backed file's lives in the main area.
+    ///
+    /// # Errors
+    /// As [`Writer::create_inline_file`], plus [`Error::Unsupported`] for a file
+    /// large enough to need an indirect node block.
+    pub fn create_file(&mut self, parent_ino: u32, name: &[u8], content: &[u8]) -> Result<u32> {
+        let cap = max_inline_content(&self.geo);
+        if content.len() <= cap {
+            self.create_inline_file(parent_ino, name, content)
+        } else {
+            self.create_block_file(parent_ino, name, content)
+        }
+    }
+
+    /// Creates a regular file whose content lives in the main area.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] if the file needs more direct addresses than an
+    /// inode has, or the current data segment is full; plus I/O and corruption
+    /// errors.
+    pub fn create_block_file(
+        &mut self,
+        parent_ino: u32,
+        name: &[u8],
+        content: &[u8],
+    ) -> Result<u32> {
+        if name.is_empty() || name.len() > F2FS_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
+        let parent = self.read_inode(parent_ino)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        // A one-block directory keeps the entry in block 0, so the slot search is
+        // the same as the inline path's.
+        let mut target = self.prepare_dentry(parent_ino, name)?;
+        let nblocks = content.len().div_ceil(BLK_SIZE) as u32;
+        if nblocks == 0 {
+            return Err(Error::unsupported("block-backed content must be non-empty"));
+        }
+
+        let nid = self.alloc_nid()?;
+        let (node_addr, node_blkoff) = self.alloc_node_block()?;
+
+        // ---- the data blocks -------------------------------------------
+        let mut addrs = Vec::with_capacity(nblocks as usize);
+        for i in 0..nblocks {
+            let (addr, blkoff) = self.alloc_data_block()?;
+            let start = i as usize * BLK_SIZE;
+            let end = (start + BLK_SIZE).min(content.len());
+            let mut block = alloc::vec![0u8; BLK_SIZE];
+            block[..end - start].copy_from_slice(&content[start..end]);
+            self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)?;
+            // The summary names the node that holds the pointer *and* which of
+            // its addresses points here, which is what makes the block
+            // attributable to a file rather than merely occupied.
+            let segno = self.geo.segno_of(addr);
+            self.mark_sit_live(segno, usize::from(blkoff))?;
+            self.write_ssa_entry(segno, usize::from(blkoff), nid, i as u16, SUM_TYPE_DATA)?;
+            addrs.push(addr);
+        }
+
+        // ---- the inode --------------------------------------------------
+        let mut inode = F2fsInode::read(&[0u8; NODE_BODY_SIZE]);
+        inode.i_mode = 0o100644;
+        inode.i_advise = 0;
+        // No inline data, and no inline xattr reservation, so all the direct
+        // addresses are available.
+        inode.i_inline = 0;
+        inode.i_uid = 0;
+        inode.i_gid = 0;
+        inode.i_links = 1;
+        inode.i_size = content.len() as u64;
+        // Its own node block plus one per data block, matching what the reference
+        // shows for a one-block directory.
+        inode.i_blocks = u64::from(nblocks) + 1;
+        inode.i_atime = CREATE_TIMESTAMP;
+        inode.i_ctime = CREATE_TIMESTAMP;
+        inode.i_mtime = CREATE_TIMESTAMP;
+        inode.i_pino = parent_ino;
+        inode.i_namelen = name.len() as u32;
+        inode.i_name[..name.len()].copy_from_slice(name);
+        let layout = InodeLayout::new(&inode, self.geo.feature)?;
+        let direct = layout.addrs_per_inode() as u32;
+        if nblocks > direct {
+            return Err(Error::unsupported(
+                "file needs an indirect node block, which is not implemented",
+            ));
+        }
+        for (i, addr) in addrs.iter().enumerate() {
+            inode.i_addr[i] = *addr;
+        }
+        let mut body = alloc::vec![0u8; NODE_BODY_SIZE];
+        inode.write(&mut body);
+        self.write_node_block(node_addr, &body, nid, nid)?;
+        self.set_nat_entry(nid, F2fsNatEntry { version: 0, ino: nid, block_addr: node_addr })?;
+
+        let node_segno = self.geo.segno_of(node_addr);
+        self.mark_sit_live(node_segno, usize::from(node_blkoff))?;
+        self.write_ssa_entry(node_segno, usize::from(node_blkoff), nid, 0, SUM_TYPE_NODE)?;
+
+        self.commit_dentry(&mut target, name, nid, FileType::RegFile as u8)?;
+        self.counters.valid_blocks += 1 + u64::from(nblocks);
+        self.counters.valid_nodes += 1;
+        self.counters.valid_inodes += 1;
+        Ok(nid)
+    }
+
+    /// Prepares a dentry insertion point: the parent's dentry block, a free run of
+    /// slots, and the name's hash.
+    ///
+    /// Shared by both create paths so that the slot search and the duplicate check
+    /// cannot drift apart between them.
+    fn prepare_dentry(&self, parent_ino: u32, name: &[u8]) -> Result<DentryTarget> {
+        let parent = self.read_inode(parent_ino)?;
+        let addr = self.data_at(&parent, 0)?;
+        if addr == NULL_ADDR {
+            return Err(Error::Corrupt(FsError::CorruptedDirent));
+        }
+        let block = self.read_block(addr)?;
+        let hash = crate::hash::dentry_hash(name);
+        {
+            let view = DentryView::block(&block);
+            if view.find(hash, name, false)?.0.is_some() {
+                return Err(Error::unsupported("a file with that name already exists"));
+            }
+        }
+        let slots = dentry_slots(name.len());
+        let slot = first_free_run(&block, slots).ok_or(Error::NoSpace)?;
+        Ok(DentryTarget { addr, block, slot, hash })
+    }
+
+    /// Writes the prepared dentry back.
+    fn commit_dentry(
+        &self,
+        target: &mut DentryTarget,
+        name: &[u8],
+        ino: u32,
+        file_type: u8,
+    ) -> Result<()> {
+        let slots = dentry_slots(name.len());
+        let de = F2fsDirEntry {
+            hash_code: target.hash,
+            ino,
+            name_len: name.len() as u16,
+            file_type,
+        };
+        let off = DENTRY_OFF + target.slot * F2fsDirEntry::SIZE;
+        de.write(&mut target.block[off..]);
+        let noff = FILENAME_OFF + target.slot * F2FS_SLOT_LEN;
+        target.block[noff..noff + name.len()].copy_from_slice(name);
+        // The dentry bitmap is LSB-first; see crate::bit.  A name occupying
+        // `slots` slots needs **every** one of them marked: a reader checks all of
+        // them before trusting the entry, so marking only the first makes the
+        // entry invisible and leaves the remaining slots looking free, so the next
+        // name is placed inside this one's name bytes.
+        for i in 0..slots {
+            crate::bit::set_bit_le(target.slot + i, &mut target.block[..]);
+        }
+        self.dev
+            .write_block(u64::from(target.addr), &target.block)
+            .map_err(Error::Io)
+    }
+
+    /// Appends to the HOT_DATA current segment.
+    fn alloc_data_block(&mut self) -> Result<(u32, u16)> {
+        let blkoff = self.cur_data_blkoff[0];
+        if u32::from(blkoff) >= self.geo.blocks_per_seg {
+            return Err(Error::unsupported("the current data segment is full"));
+        }
+        let addr = self.geo.main_block(self.cur_data_segno[0], u32::from(blkoff));
+        self.cur_data_blkoff[0] = blkoff + 1;
+        Ok((addr, blkoff))
+    }
+
     /// Creates a regular file holding `content` inline in `parent_ino`.
     ///
     /// Returns the new inode number, which equals its node id.
@@ -193,21 +387,7 @@ impl<'d> Writer<'d> {
             return Err(Error::unsupported("content does not fit inline in the inode"));
         }
 
-        // ---- the dentry block -------------------------------------------
-        let dentry_addr = self.data_at(&parent, 0)?;
-        if dentry_addr == NULL_ADDR {
-            return Err(Error::Corrupt(FsError::CorruptedDirent));
-        }
-        let mut dentry_block = self.read_block(dentry_addr)?;
-        let hash = crate::hash::dentry_hash(name);
-        {
-            let view = DentryView::block(&dentry_block);
-            if view.find(hash, name, false)?.0.is_some() {
-                return Err(Error::unsupported("a file with that name already exists"));
-            }
-        }
-        let slots = dentry_slots(name.len());
-        let slot = first_free_run(&dentry_block, slots).ok_or(Error::NoSpace)?;
+        let mut target = self.prepare_dentry(parent_ino, name)?;
 
         // ---- a node id and a node block ---------------------------------
         let nid = self.alloc_nid()?;
@@ -255,30 +435,9 @@ impl<'d> Writer<'d> {
         // ---- SIT and SSA for the node block -----------------------------
         let segno = self.geo.segno_of(node_addr);
         self.mark_sit_live(segno, usize::from(node_blkoff))?;
-        self.write_ssa_entry(segno, usize::from(node_blkoff), nid, SUM_TYPE_NODE)?;
+        self.write_ssa_entry(segno, usize::from(node_blkoff), nid, 0, SUM_TYPE_NODE)?;
 
-        // ---- the dentry -------------------------------------------------
-        {
-            let de = F2fsDirEntry {
-                hash_code: hash,
-                ino: nid,
-                name_len: name.len() as u16,
-                file_type: FileType::RegFile as u8,
-            };
-            let off = DENTRY_OFF + slot * F2fsDirEntry::SIZE;
-            de.write(&mut dentry_block[off..]);
-            let noff = FILENAME_OFF + slot * F2FS_SLOT_LEN;
-            dentry_block[noff..noff + name.len()].copy_from_slice(name);
-            // The dentry bitmap is LSB-first; see crate::bit.  A name occupying
-            // `slots` slots needs **every** one of them marked: a reader checks
-            // all of them before trusting the entry, so marking only the first
-            // makes the entry invisible and leaves the remaining slots looking
-            // free, so the next name is placed inside this one's name bytes.
-            for i in 0..slots {
-                crate::bit::set_bit_le(slot + i, &mut dentry_block[..]);
-            }
-        }
-        self.dev.write_block(u64::from(dentry_addr), &dentry_block).map_err(Error::Io)?;
+        self.commit_dentry(&mut target, name, nid, FileType::RegFile as u8)?;
 
         // ---- counters ---------------------------------------------------
         self.counters.valid_blocks += 1;
@@ -433,11 +592,21 @@ impl<'d> Writer<'d> {
     }
 
     /// Writes one SSA entry, leaving the rest of the summary block alone.
-    fn write_ssa_entry(&self, segno: u32, blkoff: usize, nid: u32, kind: u8) -> Result<()> {
+    ///
+    /// `ofs_in_node` is which address of the holder points at this block: 0 for a
+    /// node block (there is no holder), and the `i_addr` index for a data block.
+    fn write_ssa_entry(
+        &self,
+        segno: u32,
+        blkoff: usize,
+        nid: u32,
+        ofs_in_node: u16,
+        kind: u8,
+    ) -> Result<()> {
         let addr = crate::ssa::summary_addr(&self.geo, segno)
             .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
         let mut block = self.read_block(addr)?;
-        F2fsSummary { nid, version: 0, ofs_in_node: 0 }
+        F2fsSummary { nid, version: 0, ofs_in_node }
             .write(&mut block[blkoff * F2fsSummary::SIZE..]);
         SummaryFooter { entry_type: kind, check_sum: 0 }.write(&mut block[SUM_FOOTER_OFF..]);
         self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
@@ -664,6 +833,125 @@ mod tests {
         let ro_bytes = vec![0u8; 16384 * BLK_SIZE];
         let ro = crate::blockdev::MemDevice::new(&ro_bytes).unwrap();
         assert!(matches!(Writer::open(&ro), Err(Error::ReadOnly)));
+    }
+
+    /// Content where every block is distinguishable, so a dropped, duplicated or
+    /// reordered block cannot compare equal.
+    fn distinguishable(nblocks: usize, last_len: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        for b in 0..nblocks {
+            let len = if b + 1 == nblocks { last_len } else { BLK_SIZE };
+            let mut blk = vec![0u8; len];
+            let tag = (b as u64).to_le_bytes();
+            for (i, x) in blk.iter_mut().enumerate() {
+                *x = if i < 8 { tag[i] } else { ((b * 7 + i * 13) & 0xff) as u8 };
+            }
+            v.extend_from_slice(&blk);
+        }
+        v
+    }
+
+    #[test]
+    fn content_too_large_to_store_inline_gets_data_blocks() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        // One full block plus a partial one.
+        let content = distinguishable(2, 1000);
+        assert!(content.len() > max_inline_content(&dev_block_geometry(&dev)));
+
+        let mut w = Writer::open(&dev).unwrap();
+        let nid = w.create_file(3, b"big.bin", &content).unwrap();
+        assert_eq!(nid, 4);
+        assert_eq!(w.counters().valid_blocks, 2 + 1 + 2, "root node, dentry, inode, 2 data blocks");
+        w.commit().unwrap();
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(fs.lookup(&root, b"big.bin", false).unwrap(), Some(4));
+        let inode = fs.inode(4).unwrap();
+        assert_eq!(inode.size(), content.len() as u64);
+        assert_eq!(inode.i.i_inline, 0, "a block-backed file is not inline");
+        assert_eq!(inode.i.i_blocks, 3, "its own node block plus two data blocks");
+        // The addresses are the two blocks appended to HOT_DATA segment 3,
+        // after the root directory's own block at offset 0.
+        let g = fs.geometry();
+        assert_eq!(inode.i.i_addr[0], g.main_block(3, 1));
+        assert_eq!(inode.i.i_addr[1], g.main_block(3, 2));
+        assert_eq!(fs.read_all(&inode).unwrap(), content, "content verified per block");
+    }
+
+    #[test]
+    fn several_data_blocks_land_in_order_and_are_accounted_for() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let content = distinguishable(5, 37);
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_file(3, b"five.bin", &content).unwrap();
+        w.commit().unwrap();
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(4).unwrap();
+        assert_eq!(fs.read_all(&inode).unwrap(), content);
+        // Every data block must be live in the SIT, summarised in the SSA, and
+        // counted by the checkpoint -- the three cross-checks fsck performs.
+        let sb = Superblock::read(&dev).unwrap();
+        let ck = Checkpoint::read(&dev, &sb).unwrap();
+        let sit = Sit::load(&dev, &sb.geometry, &ck).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), ck.raw.valid_block_count);
+        assert_eq!(ck.raw.valid_block_count, 2 + 1 + 5);
+        for i in 0..5u32 {
+            let addr = sb.geometry.main_block(3, 1 + i);
+            assert!(sit.is_block_valid(&sb.geometry, addr).unwrap(), "block {i} live");
+            // The summary must name *this* inode and *this* address index.
+            let saddr = crate::ssa::summary_addr(&sb.geometry, 3).unwrap();
+            let mut b = vec![0u8; BLK_SIZE];
+            dev.read_block(u64::from(saddr), &mut b).unwrap();
+            let summary = SummaryBlock::new(&b).unwrap();
+            let e = summary.entry((1 + i) as usize).unwrap();
+            assert_eq!(e.nid, 4, "block {i} belongs to the file");
+            assert_eq!(e.ofs_in_node, i as u16, "and to address {i}");
+            assert!(summary.is_data_segment());
+        }
+    }
+
+    #[test]
+    fn the_storage_choice_follows_the_size() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let cap = max_inline_content(&dev_block_geometry(&dev));
+        let mut w = Writer::open(&dev).unwrap();
+        // Exactly at the boundary is inline; one byte more gets a data block.
+        let at = w.create_file(3, b"at.bin", &vec![0xAB; cap]).unwrap();
+        let over = w.create_file(3, b"over.bin", &vec![0xCD; cap + 1]).unwrap();
+        w.commit().unwrap();
+        let fs = F2fs::mount(&dev).unwrap();
+        let a = fs.inode(at).unwrap();
+        let o = fs.inode(over).unwrap();
+        assert!(a.i.has_inline_data(), "{cap} bytes must be inline");
+        assert!(!o.i.has_inline_data(), "{} bytes must not be", cap + 1);
+        assert_eq!(fs.read_all(&a).unwrap(), vec![0xAB; cap]);
+        assert_eq!(fs.read_all(&o).unwrap(), vec![0xCD; cap + 1]);
+    }
+
+    #[test]
+    fn a_file_needing_an_indirect_node_is_refused() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let direct = InodeLayout::new(&F2fsInode::read(&[0u8; NODE_BODY_SIZE]), 0)
+            .unwrap()
+            .addrs_per_inode() as usize;
+        // One byte past what the direct addresses can hold.
+        let content = vec![0u8; (direct + 1) * BLK_SIZE];
+        assert!(matches!(
+            w.create_file(3, b"huge.bin", &content),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    /// The geometry of a volume this test formatted, without restating it.
+    fn dev_block_geometry(dev: &VecDevice) -> crate::superblock::Geometry {
+        Superblock::read(dev).unwrap().geometry
     }
 
     #[test]

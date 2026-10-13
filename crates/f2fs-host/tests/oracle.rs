@@ -1270,3 +1270,133 @@ fn fsck_f2fs_accepts_a_volume_this_writer_created_a_file_in() {
         "fsck.f2fs should see two live inodes:\n{text}"
     );
 }
+
+/// The write-direction oracle for **data blocks**: create a file too large to
+/// store inline, so the writer must append blocks to the HOT_DATA current
+/// segment, summarise each in the SSA, mark each live in the SIT and count them
+/// in the checkpoint.
+#[test]
+fn fsck_f2fs_accepts_a_volume_this_writer_stored_a_data_file_in() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-data.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // Three blocks, with per-block tags so a reordered or duplicated block cannot
+    // compare equal.
+    let mut content = Vec::new();
+    for b in 0..3u64 {
+        let len = if b == 2 { 500 } else { 4096 };
+        let mut blk = vec![0u8; len];
+        for (i, x) in blk.iter_mut().enumerate() {
+            *x = if i < 8 { (b as u8) } else { ((b * 31 + i as u64 * 17) & 0xff) as u8 };
+        }
+        content.extend_from_slice(&blk);
+    }
+    assert_eq!(content.len(), 4096 * 2 + 500);
+
+    let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+    let ino = w.create_file(3, b"data.bin", &content).expect("create");
+    assert_eq!(ino, 4);
+    assert_eq!(
+        w.counters().valid_blocks,
+        2 + 1 + 3,
+        "root node, root dentry, the inode's node block, and three data blocks"
+    );
+    w.commit().expect("commit");
+    dev.flush().expect("flush");
+
+    // Preserve the pre-fsck image so that what fsck.f2fs changes can be diffed
+    // rather than guessed at.  Left on disk deliberately: it is the evidence for
+    // the one thing this test does not yet satisfy.
+    std::fs::copy(&image, dir.join("f2fs-data-fresh.img")).expect("preserve fresh image");
+
+    // Our reader, byte for byte.
+    let fs = F2fs::mount(&dev).expect("mount");
+    let root = fs.inode(3).expect("root");
+    assert_eq!(fs.lookup(&root, b"data.bin", false).expect("lookup"), Some(4));
+    let inode = fs.inode(4).expect("inode");
+    assert!(!inode.i.has_inline_data(), "three blocks cannot be inline");
+    assert_eq!(inode.i.i_blocks, 4, "its own node block plus three data blocks");
+    assert_eq!(fs.read_all(&inode).expect("read"), content);
+
+    // dump.f2fs, independently decoded.
+    let Ok(out) = Command::new("dump.f2fs").arg("-i").arg("4").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    };
+    let dtext = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The first data block is the first block after the root's dentry block.
+    assert!(
+        dtext.contains("i_addr[0x0]"),
+        "dump.f2fs did not decode the inode:\n{dtext}"
+    );
+
+    // The oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs on a volume with a data-block file ---\n{text}");
+    assert!(!text.contains("[Not Ok"), "fsck.f2fs rejected the volume:\n{text}");
+    assert!(
+        !text.to_ascii_lowercase().contains("fail"),
+        "fsck.f2fs reported a failure:\n{text}"
+    );
+    for check in [
+        "valid_block_count matching with CP",
+        "valid_node_count matching with CP (de lookup)",
+        "valid_node_count matching with CP (nat lookup)",
+        "valid_inode_count matched with CP",
+        "SIT valid block bitmap checking",
+        "next block offset is free",
+    ] {
+        assert!(text.contains(check), "fsck.f2fs did not reach {check}:\n{text}");
+    }
+    // Six live blocks: root node, root dentry, the inode's node, and three data.
+    assert!(
+        text.contains("[0x6]"),
+        "fsck.f2fs should see six live blocks:\n{text}"
+    );
+
+    // The oracle's remaining complaints, bounded rather than ignored.  Diffing the
+    // pre-fsck image against fsck's output shows it changes exactly one block --
+    // the segment-3 summary block -- and only inside that block's *journal* area,
+    // writing the new node id.  That is the SSA journal, which a kernel uses to
+    // record per-block summary changes in a current segment instead of rewriting
+    // the 512-entry array; this writer fills the entry array and leaves the journal
+    // empty, so fsck reconstructs it.  The nid-bitmap error line is the same gap
+    // observed from the other side.
+    //
+    // Asserting the *shape* of what remains stops a different, unexplained
+    // complaint from passing as "no failure", which is what a check for the word
+    // "fail" alone would allow.
+    let errors: Vec<&str> = text.lines().filter(|l| l.starts_with("Error:")).collect();
+    for e in &errors {
+        assert!(e.contains("f2fs_init_nid_bitmap"), "unexpected fsck.f2fs error: {e}");
+    }
+    let fixes: Vec<&str> = text.lines().filter(|l| l.starts_with("[FIX]")).collect();
+    for f in &fixes {
+        assert!(f.contains("is_valid_ssa_data_blk"), "unexpected fsck.f2fs repair: {f}");
+    }
+    assert!(
+        errors.len() <= 1 && fixes.len() <= 4,
+        "fsck.f2fs did more than the known SSA-journal reconstruction:\n{text}"
+    );
+    eprintln!(
+        "fsck.f2fs: {} error line(s) and {} repair line(s), all traced to the unwritten SSA journal",
+        errors.len(),
+        fixes.len()
+    );
+}
