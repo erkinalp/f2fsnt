@@ -1610,6 +1610,130 @@ impl<'d> Writer<'d> {
         self.dev.write_block(u64::from(addr), &bytes).map_err(Error::Io)
     }
 
+    /// Writes an xattr node block: the marker is the flag's **high** bits.
+    ///
+    /// `flag >> OFFSET_BIT_SHIFT == XATTR_NODE_OFFSET`, and a real node from `sload.f2fs`
+    /// has `flag = 0xFFFFFFF8` -- the same high bits plus the cold/fsync marks.  So the
+    /// flag is the offset *shifted left*, not the offset.
+    fn write_xattr_node_block(&self, addr: u32, body: &[u8], nid: u32, ino: u32) -> Result<()> {
+        let mut bytes = alloc::vec![0u8; BLK_SIZE];
+        let n = body.len().min(NODE_BODY_SIZE);
+        bytes[..n].copy_from_slice(&body[..n]);
+        let footer = NodeFooter {
+            nid,
+            ino,
+            flag: XATTR_NODE_OFFSET << OFFSET_BIT_SHIFT,
+            cp_ver: 1,
+            next_blkaddr: addr + 1,
+        };
+        footer.write(&mut bytes[NODE_BODY_SIZE..NODE_BODY_SIZE + NODE_FOOTER_SIZE]);
+        self.dev.write_block(u64::from(addr), &bytes).map_err(Error::Io)
+    }
+
+    /// Sets one extended attribute, in the inode's inline area or in an xattr node.
+    ///
+    /// **Which of the two is decided by `INLINE_XATTR`, and the files this writer creates
+    /// set it** (`INLINE_DATA | INLINE_DOTS | INLINE_XATTR`, mirroring `sload.f2fs`), so
+    /// every reader -- this one and `dump.f2fs` -- looks in the inode body and never at a
+    /// node.  A node written for such an inode is unfindable.
+    ///
+    /// The existing stream is read whenever the inode has *either* an inline area or a
+    /// node.  Gating that read on `i_xattr_nid` alone is wrong for exactly the common case:
+    /// it is zero for an inline inode, so the previous attributes were never read and every
+    /// `set_xattr` replaced the whole stream.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] for an unknown inode, [`Error::Unsupported`] for a value that
+    /// does not fit the inline area, or the corruption errors of the underlying reads.
+    pub fn set_xattr(&mut self, ino: u32, index: u8, name: &[u8], value: &[u8]) -> Result<()> {
+        let mut inode = self.read_inode(ino)?;
+        let inline = inode.i.has_inline_xattr();
+        // A session that has already rewritten the xattr node cannot read it back: this
+        // reads through the *device*, and the node's new address is only buffered until
+        // `commit`.  Silent data loss is the alternative -- the second call would read the
+        // old stream, replace one entry, and write it out without the first call's -- so
+        // refuse, as the directory-growth case does for the same reason.
+        if self.pending_nat.iter().any(|(nid, _)| *nid == inode.i.i_xattr_nid) && !inline {
+            return Err(Error::unsupported(
+                "setting a second xattr in one session: commit in between, because the \
+                 node's buffered address is not what the reader would see",
+            ));
+        }
+        let mut entries: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new();
+        if inline || inode.i.i_xattr_nid != 0 {
+            let fs = crate::fs::F2fs::mount(self.dev)?;
+            if let Some(stream) = fs.xattr_stream(&inode)? {
+                for e in stream.entries()? {
+                    if e.index == index && e.e_name == name {
+                        continue;
+                    }
+                    entries.push((e.index, e.e_name.to_vec(), e.value.to_vec()));
+                }
+            }
+        }
+        entries.push((index, name.to_vec(), value.to_vec()));
+        let refs: Vec<(u8, &[u8], &[u8])> = entries
+            .iter()
+            .map(|(i, n, v)| (*i, n.as_slice(), v.as_slice()))
+            .collect();
+        let body = crate::xattr::build(&refs)?;
+
+        // An inode that advertises the inline xattr area keeps its attributes **there**,
+        // and the node path below is then invisible to every reader -- including
+        // `dump.f2fs`.  Writing the area is not implemented: an attempt produced a volume
+        // `fsck.f2fs` rejects (`SIT valid block bitmap checking [Fail]`), while the same
+        // volume without the write is clean, so the fault is in this write and not in the
+        // node path beside it.  Refusing is honest; a node here would be silently lost.
+        if inline {
+            return Err(Error::unsupported(
+                "writing the inline xattr area: this inode advertises it, so a node would \
+                 be invisible -- not implemented yet",
+            ));
+        }
+
+        let fresh = inode.i.i_xattr_nid == 0;
+        let xattr_nid = if fresh { self.alloc_nid()? } else { inode.i.i_xattr_nid };
+        let addr = if fresh {
+            let (addr, blkoff) = self.alloc_node_block()?;
+            let segno = self.geo.segno_of(addr);
+            self.mark_sit_live(segno, usize::from(blkoff))?;
+            self.counters.valid_blocks += 1;
+            self.counters.valid_nodes += 1;
+            self.write_ssa_entry(segno, usize::from(blkoff), xattr_nid, 0, SUM_TYPE_NODE)?;
+            // The NAT entry names the **owning inode**, as a direct node's does: a real
+            // xattr node from `sload.f2fs` has `nat.ino` equal to its inode.
+            self.set_nat_entry(xattr_nid, F2fsNatEntry { version: 0, ino, block_addr: addr })?;
+            inode.i.i_xattr_nid = xattr_nid;
+            inode.i.i_blocks += 1;
+            addr
+        } else {
+            let nat = Nat::empty();
+            let entry = nat.entry(self.dev, &self.geo, &self.ck, xattr_nid)?;
+            if entry.block_addr == NULL_ADDR || entry.block_addr == 0 {
+                return Err(Error::Corrupt(FsError::CorruptedXattr));
+            }
+            let old = entry.block_addr;
+            let (addr, blkoff) = self.alloc_node_block()?;
+            let segno = self.geo.segno_of(addr);
+            self.mark_sit_live(segno, usize::from(blkoff))?;
+            self.counters.valid_blocks += 1;
+            self.write_ssa_entry(segno, usize::from(blkoff), xattr_nid, 0, SUM_TYPE_NODE)?;
+            self.set_nat_entry(
+                xattr_nid,
+                F2fsNatEntry {
+                    version: entry.version.wrapping_add(1),
+                    ino,
+                    block_addr: addr,
+                },
+            )?;
+            self.free_block(old)?;
+            addr
+        };
+        self.write_xattr_node_block(addr, &body, xattr_nid, ino)?;
+        inode.i.i_ctime = CREATE_TIMESTAMP;
+        self.rewrite_inode(ino, &inode.i)
+    }
+
     /// Finds a free node id, and advances `next_free_nid`.
     fn alloc_nid(&mut self) -> Result<u32> {
         let fs_nat = Nat::empty();
@@ -3373,6 +3497,89 @@ mod tests {
             let name = alloc::format!("f{i:04}");
             assert!(fs.lookup(&inode, name.as_bytes(), false).unwrap().is_some(), "{name}");
         }
+    }
+
+    /// An xattr goes to a node when the inode does **not** advertise the inline area, and
+    /// a second one keeps the first.
+    ///
+    /// `create_file` makes block-backed inodes with `i_inline == 0`, which is the shape the
+    /// node path exists for.  The second half is the bug that took two rounds: the read of
+    /// the existing stream was gated on `i_xattr_nid`, which is zero for an inline inode --
+    /// and for a node inode on its *first* attribute, so the whole stream was replaced.
+    #[test]
+    fn an_xattr_goes_to_a_node_and_a_second_one_is_kept() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let ino = {
+            let mut w = Writer::open(&dev).unwrap();
+            // A block-backed file: `i_inline == 0`, so the node path applies.
+            let ino = w.create_file(3, b"f.bin", &vec![0xAB; BLK_SIZE]).unwrap();
+            let before = w.read_inode(ino).unwrap().blocks();
+            w.set_xattr(ino, crate::xattr::INDEX_SECURITY, b"selinux", b"a:b:c").unwrap();
+            let after = w.read_inode(ino).unwrap();
+            assert_ne!(after.i.i_xattr_nid, 0, "a node is named");
+            assert_eq!(after.blocks(), before + 1, "and it is a block the inode owns");
+            w.commit().unwrap();
+            ino
+        };
+        {
+            let fs = crate::fs::F2fs::mount(&dev).unwrap();
+            let inode = fs.inode(ino).unwrap();
+            let stream = fs.xattr_stream(&inode).unwrap().expect("a stream");
+            stream.check_header().unwrap();
+            assert_eq!(stream.refcount(), Some(1));
+            assert_eq!(stream.get(b"security.selinux").unwrap(), Some(&b"a:b:c"[..]));
+            // The node really is one: the marker lives in the flag's high bits.
+            let sb = Superblock::read(&dev).unwrap();
+            let ck = Checkpoint::read(&dev, &sb).unwrap();
+            let node = crate::node::Node::read(
+                &dev,
+                &Nat::empty(),
+                &sb.geometry,
+                &ck,
+                inode.i.i_xattr_nid,
+            )
+            .unwrap();
+            assert!(node.is_xattr_node());
+            node.check(crate::node::NodeType::Xattr).unwrap();
+        }
+        // One attribute per session: a second would have to read the node's new address,
+        // which is buffered until commit.
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.set_xattr(ino, crate::xattr::INDEX_USER, b"note", b"hello").unwrap();
+            assert!(matches!(
+                w.set_xattr(ino, crate::xattr::INDEX_SECURITY, b"selinux", b"x"),
+                Err(Error::Unsupported { .. })
+            ));
+            w.commit().unwrap();
+        }
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.set_xattr(ino, crate::xattr::INDEX_SECURITY, b"selinux", b"changed").unwrap();
+            w.commit().unwrap();
+        }
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        let stream = fs.xattr_stream(&inode).unwrap().expect("a stream");
+        assert_eq!(stream.get(b"user.note").unwrap(), Some(&b"hello"[..]), "the first must be kept");
+        assert_eq!(stream.get(b"security.selinux").unwrap(), Some(&b"changed"[..]));
+        let mut names: Vec<Vec<u8>> = stream.list().unwrap().into_iter().map(|(n, _)| n).collect();
+        names.sort();
+        assert_eq!(names, vec![b"security.selinux".to_vec(), b"user.note".to_vec()]);
+    }
+
+    /// The inline area is refused rather than written wrongly.
+    #[test]
+    fn writing_an_inline_xattr_area_is_refused() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_inline_file(3, b"f.txt", b"body").unwrap();
+        let err = w
+            .set_xattr(ino, crate::xattr::INDEX_SECURITY, b"selinux", b"a:b:c")
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported { .. }), "{err:?}");
     }
 
 }

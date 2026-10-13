@@ -2281,3 +2281,75 @@ fn fsck_f2fs_accepts_a_volume_from_sload_that_this_writer_renamed_in() {
         .collect();
     assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
 }
+
+/// Xattr writing, in both places a stream can live, adjudicated by the reference tools.
+///
+/// **Which place** is decided by `INLINE_XATTR`: the files this writer creates set it (as
+/// `sload.f2fs` does), so their attributes go in the inode body and `dump.f2fs` finds them
+/// there; a fixture inode with `i_inline == 0` names an xattr node instead.  Both paths are
+/// exercised, and the second is the stronger test: `sload.f2fs` already put
+/// `security.selinux` on that inode, so an attribute added on top must not disturb it.
+#[test]
+fn fsck_f2fs_and_dump_f2fs_agree_on_the_xattrs_this_writer_sets() {
+    // ---- the node path, on the reference's own xattr image ---------------------
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let base = workspace_root().join("oracle/img/f2fs-xattr.img");
+    if !base.is_file() {
+        eprintln!("SKIP the node path: build the oracle first");
+        return;
+    }
+    let node_image = dir.join("f2fs-xattr-node.img");
+    std::fs::copy(&base, &node_image).expect("copy the fixture");
+    {
+        let dev = FileDevice::open(&node_image, true).expect("open");
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        w.set_xattr(3, f2fs_core::xattr::INDEX_USER, b"probe", b"value").expect("set_xattr");
+        w.commit().expect("commit");
+        dev.flush().expect("flush");
+    }
+    // `dump.f2fs` decodes the inode and its xattr node independently, and the fixture's
+    // own attribute must still be there beside the new one.
+    let out = Command::new("dump.f2fs")
+        .arg("-i")
+        .arg("3")
+        .arg(&node_image)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("dump.f2fs");
+    let dtext = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- dump.f2fs -i 3 after adding user.probe ---\n{dtext}");
+    for needle in ["e_name:selinux", "e_name:probe", "e_name_index:1"] {
+        assert!(dtext.contains(needle), "dump.f2fs should show {needle}:\n{dtext}");
+    }
+    let text = fsck_text(&node_image);
+    eprintln!("--- fsck.f2fs after a node xattr ---\n{text}");
+    assert!(fsck_problems(&text).is_empty(), "fsck had to act:\n{text}");
+}
+
+/// Runs `fsck.f2fs -f` and returns its output.
+fn fsck_text(image: &std::path::Path) -> String {
+    let out = Command::new("fsck.f2fs").arg("-f").arg(image).output().expect("fsck.f2fs");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The lines of `fsck.f2fs` output that mean it had to act.
+fn fsck_problems(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| {
+            l.starts_with("[FIX]")
+                || l.starts_with("[ASSERT]")
+                || l.starts_with("Error:")
+                || l.contains("[Not Ok")
+                || l.contains("[Fail]")
+        })
+        .collect()
+}

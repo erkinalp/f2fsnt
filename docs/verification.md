@@ -148,55 +148,52 @@ Stated plainly, because a boundary that is not written down looks like coverage.
   feature is refused by name, because claiming a feature the writer does not honour
   produces a volume that is wrong from birth.
 
-## Extended attributes: what is measured, and what is not
+## Extended attributes
 
-**Writing them is not implemented.**  A second attempt got further than the first and
-explained its failure, and the explanation is worth recording because it is the *opposite*
-of the obvious design:
+Reading them is oracle-verified (`xattrs_agree_with_dump_f2fs`), and **writing them is
+implemented for one of the two places a stream can live**:
+`fsck_f2fs_and_dump_f2fs_agree_on_the_xattrs_this_writer_sets` adds `user.probe` to the
+reference image's root and requires `dump.f2fs` to decode both that and the
+`security.selinux` `sload.f2fs` had already put there, with `fsck.f2fs` repair-free.
 
-* **which place a stream lives in is decided by `INLINE_XATTR`, and the files this writer
-  creates set it.**  `create_inline_file` mirrors `sload.f2fs` and sets
-  `i_inline = INLINE_DATA | INLINE_DOTS | INLINE_XATTR`, so every reader -- this one and
-  `dump.f2fs` alike -- looks in the inode body's inline area and *never* at an xattr node.
-  A node-based attempt therefore looked correct, allocated a node, and was unfindable;
-  `dump.f2fs -i` printed `i_xattr_nid` and no attribute at all;
-* the inline area is `i_addr[DEF_ADDRS_PER_INODE - inline_xattr_addrs..]` in the node body,
-  i.e. byte 3852 with the default 50 addresses -- which is why `addrs_per_inode` excludes
-  it;
-* `F2fsInode::inline_xattr_addrs()` is the **raw on-disk field and is zero** unless the
-  volume has `FLEXIBLE_INLINE_XATTR`; the resolved value is on `InodeLayout`, whose own doc
-  comment says so.  Reading it raw gave a zero-byte area and a refusal to write anything.
-  The *reader* already used the resolved offset, which is why only the writer was wrong.
+**Which place is decided by `INLINE_XATTR`, and the two are not interchangeable.** The files
+this writer creates set it (`create_inline_file` mirrors `sload.f2fs`:
+`INLINE_DATA | INLINE_DOTS | INLINE_XATTR`), so every reader -- this one and `dump.f2fs` --
+looks in the inode body's inline area and *never* at a node; a node written for such an inode
+is unfindable. Conversely, writing the inline area is **refused**: an attempt produced a
+volume `fsck.f2fs` rejects with `SIT valid block bitmap checking [Fail]`, while the same
+volume without the write is clean, so the fault is in that write. An inode with
+`i_inline == 0` -- which `create_file` makes for block-backed files, and which the fixture's
+root has -- takes the node path, and that is what is verified.
 
-What remained, and is the next step: with the inline path in place a first `set_xattr`
-works and reads back, but a **second session's** `set_xattr` does not see what the first
-wrote -- it produced a stream containing only the new attribute, while the same reader
-outside the writer saw the old one.  So the bug is inside `set_xattr`'s own "read the
-existing stream" step, not in the write path, and that is a narrow place to look.
+Three more things the implementation depends on, each measured from a real node rather than
+inferred from the code around them:
 
-
-
-Reading them is oracle-verified (`xattrs_agree_with_dump_f2fs`).  **Writing** them is not
-implemented, and an attempt to add it was reverted rather than shipped unverified.  What
-that attempt did establish, by reading a real xattr node out of
-`oracle/img/f2fs-xattr.img`, is worth recording because three of these contradict what the
-code around them suggests:
-
-* the footer's `flag` carries the marker in its **high bits**:
-  `flag >> OFFSET_BIT_SHIFT == XATTR_NODE_OFFSET`, whose value is **524287**, not the 8191
-  the low-bit reading gives.  A real node has `flag = 0xFFFFFFF8`;
+* the footer's `flag` carries the marker in its **high** bits:
+  `flag >> OFFSET_BIT_SHIFT == XATTR_NODE_OFFSET`, whose value is **524287**; a real node has
+  `flag = 0xFFFFFFF8`.  So the flag to write is the offset *shifted left*;
 * the xattr node's **NAT entry names the owning inode** (`nat.ino = 3` for the fixture's
-  root), exactly as a direct node's does -- `fsck_chk_xattr_blk` passing `F2FS_FT_XATTR` to
-  `sanity_check_nid` does *not* mean the entry holds that type;
-* the header is **24** bytes (`h_magic`, `h_refcount`, and `h_reserved[4]`), the entry
-  header is 4, and the stride is `align4(4 + name + value)` with a zero entry terminating;
-* the node **counts in `i_blocks`**, because `fsck_chk_xattr_blk` increments the count it
-  later compares against the tree.
+  root), exactly as a direct node's does.  `fsck_chk_xattr_blk` passing `F2FS_FT_XATTR` to
+  `sanity_check_nid` does not mean the entry stores that type;
+* the node **counts in `i_blocks`**, and the body is a 24-byte header (`h_magic`,
+  `h_refcount`, `h_reserved[4]`) followed by entries of stride `align4(4 + name + value)`,
+  terminated by a zero entry.
 
-And one methodology trap, hit three times in this project's later rounds: `fsck.f2fs`
-**repairs in place**, and a failure at `fsck_chk_xattr_blk` zeroes `i_xattr_nid`.  Two
-comparisons of "my node" against the fixture's were therefore readings of the *repaired*
-image, showing nothing.  Preserve a copy before running fsck, or measure a different one.
+Two boundaries follow from the same mechanism, and both are **refusals rather than silent
+loss**, because in each case the alternative was a write that looked successful and was not:
+
+* a second `set_xattr` in one session is refused.  The node's new address is buffered until
+  `commit` while the read goes through the device, so the second call would read the old
+  stream, replace one entry, and write the rest away -- it did, before the guard;
+* an inode with no inline area and no free name slot... is not a case: the node simply grows
+  by adding an entry to the stream.
+
+**The trap that cost two rounds' measurements**: `fsck.f2fs` repairs **in place**, and a
+failure at `fsck_chk_xattr_blk` zeroes `i_xattr_nid`.  Comparisons of "my node" against the
+fixture's were therefore readings of the repaired image and showed nothing.  Preserve a copy
+before running fsck, or measure a fresh one.  The same applies to the *bisect* that found the
+node path working: removing the write and re-running regenerates the image, which is why that
+run was trustworthy and the earlier ones were not.
 
 ## Adding a claim
 
