@@ -1619,3 +1619,115 @@ fn fsck_f2fs_accepts_a_volume_this_writer_made_a_directory_in() {
         assert!(line.contains(want), "{why}: {line}");
     }
 }
+
+/// The write-direction oracle for the `rmdir` half of the lifecycle, and for the
+/// whole mutation set at once: create a directory, put a file in it, remove the
+/// file, remove the directory -- then require `fsck.f2fs` to accept a volume whose
+/// accounting has **unwound exactly back to a freshly formatted one**.
+///
+/// That end state is the strong statement: a leak would show up as a live block
+/// with nothing referring to it, and an over-free as `valid_block_count matching
+/// with CP` failing.  Both mkdir and rmdir also rewrite the parent inode, so this
+/// exercises the SSA version carry on every step.
+#[test]
+fn fsck_f2fs_accepts_a_volume_after_a_full_create_and_remove_lifecycle() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-lifecycle.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // The baseline a fresh format leaves: two live blocks, one inode, one node.
+    let baseline = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp");
+        (ck.raw.valid_block_count, ck.raw.valid_inode_count, ck.raw.valid_node_count)
+    };
+    assert_eq!(baseline, (2, 1, 1));
+
+    // mkdir, then a file inside it.  A commit between them because a node created
+    // in one session is not visible to `read_inode` until its NAT entry is written.
+    let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+    let sub = w.mkdir(3, b"sub").expect("mkdir");
+    w.commit().expect("commit");
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    let file = w.create_file(sub, b"inside.bin", &vec![0x5A; 9000]).expect("create");
+    w.commit().expect("commit");
+
+    let grown = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp");
+        (ck.raw.valid_block_count, ck.raw.valid_inode_count, ck.raw.valid_node_count)
+    };
+    assert_eq!(grown, (2 + 2 + 1 + 3, 3, 3), "directory, file node and three data blocks");
+
+    // Remove the file, then the directory.  The directory is not empty until the
+    // file is gone, which is the order the check forces.
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    w.unlink(sub, b"inside.bin").expect("unlink");
+    w.commit().expect("commit");
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    w.rmdir(3, b"sub").expect("rmdir");
+    w.commit().expect("commit");
+    dev.flush().expect("flush");
+
+    // Back to the baseline, exactly.
+    let after = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp");
+        (
+            ck.raw.valid_block_count,
+            ck.raw.valid_inode_count,
+            ck.raw.valid_node_count,
+        )
+    };
+    assert_eq!(after, baseline, "the accounting must unwind exactly");
+
+    // Our reader agrees, and the volume looks freshly formatted.
+    let fs = F2fs::mount(&dev).expect("mount");
+    let root = fs.inode(3).expect("root");
+    assert_eq!(root.links(), 2);
+    assert_eq!(fs.lookup(&root, b"sub", false).expect("lookup"), None);
+    assert!(fs.inode(sub).is_err());
+    assert!(fs.inode(file).is_err());
+    let mut names = Vec::new();
+    fs.readdir(&root, |e| {
+        names.push(e.name.clone());
+        Ok(())
+    })
+    .expect("readdir");
+    assert_eq!(names, vec![b".".to_vec(), b"..".to_vec()]);
+
+    // The oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after create, mkdir, unlink and rmdir ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[FIX]") || l.starts_with("Error:") || l.contains("[Not Ok"))
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+    for (needle, want, why) in [
+        ("valid_block_count matching with CP", "[0x2]", "the formatted baseline"),
+        ("valid_node_count matching with CP (de lookup)", "[0x1]", "only the root"),
+        ("valid_node_count matching with CP (nat lookup)", "[0x1]", "the NAT must agree"),
+        ("valid_inode_count matched with CP", "[0x1]", "only the root"),
+        ("SIT valid block bitmap checking", "[Ok..]", "every freed block left the bitmap consistent"),
+        ("Unreachable nat entries", "[0x0]", "nothing dangling"),
+        ("other corrupted bugs", "[Ok..]", "nothing else"),
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("fsck.f2fs did not run its {needle} check:\n{text}"));
+        assert!(line.contains(want), "{why}: {line}");
+    }
+}

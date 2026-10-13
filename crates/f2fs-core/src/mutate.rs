@@ -66,6 +66,23 @@ use crate::BlockDevice;
 /// because a driver would supply the current time here.
 pub const CREATE_TIMESTAMP: u64 = 1_791_916_481;
 
+/// A dentry located for removal.
+#[derive(Debug)]
+struct FoundDentry {
+    /// The directory block holding it.
+    addr: u32,
+    /// That block's contents, to be modified and written back.
+    block: Vec<u8>,
+    /// The slot the entry lives in, and the first of the name's slots.
+    slot: usize,
+    /// The inode the entry names.
+    ino: u32,
+    /// The name's on-disk length, which decides how many slots it spans.
+    name_len: u16,
+    /// `F2FS_FT_*`, which decides whether `unlink` or `rmdir` applies.
+    file_type: u8,
+}
+
 /// A prepared dentry insertion point.
 #[derive(Debug)]
 struct DentryTarget {
@@ -625,6 +642,78 @@ impl<'d> Writer<'d> {
     /// [`Error::NotFound`] if the name is absent, [`Error::Unsupported`] if it
     /// names a directory (that needs `rmdir`), plus I/O and corruption errors.
     pub fn unlink(&mut self, parent_ino: u32, name: &[u8]) -> Result<()> {
+        let mut found = self.find_dentry(parent_ino, name)?;
+        // `F2FS_FT_DIR`.  A directory's removal also has to drop the parent's link
+        // count and verify emptiness, so it is a separate operation.
+        if found.file_type == 2 {
+            return Err(Error::unsupported("removing a directory needs rmdir"));
+        }
+        // Release the storage *before* clearing the name, so that a failure
+        // part-way through leaves a file that is still reachable rather than a leak
+        // with nothing referring to it.
+        let inode = self.read_inode(found.ino)?;
+        self.free_inode(found.ino, &inode)?;
+        self.clear_dentry(&mut found)
+    }
+
+    /// Removes an empty directory.
+    ///
+    /// This is `mkdir` in reverse: the directory owns a block of its own and a
+    /// link in its parent, so removing one releases its node and data blocks
+    /// through [`Writer::free_inode`], drops the parent's link count through
+    /// [`Writer::rewrite_inode`] -- which is what carries the parent's data
+    /// summaries with its bumped NAT version -- and clears the entry.  It must be
+    /// empty first, or removing it would orphan the names inside it.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the name is absent, [`Error::NotADirectory`] if it
+    /// names a file, [`Error::Unsupported`] if the directory is not empty or uses
+    /// inline dentries, plus I/O and corruption errors.
+    pub fn rmdir(&mut self, parent_ino: u32, name: &[u8]) -> Result<()> {
+        let mut found = self.find_dentry(parent_ino, name)?;
+        if found.file_type != 2 {
+            return Err(Error::NotADirectory);
+        }
+        let dir = self.read_inode(found.ino)?;
+        if dir.i.has_inline_dentry() {
+            return Err(Error::unsupported("removing an inline-dentry directory"));
+        }
+        // Emptiness: the directory's own block holds `.` and `..` and nothing else.
+        let daddr = self.data_at(&dir, 0)?;
+        if daddr == NULL_ADDR {
+            return Err(Error::Corrupt(FsError::CorruptedDirent));
+        }
+        let mut occupants = 0usize;
+        {
+            let block = self.read_block(daddr)?;
+            let view = DentryView::block(&block);
+            view.for_each(|_slot, _de, nm| {
+                if !crate::nt::is_dot_entry(nm) {
+                    occupants += 1;
+                }
+                Ok(())
+            })?;
+        }
+        if occupants != 0 {
+            return Err(Error::unsupported("the directory is not empty"));
+        }
+        // The directory's own storage first, so that a failure leaves a reachable
+        // directory rather than a leak with nothing referring to it.
+        self.free_inode(found.ino, &dir)?;
+        // Then the parent's link, which is exactly what mkdir added.
+        let mut parent = self.read_inode(parent_ino)?;
+        parent.i.i_links = parent.i.i_links.saturating_sub(1);
+        parent.i.i_mtime = CREATE_TIMESTAMP;
+        parent.i.i_ctime = CREATE_TIMESTAMP;
+        self.rewrite_inode(parent_ino, &parent.i)?;
+        self.clear_dentry(&mut found)
+    }
+
+    /// Locates a name in a one-block directory, for removal.
+    ///
+    /// Shared by `unlink` and `rmdir` so that the two cannot disagree about which
+    /// slot a name occupies or how many slots it spans.
+    fn find_dentry(&self, parent_ino: u32, name: &[u8]) -> Result<FoundDentry> {
         if name.is_empty() || name.len() > F2FS_NAME_LEN {
             return Err(Error::NameTooLong);
         }
@@ -636,45 +725,41 @@ impl<'d> Writer<'d> {
         if addr == NULL_ADDR {
             return Err(Error::Corrupt(FsError::CorruptedDirent));
         }
-        let mut block = self.read_block(addr)?;
-        let mut found: Option<(usize, u32, u16, u8)> = None;
-        {
+        let block = self.read_block(addr)?;
+        let hit = {
             let view = DentryView::block(&block);
+            let mut hit: Option<(usize, u32, u16, u8)> = None;
             view.for_each(|slot, de, nm| {
                 if nm == name {
-                    found = Some((slot, de.ino, de.name_len, de.file_type));
+                    hit = Some((slot, de.ino, de.name_len, de.file_type));
                 }
                 Ok(())
             })?;
-        }
-        let (slot, ino, name_len, file_type) = found.ok_or(Error::NotFound)?;
-        // `F2FS_FT_DIR`.  A directory's removal also has to drop the parent's link
-        // count and verify emptiness, so it is a separate operation.
-        if file_type == 2 {
-            return Err(Error::unsupported("removing a directory needs rmdir"));
-        }
+            hit
+        };
+        let (slot, ino, name_len, file_type) = hit.ok_or(Error::NotFound)?;
+        Ok(FoundDentry { addr, block, slot, ino, name_len, file_type })
+    }
 
-        // Release the storage *before* clearing the name, so that a failure
-        // part-way through leaves a file that is still reachable rather than a leak
-        // with nothing referring to it.
-        let inode = self.read_inode(ino)?;
-        self.free_inode(ino, &inode)?;
-
-        // Clear every slot the name occupied.  An entry lives only at the first
-        // slot, but the name spans all of them, and every bitmap bit must go --
-        // the mirror of the insert path, where marking only one bit let the next
-        // name be written inside this one's name bytes.
-        let slots = dentry_slots(usize::from(name_len));
+    /// Clears every slot a name occupied and writes the block back.
+    ///
+    /// An entry lives only at the first slot, but the name spans all of them, and
+    /// every bitmap bit must go -- the mirror of the insert path, where marking only
+    /// one bit let the next name be written inside this one's name bytes.
+    fn clear_dentry(&self, d: &mut FoundDentry) -> Result<()> {
+        let slots = dentry_slots(usize::from(d.name_len));
         for i in 0..slots {
-            crate::bit::clear_bit_le(slot + i, &mut block[..]);
+            crate::bit::clear_bit_le(d.slot + i, &mut d.block[..]);
         }
-        let eoff = DENTRY_OFF + slot * F2fsDirEntry::SIZE;
-        block[eoff..eoff + F2fsDirEntry::SIZE].fill(0);
-        let noff = FILENAME_OFF + slot * F2FS_SLOT_LEN;
+        let eoff = DENTRY_OFF + d.slot * F2fsDirEntry::SIZE;
+        d.block[eoff..eoff + F2fsDirEntry::SIZE].fill(0);
+        let noff = FILENAME_OFF + d.slot * F2FS_SLOT_LEN;
         let nend = (noff + slots * F2FS_SLOT_LEN)
             .min(FILENAME_OFF + NR_DENTRY_IN_BLOCK * F2FS_SLOT_LEN);
-        block[noff..nend].fill(0);
-        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
+        d.block[noff..nend].fill(0);
+        self.dev
+            .write_block(u64::from(d.addr), &d.block)
+            .map_err(Error::Io)
     }
 
     /// Releases an inode's storage: its data blocks, its node block, and its nid.
@@ -1765,6 +1850,127 @@ mod tests {
         let off = 2 * SUM_JOURNAL_SIZE;
         assert_eq!(u32::from_le_bytes(ds[off..off + 4].try_into().unwrap()), 3);
         assert_eq!(ds[off + 4], root_version, "the pack's copy must agree too");
+    }
+
+    /// `rmdir` is `mkdir` in reverse and reuses the same two helpers, so it also
+    /// exercises the SSA version carry on a second path: dropping the parent's link
+    /// count rewrites the parent's inode, which bumps its NAT version.
+    #[test]
+    fn rmdir_removes_an_empty_directory_and_returns_its_storage() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let baseline = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        assert_eq!(baseline, 2);
+
+        let mut w = Writer::open(&dev).unwrap();
+        let dir = w.mkdir(3, b"sub").unwrap();
+        assert_eq!(w.counters().valid_blocks, baseline + 2);
+        w.commit().unwrap();
+
+        // It exists, and the parent carries its extra link.
+        let fs = F2fs::mount(&dev).unwrap();
+        assert_eq!(fs.inode(3).unwrap().links(), 3);
+        assert_eq!(
+            fs.lookup(&fs.inode(3).unwrap(), b"sub", false).unwrap(),
+            Some(dir)
+        );
+        drop(fs);
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.rmdir(3, b"sub").unwrap();
+        assert_eq!(w.counters().valid_blocks, baseline, "both of its blocks came back");
+        w.commit().unwrap();
+
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_block_count, baseline);
+        assert_eq!(after.raw.valid_inode_count, 1);
+        assert_eq!(after.raw.valid_node_count, 1);
+        // The reader refuses a SIT that disagrees with the checkpoint.
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), baseline);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(root.links(), 2, "the parent's link went back");
+        assert_eq!(fs.lookup(&root, b"sub", false).unwrap(), None);
+        assert!(fs.inode(dir).is_err());
+        let mut names = Vec::new();
+        fs.readdir(&root, |e| {
+            names.push(e.name.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, vec![b".".to_vec(), b"..".to_vec()]);
+        drop(fs);
+
+        // The released node id is reusable, as after unlink.
+        let mut w = Writer::open(&dev).unwrap();
+        assert_eq!(w.mkdir(3, b"again").unwrap(), dir);
+    }
+
+    /// A directory that still holds names must not be removable: doing so would
+    /// orphan everything inside it.
+    #[test]
+    fn rmdir_refuses_a_directory_that_is_not_empty() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let dir = w.mkdir(3, b"sub").unwrap();
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_inline_file(dir, b"inside.txt", b"x").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        assert!(
+            matches!(w.rmdir(3, b"sub"), Err(Error::Unsupported { .. })),
+            "a non-empty directory must be refused"
+        );
+        // Refused means refused: the directory is untouched.
+        let fs = F2fs::mount(&dev).unwrap();
+        assert_eq!(fs.inode(dir).unwrap().links(), 2);
+        assert_eq!(
+            fs.lookup(&fs.inode(dir).unwrap(), b"inside.txt", false).unwrap().is_some(),
+            true
+        );
+        drop(fs);
+
+        // Emptying it first makes it removable, and the counts unwind exactly.
+        let sb = Superblock::read(&dev).unwrap();
+        let before = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        let mut w = Writer::open(&dev).unwrap();
+        w.unlink(dir, b"inside.txt").unwrap();
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        w.rmdir(3, b"sub").unwrap();
+        w.commit().unwrap();
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_block_count, 2, "back to the formatted baseline");
+        assert_eq!(after.raw.valid_inode_count, 1);
+        assert_eq!(before, 5, "the file plus the directory");
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(root.links(), 2);
+        assert_eq!(fs.lookup(&root, b"sub", false).unwrap(), None);
+    }
+
+    #[test]
+    fn rmdir_and_unlink_refuse_each_others_targets() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        w.mkdir(3, b"adir").unwrap();
+        w.create_inline_file(3, b"afile", b"x").unwrap();
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        assert!(matches!(w.unlink(3, b"adir"), Err(Error::Unsupported { .. })));
+        assert_eq!(w.rmdir(3, b"afile").unwrap_err(), Error::NotADirectory);
+        assert_eq!(w.rmdir(3, b"absent").unwrap_err(), Error::NotFound);
+        assert_eq!(w.unlink(3, b"absent").unwrap_err(), Error::NotFound);
+        // Neither removes the dot entries, which are real on-disk names.
+        assert!(w.rmdir(3, b"..").is_err());
+        assert!(w.unlink(3, b".").is_err());
     }
 
     #[test]
