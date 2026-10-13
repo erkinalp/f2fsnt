@@ -113,25 +113,31 @@ Stated plainly, because a boundary that is not written down looks like coverage.
 * **No live mount.** `/dev/fuse`, `/dev/loop*` and root are all absent on the build
   host, so no kernel ever mounts one of these volumes. All access is through the
   crate's own `BlockDevice` and the reference tools.
-* **Every write-path test so far starts by formatting its own image, and writing into a
-  volume built by `sload.f2fs` does corrupt it.**  Measured, not inferred: `fsck.f2fs -f`
-  on a copy of the pristine fixture reports **zero** fixes, and after this writer renames
-  25 names inside its 601-entry directory it reports a run of
-  `[FIX] (is_valid_ssa_node_blk) Set node summary 0x8 -> [0x17] [0x2000]` and
-  `[FIX] (is_valid_ssa_data_blk) Set data summary 0x14 -> [0x1c] [0x0] [0x3cb]`.
-  Decoded against `fsck.c`, those say: segment 8's block at 8192 should be summarised as
-  node 23, and a block in segment 20 as `{nid 28, version 0, ofs_in_node 971}`.
-  Two things make this narrower than it first looked.  The fixture's cursors are
-  `cur_node_segno = [0,1,2]` and `cur_data_segno = [3,59,29]`, so **segments 8 and 20 are
-  closed**, and their summaries live in the SSA area -- *not* in the pack.  And the
-  entries being corrected name a *different* holder than the one already there, which only
-  a write of a summary entry can cause.  So the fault is in what this writer writes into
-  the SSA area of a **closed** segment, most likely while a rename carries its child's
-  data summaries with the child's bumped NAT version (`rewrite_inode` ->
-  `set_ssa_version`); `set_ssa_version` itself only rewrites the version byte, so the nid
-  must be coming from somewhere else.  The earlier claim here -- that the pack's entries
-  for a *current* segment were the cause -- was wrong, and an attempt to fix it by
-  filling the SSA area from the pack changed nothing.
+* **Writing into a volume this repository did not format still fails, and the cause is now
+  measured rather than guessed.**  `fsck.f2fs -f` on a copy of the pristine fixture reports
+  zero fixes.  Then `Writer::open` followed by `commit` -- **with no operation at all** --
+  changes exactly five blocks, all in the checkpoint area, and makes fsck act: the pack was
+  rebuilt from state the writer did not have.  Two separate faults came out of that, and
+  both were fixed and measured:
+  * `commit` left the incoming `cp_pack_total_block_count` and `ckpt_flags` in place while
+    writing the *compacted* layout.  The reference *locates* a summary block from those
+    fields (`sum_blk_addr(sbi, NR_CURSEG_NODE_TYPE, i)` is
+    `cp + cp_pack_total_block_count - 4 + i`), so its node summaries ended up where nothing
+    would look.  Every volume this repository formats is compacted, which is why it never
+    showed.  `commit` now declares the layout it writes; the node fixes went from 124 to
+    **zero**.
+  * A **current** segment's summary lives only in the checkpoint pack: the kernel writes a
+    segment's SSA block when the segment is *closed*, so on a foreign volume the SSA area
+    lacks the entries for the blocks those segments already held -- and the next pack is
+    built from the SSA area.  `commit` now completes those entries from the live pack
+    first, merging field by field (the pack supplies the holder, the SSA area keeps a
+    version this session may have carried to it).  Verified directly: after a no-op commit,
+    `SSA[segment 20]` reads `nid 28` with `ofs_in_node 971..976`, exactly what fsck asks
+    for.
+  **What is left**: 98 fixes, all `is_valid_ssa_data_blk` for segment 20 -- the WARM_DATA
+  cursor.  The SSA area for it is right, so the last piece is inside `commit`'s own packing
+  of the three data cursors into the compacted block, which does not yet reproduce the
+  reference's walk for a cursor other than the first.
 
 * **Indirect nodes are one level deep.** A file past `923 + 1018` blocks is refused
   (`a_file_needing_a_second_level_of_indirect_nodes_is_refused`), not truncated.

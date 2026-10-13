@@ -176,6 +176,17 @@ pub struct Writer<'d> {
     /// Which pack the next commit goes to, and with which version.
     next_pack: Pack,
     next_ver: u64,
+    /// The current cursors as they were when this session opened.
+    ///
+    /// A **current** segment's summary lives only in the checkpoint pack: the kernel
+    /// writes a segment's SSA block when the segment is **closed**.  On a volume this
+    /// writer did not create, the SSA area is therefore missing the entries for the blocks
+    /// those segments already held -- and the next pack, built from the SSA area, would
+    /// carry a stale summary for every one of them.
+    initial_data_segno: [u32; 3],
+    initial_node_segno: [u32; 3],
+    initial_data_blkoff: [u16; 3],
+    initial_node_blkoff: [u16; 3],
     /// NAT changes buffered until `commit`, so that each affected block is
     /// rewritten exactly once and its copy bit flipped exactly once.
     pending_nat: alloc::vec::Vec<(u32, F2fsNatEntry)>,
@@ -262,6 +273,10 @@ impl<'d> Writer<'d> {
             ck,
             pending_nat: alloc::vec::Vec::new(),
             allocated_nids: alloc::vec::Vec::new(),
+            initial_data_segno: cur_data_segno,
+            initial_node_segno: cur_node_segno,
+            initial_data_blkoff: cur_data_blkoff,
+            initial_node_blkoff: cur_node_blkoff,
             dirty_sit_segs: alloc::vec::Vec::new(),
         })
     }
@@ -1411,6 +1426,10 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// I/O errors, or corruption if the in-memory state is inconsistent.
     pub fn commit(&mut self) -> Result<()> {
+        // Before anything reads the SSA area to build the pack: a segment that was already
+        // current when this session opened keeps its summaries in the *pack*, not in its
+        // SSA block, so they have to be put there first or the pack publishes them wrong.
+        self.complete_current_summaries()?;
         // ---- NAT: one rewrite and one bit flip per affected block --------
         let mut by_block: BTreeMap<u32, alloc::vec::Vec<(u32, F2fsNatEntry)>> = BTreeMap::new();
         for (nid, entry) in core::mem::take(&mut self.pending_nat) {
@@ -1498,6 +1517,17 @@ impl<'d> Writer<'d> {
         // segment left the checkpoint naming the old one, and fsck.f2fs then treated
         // that old segment as current, compared its summaries against the pack's
         // entries for the new one, and reported `Next block offset is not free`.
+        // The pack layout fields must describe the pack actually written, because the
+        // reference *locates* a summary block from them:
+        // `sum_blk_addr(sbi, NR_CURSEG_NODE_TYPE, i)` is
+        // `cp + cp_pack_total_block_count - 4 + i`.  This writer always emits the compacted
+        // layout -- one data-summary block then three node-summary blocks -- so it has to
+        // say so, whatever the volume it is writing into said.  Leaving the incoming values
+        // in place produced a pack whose node summaries sat where nothing would look for
+        // them, and `fsck.f2fs` reported every entry of those segments as wrong.
+        ck.ckpt_flags |= crate::layout::CP_COMPACT_SUM_FLAG;
+        ck.cp_pack_start_sum = 1;
+        ck.cp_pack_total_block_count = 6;
         ck.cur_node_segno[..3].copy_from_slice(&self.cur_node_segno);
         ck.cur_data_segno[..3].copy_from_slice(&self.cur_data_segno);
         ck.cur_node_blkoff[..3].copy_from_slice(&self.cur_node_blkoff);
@@ -1669,6 +1699,105 @@ impl<'d> Writer<'d> {
     ///
     /// `ofs_in_node` is which address of the holder points at this block: 0 for a
     /// node block (there is no holder), and the `i_addr` index for a data block.
+
+    /// Copies the live checkpoint's summary entries for the blocks already in a segment
+    /// into that segment's SSA block.
+    ///
+    /// Called from `commit` for each segment that was current when the session opened, and
+    /// deliberately *not* on first write: doing nothing but committing still rewrites the
+    /// pack, so a pack built from a stale SSA area is wrong for blocks the session never
+    /// touched.  `fsck.f2fs` reports exactly that as a run of `is_valid_ssa_node_blk` and
+    /// `is_valid_ssa_data_blk` fixes on the segments the checkpoint names as current.
+    ///
+    /// Data comes from the checkpoint's data summary block -- for a compacted pack,
+    /// `start_sum_block` then `2 * SUM_JOURNAL_SIZE` bytes of journal, then seven-byte
+    /// entries which spill into the next block at `BLK_SIZE - SUM_FOOTER_SIZE`; otherwise
+    /// `sum_blk_addr(sbi, NR_CURSEG_TYPE, i)`.  Nodes come from
+    /// `sum_blk_addr(sbi, NR_CURSEG_NODE_TYPE, i)` = `cp + cp_pack_total_block_count - 4 + i`.
+    /// Every address is the reference's, because the pack being read was written by
+    /// something else.
+    fn complete_current_summaries(&mut self) -> Result<()> {
+        const SUM_JOURNAL: usize = 507;
+        const SUM_FOOTER: usize = 22;
+        let base = self.ck.pack_addr;
+        let total = self.ck.raw.cp_pack_total_block_count;
+        let compacted = self.ck.raw.ckpt_flags & crate::layout::CP_COMPACT_SUM_FLAG != 0;
+        for node in [false, true] {
+            for index in 0..3usize {
+                let (segno, want) = if node {
+                    (self.initial_node_segno[index], self.initial_node_blkoff[index])
+                } else {
+                    (self.initial_data_segno[index], self.initial_data_blkoff[index])
+                };
+                if want == 0 {
+                    continue;
+                }
+                let mut entries = alloc::vec::Vec::new();
+                if node {
+                    let block = self.read_block(base + total - 4 + index as u32)?;
+                    for j in 0..usize::from(want) {
+                        let at = j * F2fsSummary::SIZE;
+                        entries.extend_from_slice(&block[at..at + F2fsSummary::SIZE]);
+                    }
+                } else if compacted {
+                    let mut addr = base + self.ck.raw.cp_pack_start_sum;
+                    let mut block = self.read_block(addr)?;
+                    let mut offset = 2 * SUM_JOURNAL;
+                    for cursor in 0..3usize {
+                        for _ in 0..usize::from(self.initial_data_blkoff[cursor]) {
+                            if offset + F2fsSummary::SIZE > BLK_SIZE - SUM_FOOTER {
+                                addr += 1;
+                                block = self.read_block(addr)?;
+                                offset = 0;
+                            }
+                            if cursor == index {
+                                entries.extend_from_slice(
+                                    &block[offset..offset + F2fsSummary::SIZE],
+                                );
+                            }
+                            offset += F2fsSummary::SIZE;
+                        }
+                    }
+                } else {
+                    // `sum_blk_addr(sbi, NR_CURSEG_TYPE, index)`.
+                    let block = self.read_block(base + total - 7 + index as u32)?;
+                    for j in 0..usize::from(want) {
+                        let at = j * F2fsSummary::SIZE;
+                        entries.extend_from_slice(&block[at..at + F2fsSummary::SIZE]);
+                    }
+                }
+
+                let ssa = crate::ssa::summary_addr(&self.geo, segno)
+                    .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
+                let mut target = self.read_block(ssa)?;
+                // Merged field by field, not overwritten.  The pack holds the structural
+                // facts -- which node holds the block, and at which of its addresses --
+                // while the *version* is what this session may have changed: carrying a
+                // holder's version to its blocks is exactly what `set_ssa_version` does,
+                // and it patches entries below the cursor's opening offset too.  So the
+                // version is kept when the SSA entry already names the same holder, and
+                // taken from the pack when it names a different one (a stale entry, which
+                // is the case this whole function exists for).
+                for (j, entry) in entries.chunks_exact(F2fsSummary::SIZE).enumerate() {
+                    let at = j * F2fsSummary::SIZE;
+                    if node {
+                        // A node summary carries only the node id.
+                        target[at..at + F2fsSummary::SIZE].copy_from_slice(entry);
+                        continue;
+                    }
+                    let same_holder = target[at..at + 4] == entry[0..4];
+                    target[at..at + 4].copy_from_slice(&entry[0..4]);
+                    if !same_holder {
+                        target[at + 4] = entry[4];
+                    }
+                    target[at + 5..at + 7].copy_from_slice(&entry[5..7]);
+                }
+                target[SUM_FOOTER_OFF] = if node { SUM_TYPE_NODE } else { SUM_TYPE_DATA };
+                self.dev.write_block(u64::from(ssa), &target).map_err(Error::Io)?;
+            }
+        }
+        Ok(())
+    }
 
     fn write_ssa_entry(
         &mut self,
