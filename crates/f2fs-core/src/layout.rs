@@ -121,6 +121,68 @@ pub const FEATURE_DEVICE_ALIAS: u32 = 0x0000_8000;
 /// `F2FS_FEATURE_PACKED_SSA`.
 pub const FEATURE_PACKED_SSA: u32 = 0x0001_0000;
 
+/// The `F2FS_FEATURE_*` names as `mkfs.f2fs -O` spells them, with the bit each sets.
+///
+/// Verified rather than guessed: every entry here was produced by formatting a
+/// 64 MiB image with `mkfs.f2fs -f -O <name>` and reading the mask back with
+/// `dump.f2fs -d 1`, which prints the canonical name too.  The bits also have to be
+/// set by a *predecessor* feature, and those combinations are recorded below:
+/// `inode_crtime`, `inode_checksum`, `flexible_inline_xattr` and `compression` are
+/// only accepted alongside `extra_attr`.
+///
+/// `blkzoned` is absent: it needs a zoned block device, which a plain file is not, so
+/// its spelling could not be confirmed here.  So are `atomic_write`, `project_quota`,
+/// `quota_ino`, `readonly`, `device_alias` and `packed_ssa`, which `mkfs.f2fs` in this
+/// version refuses to set on their own -- a tool that cannot name a feature should say
+/// so rather than invent a spelling for it.
+pub const FEATURE_NAMES: &[(&str, u32)] = &[
+    ("encrypt", FEATURE_ENCRYPT),
+    ("extra_attr", FEATURE_EXTRA_ATTR),
+    ("inode_checksum", FEATURE_INODE_CHKSUM),
+    ("flexible_inline_xattr", FEATURE_FLEXIBLE_INLINE_XATTR),
+    ("casefold_encoding", FEATURE_CASEFOLD),
+    ("inode_crtime", FEATURE_INODE_CRTIME),
+    ("lost_found", FEATURE_LOST_FOUND),
+    ("verity", FEATURE_VERITY),
+    ("sb_checksum", FEATURE_SB_CHKSUM),
+    ("compression", FEATURE_COMPRESSION),
+];
+
+/// The feature bit for a name from [`FEATURE_NAMES`], if it names one.
+#[must_use]
+pub fn feature_bit(name: &str) -> Option<u32> {
+    FEATURE_NAMES
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, bit)| *bit)
+}
+
+/// A comma-separated name for a feature mask, for diagnostics.
+#[must_use]
+pub fn feature_list(mask: u32) -> alloc::string::String {
+    use alloc::string::String;
+    let mut out = String::new();
+    for (name, bit) in FEATURE_NAMES {
+        if mask & bit != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(name);
+        }
+    }
+    let known: u32 = FEATURE_NAMES.iter().map(|(_, b)| *b).fold(0, |a, b| a | b);
+    if mask & !known != 0 {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&alloc::format!("unknown:{:#x}", mask & !known));
+    }
+    if out.is_empty() {
+        out.push_str("none");
+    }
+    out
+}
+
 /// `F2FS_MIN_SEGMENTS`: the smallest legal `segment_count`.
 pub const F2FS_MIN_SEGMENTS: u32 = 9;
 

@@ -27,7 +27,15 @@ DisplayName    = %ServiceName%
 Description    = %ServiceDesc%
 ServiceBinary  = %12%\f2fs.sys
 ServiceType    = 2                  ; SERVICE_FILE_SYSTEM_DRIVER
-StartType      = 3                  ; SERVICE_DEMAND_START, as ReactOS uses for NTFS
+; `Start = 0` (boot) rather than 3 (demand), which is the opposite of what NTFS
+; uses here -- and deliberately so.  A demand-start FSD is loaded by fs_rec.sys, which
+; recognises a volume and calls ZwLoadDriver for the matching driver; ReactOS's
+; recogniser table is vfat, ntfs, cdfs, udfs, ext, btrfs, reiserfs, ffs and fatx, and
+; has no f2fs entry.  A demand-start F2FS driver would therefore never be loaded by
+; anything on a stock Windows, and F2FS has no boot-sector signature for it to be
+; recognised by.  Starting at boot means the driver is present to be offered every
+; volume, which is how it claims one; see docs/nt-integration.md.
+StartType      = 0                  ; SERVICE_BOOT_START
 ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
 
 [f2fs.AddReg]

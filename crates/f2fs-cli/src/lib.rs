@@ -10,6 +10,7 @@
 //! Output goes to a `Write` rather than to stdout so the formatting is testable
 //! without spawning a process.
 
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

@@ -64,6 +64,11 @@ pub struct FormatOptions {
     pub reserved_segments: Option<u32>,
     /// Overprovision segments (`overprov_segment_count`).
     pub overprovision_segments: Option<u32>,
+    /// The `FEATURE_*` bits to set in the superblock.  Only the bits in
+    /// [`ALLOWED_WRITE_FEATURES`] are accepted; anything else is refused rather than
+    /// written, because a volume that claims a feature its writer does not implement
+    /// is corrupt from the moment it is created.
+    pub features: u32,
 }
 
 impl Default for FormatOptions {
@@ -74,9 +79,24 @@ impl Default for FormatOptions {
             version: String::from("f2fsnt"),
             reserved_segments: None,
             overprovision_segments: None,
+            features: 0,
         }
     }
 }
+
+/// The feature bits [`format`] can actually honour.
+///
+/// Deliberately near-empty, and for the same reason [`crate::vfs::volume_flags`]
+/// withholds capabilities: claiming a feature without implementing it produces a
+/// volume that is wrong from birth.  `FEATURE_INODE_CHKSUM`, for instance, requires
+/// every inode to carry a valid checksum and this writer computes none;
+/// `FEATURE_FLEXIBLE_INLINE_XATTR` changes where inline content starts, which the
+/// writer does not account for.
+///
+/// `extra_attr` is allowed because it only *permits* extra attributes: every inode
+/// this writer creates has `i_extra_isize == 0`, which is a consistent state under
+/// that feature.
+pub const ALLOWED_WRITE_FEATURES: u32 = crate::layout::FEATURE_EXTRA_ATTR;
 
 /// What [`format`] wrote, for reporting and for tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +127,10 @@ const fn seg_align(blocks: u32, log_blocks_per_seg: u32) -> u32 {
 /// * [`Error::ReadOnly`] if the device cannot be written.
 /// * [`Error::Io`] on a device failure.
 pub fn format(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<FormatReport> {
+    let unsupported = opts.features & !ALLOWED_WRITE_FEATURES;
+    if unsupported != 0 {
+        return Err(Error::UnsupportedFeature { feature: unsupported });
+    }
     if !dev.is_writable() {
         return Err(Error::ReadOnly);
     }
@@ -280,7 +304,7 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
         // blocks-to-segments conversion, not a sector conversion.
         block_count: total_blocks,
         cp_payload: 0,
-        feature: 0,
+        feature: opts.features,
         segment_count_fixed: false,
     })
 }

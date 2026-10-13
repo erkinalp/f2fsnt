@@ -1893,9 +1893,13 @@ mod tests {
         );
         assert_eq!(after.raw.valid_inode_count, before.valid_inode_count);
         assert_eq!(after.raw.valid_node_count, before.valid_node_count);
+        // One short of the baseline, and correctly so: the closed segment became free
+        // again, but the one the data cursor is sitting in is still *current*, and
+        // neither the kernel nor fsck.f2fs counts a current segment as free.
         assert_eq!(
-            after.raw.free_segment_count, before.free_segment_count,
-            "the closed segments became free again"
+            after.raw.free_segment_count,
+            before.free_segment_count - 1,
+            "the closed segment is free again; the current one is still held"
         );
         let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
         assert_eq!(sit.valid_blocks(), after.raw.valid_block_count);
