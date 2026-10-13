@@ -59,6 +59,8 @@
 
 extern crate alloc;
 
+pub mod status;
+pub mod volume;
 pub mod majors;
 
 #[cfg(windows)]

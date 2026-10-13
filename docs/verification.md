@@ -263,6 +263,44 @@ Windows host, and `f2fs-nt` does not implement them; the `ntsec` codec is theref
 platform-neutral half only.  This is also the piece the objective's "ACLs round trip both ways"
 still wants that the ACL *blob* verification cannot give.
 
+## The NT layer: what is verified, and what is only compiled
+
+The driver's device logic is deliberately split so that the part that must be right is
+testable on any host.  A filesystem driver is handed a **region** of a device, and
+`f2fs-nt::volume::VolumeWindow` translates a block number inside the volume to the block the
+device understands, refusing one that falls outside *before* calling the device.  That is
+ordinary Rust, it compiles on Linux, and `cargo test -p f2fs-nt` runs it: the window reports
+its own length rather than the device's, block 0 of a window at block 10 *is* block 10 of the
+device, a write lands at the same translated block, block 12 is untouched by a write to the
+window, and a block past the end is refused with `STATUS_INVALID_PARAMETER` without the device
+ever being asked.  A window over a read-only device refuses writes itself, because it
+overrides the trait's default.
+
+The other testable half is the **status mapping**.  `ntstatus_for` turns a core error into an
+`NTSTATUS`, and two rules there are places a driver silently gets it wrong: a failure that
+came from the *device* already carries its own status, so it is passed through (recognised by
+the severity bits, `11`, which no other convention this field might hold shares) rather than
+flattened to `IO_DEVICE_ERROR`; and an unsupported *feature* means the volume is not ours to
+mount (`STATUS_UNRECOGNIZED_VOLUME`) while an unsupported *operation* on a mounted volume is
+`STATUS_NOT_IMPLEMENTED`.
+
+The status values themselves are now pinned by test against `mingw-w64`'s `ntstatus.h`, and
+**one was wrong**: `STATUS_NAME_TOO_LONG` was `0xC0000108`, and is `0xC0000106`.  That is a
+value a driver would have returned to the I/O manager for a name that is too long, and it
+would have been read as a different error entirely.
+
+To make that halves testable the constants had to move: they were in `ffi`, which is
+`#[cfg(windows)]`, so the platform-neutral code could not see them and the constants were
+only compiled -- and therefore only checked -- on one host.  They now live in
+`f2fs-nt::status`, which `ffi` re-exports so the kernel-facing code still reads
+`ffi::STATUS_*`.
+
+**Not verified, and it is the whole remaining NT surface**: the IRP plumbing.  Nothing here
+issues an `IRP_MJ_READ`, waits on a `KEVENT`, or handles `IRP_MN_VERIFY_VOLUME`; that code
+does not exist yet, and when it does it will be compile-verified only, because there is no
+Windows host in this environment.  The claim is therefore: *the device arithmetic and the
+status mapping are tested; the I/O is not.*
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run

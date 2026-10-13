@@ -289,7 +289,7 @@ impl SecurityDescriptor {
         let mut tail: Vec<u8> = Vec::new();
         // Each member's offset is relative to the descriptor's start, and every member is
         // aligned to four bytes, so the tail is padded before each one rather than after.
-        let mut place = |tail: &mut Vec<u8>, bytes: &[u8]| -> u32 {
+        let place = |tail: &mut Vec<u8>, bytes: &[u8]| -> u32 {
             while tail.len() % 4 != 0 {
                 tail.push(0);
             }

@@ -16,8 +16,6 @@
 
 use core::ffi::c_void;
 
-/// `NTSTATUS`.
-pub type NTSTATUS = i32;
 /// `PVOID`.
 pub type PVOID = *mut c_void;
 /// `CSHORT`.
@@ -29,22 +27,6 @@ pub type USHORT = u16;
 /// `POOL_TYPE`.
 pub type POOL_TYPE = u32;
 
-/// `STATUS_SUCCESS`.
-pub const STATUS_SUCCESS: NTSTATUS = 0;
-/// `STATUS_NOT_IMPLEMENTED`.
-pub const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002u32 as NTSTATUS;
-/// `STATUS_UNRECOGNIZED_VOLUME`.
-pub const STATUS_UNRECOGNIZED_VOLUME: NTSTATUS = 0xC000_014Fu32 as NTSTATUS;
-/// `STATUS_FILE_CORRUPT_ERROR`.
-pub const STATUS_FILE_CORRUPT_ERROR: NTSTATUS = 0xC000_0102u32 as NTSTATUS;
-/// `STATUS_IO_DEVICE_ERROR`.
-pub const STATUS_IO_DEVICE_ERROR: NTSTATUS = 0xC000_0185u32 as NTSTATUS;
-/// `STATUS_INVALID_PARAMETER`.
-pub const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000Du32 as NTSTATUS;
-/// `STATUS_OBJECT_NAME_INVALID`.
-pub const STATUS_OBJECT_NAME_INVALID: NTSTATUS = 0xC000_0033u32 as NTSTATUS;
-/// `STATUS_NAME_TOO_LONG`.
-pub const STATUS_NAME_TOO_LONG: NTSTATUS = 0xC000_0108u32 as NTSTATUS;
 
 /// `NonPagedPool`: safe to touch at any IRQL, which driver metadata must be.
 pub const NON_PAGED_POOL: POOL_TYPE = 0;
@@ -94,3 +76,7 @@ unsafe extern "system" {
     /// Writes to the kernel debugger.
     pub fn DbgPrint(Format: *const u8, ...) -> ULONG;
 }
+
+// The values are re-exported so the kernel-facing code keeps reading `ffi::STATUS_*`; they
+// are *defined* in `status` because the platform-neutral code needs them too.
+pub use crate::status::*;

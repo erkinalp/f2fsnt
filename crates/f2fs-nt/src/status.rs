@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! `NTSTATUS` values.
+//!
+//! These are numbers, not Windows API calls, so they live outside the Windows-only module
+//! that declares the kernel entry points: the platform-neutral half of the driver needs them
+//! too, and a constant that only compiles on one host is a constant that is only *tested* on
+//! one host.  The values are `mingw-w64`'s `ntstatus.h`, and the tests in `volume` pin the
+//! ones the driver returns.
+
+/// `NTSTATUS`: a 32-bit status code, signed by convention so that success and failure are
+/// distinguishable by sign as well as by the severity bits.
+pub type NTSTATUS = i32;
+
+/// `STATUS_SUCCESS`.
+pub const STATUS_SUCCESS: NTSTATUS = 0;
+/// `STATUS_NOT_IMPLEMENTED`.
+pub const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002u32 as NTSTATUS;
+/// `STATUS_UNRECOGNIZED_VOLUME`.
+pub const STATUS_UNRECOGNIZED_VOLUME: NTSTATUS = 0xC000_014Fu32 as NTSTATUS;
+/// `STATUS_FILE_CORRUPT_ERROR`.
+pub const STATUS_FILE_CORRUPT_ERROR: NTSTATUS = 0xC000_0102u32 as NTSTATUS;
+/// `STATUS_IO_DEVICE_ERROR`.
+pub const STATUS_IO_DEVICE_ERROR: NTSTATUS = 0xC000_0185u32 as NTSTATUS;
+/// `STATUS_INVALID_PARAMETER`.
+pub const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000Du32 as NTSTATUS;
+/// `STATUS_OBJECT_NAME_INVALID`.
+pub const STATUS_OBJECT_NAME_INVALID: NTSTATUS = 0xC000_0033u32 as NTSTATUS;
+/// `STATUS_NAME_TOO_LONG`.
+///
+/// `0xC0000106`, not `0xC0000108`: checked against `mingw-w64`'s `ntstatus.h`, where the
+/// neighbouring values are `STATUS_NOT_A_DIRECTORY` at `0xC0000103` and
+/// `STATUS_DIRECTORY_NOT_EMPTY` at `0xC0000101`.  An early round had this wrong.
+pub const STATUS_NAME_TOO_LONG: NTSTATUS = 0xC000_0106u32 as NTSTATUS;
+/// `STATUS_INVALID_DEVICE_REQUEST`.
+pub const STATUS_INVALID_DEVICE_REQUEST: NTSTATUS = 0xC000_0010u32 as NTSTATUS;
+/// `STATUS_ACCESS_DENIED`.
+pub const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022u32 as NTSTATUS;
+/// `STATUS_OBJECT_NAME_NOT_FOUND`.
+pub const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034u32 as NTSTATUS;
+/// `STATUS_OBJECT_NAME_COLLISION`.
+pub const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = 0xC000_0035u32 as NTSTATUS;
+/// `STATUS_OBJECT_PATH_NOT_FOUND`.
+pub const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003Au32 as NTSTATUS;
+/// `STATUS_DISK_CORRUPT_ERROR`.
+pub const STATUS_DISK_CORRUPT_ERROR: NTSTATUS = 0xC000_0032u32 as NTSTATUS;
+/// `STATUS_DISK_FULL`.
+pub const STATUS_DISK_FULL: NTSTATUS = 0xC000_007Fu32 as NTSTATUS;
+/// `STATUS_NOT_SUPPORTED`.
+pub const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BBu32 as NTSTATUS;
+/// `STATUS_MEDIA_WRITE_PROTECTED`.
+pub const STATUS_MEDIA_WRITE_PROTECTED: NTSTATUS = 0xC000_00A2u32 as NTSTATUS;
+/// `STATUS_END_OF_FILE`.
+pub const STATUS_END_OF_FILE: NTSTATUS = 0xC000_0011u32 as NTSTATUS;
+/// `STATUS_DIRECTORY_NOT_EMPTY`.
+pub const STATUS_DIRECTORY_NOT_EMPTY: NTSTATUS = 0xC000_0101u32 as NTSTATUS;
+/// `STATUS_FILE_IS_A_DIRECTORY`.
+pub const STATUS_FILE_IS_A_DIRECTORY: NTSTATUS = 0xC000_00BAu32 as NTSTATUS;
+/// `STATUS_NOT_A_DIRECTORY`.
+pub const STATUS_NOT_A_DIRECTORY: NTSTATUS = 0xC000_0103u32 as NTSTATUS;
