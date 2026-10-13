@@ -1819,3 +1819,101 @@ fn fsck_f2fs_accepts_a_volume_this_writer_truncated_a_file_in() {
         assert!(line.contains(want), "{why}: {line}");
     }
 }
+
+/// The write-direction oracle for `rename`.
+///
+/// A rename inside one directory moves no links and no blocks -- it rewrites the
+/// entry in place and moves the inode's node block, which nets to zero -- so the
+/// assertion here is not merely that fsck is quiet, but that the accounting is
+/// **identical** before and after.  A rename that leaked or double-freed a block
+/// would show up as the two counts disagreeing even while fsck's own checks passed
+/// against a wrong checkpoint.
+#[test]
+fn fsck_f2fs_accepts_a_volume_this_writer_renamed_a_file_in() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-rename.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // Two full blocks plus a partial one, each tagged so a misplaced block cannot
+    // compare equal.
+    let mut content = Vec::new();
+    for b in 0..3u64 {
+        let len = if b == 2 { 500 } else { 4096 };
+        content.extend((0..len).map(|i| if i < 8 { b as u8 } else { ((b * 23 + i * 5) & 0xff) as u8 }));
+    }
+
+    let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+    let ino = w.create_file(3, b"before.bin", &content).expect("create");
+    w.commit().expect("commit");
+    let created = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp");
+        (ck.raw.valid_block_count, ck.raw.valid_inode_count, ck.raw.valid_node_count)
+    };
+
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    w.rename(3, b"before.bin", b"after.bin").expect("rename");
+    w.commit().expect("commit");
+    dev.flush().expect("flush");
+
+    let renamed = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp");
+        (ck.raw.valid_block_count, ck.raw.valid_inode_count, ck.raw.valid_node_count)
+    };
+    assert_eq!(renamed, created, "a rename must not change the accounting");
+    assert_eq!(created, (2 + 1 + 3, 2, 2));
+
+    // Our reader: the new name resolves to the same inode, the old one is gone, the
+    // content is intact, and the inode's own name copy was updated.
+    let fs = F2fs::mount(&dev).expect("mount");
+    let root = fs.inode(3).expect("root");
+    assert_eq!(fs.lookup(&root, b"after.bin", false).expect("lookup"), Some(ino));
+    assert_eq!(fs.lookup(&root, b"before.bin", false).expect("lookup"), None);
+    let inode = fs.inode(ino).expect("inode");
+    assert_eq!(fs.read_all(&inode).expect("read"), content);
+    assert_eq!(&inode.i.i_name[..inode.i.i_namelen as usize], b"after.bin");
+    let mut names = Vec::new();
+    fs.readdir(&root, |e| {
+        names.push(e.name.clone());
+        Ok(())
+    })
+    .expect("readdir");
+    assert_eq!(
+        names,
+        vec![b".".to_vec(), b"..".to_vec(), b"after.bin".to_vec()]
+    );
+
+    // The oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after renaming a three-block file ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[FIX]") || l.starts_with("Error:") || l.contains("[Not Ok"))
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+    for (needle, want, why) in [
+        ("valid_block_count matching with CP", "[0x6]", "unchanged by the rename"),
+        ("valid_node_count matching with CP (nat lookup)", "[0x2]", "root and the file"),
+        ("valid_inode_count matched with CP", "[0x2]", "root and the file"),
+        ("SIT valid block bitmap checking", "[Ok..]", "the rename freed and reallocated nothing odd"),
+        ("Unreachable nat entries", "[0x0]", "nothing dangling"),
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("fsck.f2fs did not run its {needle} check:\n{text}"));
+        assert!(line.contains(want), "{why}: {line}");
+    }
+}

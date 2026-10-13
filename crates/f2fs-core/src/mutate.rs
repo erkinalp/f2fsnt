@@ -66,6 +66,53 @@ use crate::BlockDevice;
 /// because a driver would supply the current time here.
 pub const CREATE_TIMESTAMP: u64 = 1_791_916_481;
 
+/// Writes a dentry entry and its name into a directory block.
+///
+/// Pure: it touches only the buffer, so a caller that must modify one block twice --
+/// `rename` does -- can do it in a single read and write instead of losing an update
+/// to the second one.
+fn put_dentry(
+    block: &mut [u8],
+    slot: usize,
+    hash: u32,
+    ino: u32,
+    name: &[u8],
+    file_type: u8,
+) {
+    let de = F2fsDirEntry {
+        hash_code: hash,
+        ino,
+        name_len: name.len() as u16,
+        file_type,
+    };
+    let off = DENTRY_OFF + slot * F2fsDirEntry::SIZE;
+    de.write(&mut block[off..]);
+    let noff = FILENAME_OFF + slot * F2FS_SLOT_LEN;
+    block[noff..noff + name.len()].copy_from_slice(name);
+    // The bitmap is LSB-first (see `crate::bit`), and **every** slot the name spans
+    // must be marked: a reader checks all of them before trusting the entry, so
+    // marking only the first makes it invisible and leaves the rest looking free.
+    for i in 0..dentry_slots(name.len()) {
+        crate::bit::set_bit_le(slot + i, block);
+    }
+}
+
+/// Clears a dentry and every slot its name occupied.
+///
+/// An entry lives only at the first slot, but the name spans all of them.
+fn clear_dentry_at(block: &mut [u8], slot: usize, name_len: u16) {
+    let slots = dentry_slots(usize::from(name_len));
+    for i in 0..slots {
+        crate::bit::clear_bit_le(slot + i, block);
+    }
+    let eoff = DENTRY_OFF + slot * F2fsDirEntry::SIZE;
+    block[eoff..eoff + F2fsDirEntry::SIZE].fill(0);
+    let noff = FILENAME_OFF + slot * F2FS_SLOT_LEN;
+    let nend =
+        (noff + slots * F2FS_SLOT_LEN).min(FILENAME_OFF + NR_DENTRY_IN_BLOCK * F2FS_SLOT_LEN);
+    block[noff..nend].fill(0);
+}
+
 /// A dentry located for removal.
 #[derive(Debug)]
 struct FoundDentry {
@@ -356,25 +403,14 @@ impl<'d> Writer<'d> {
         ino: u32,
         file_type: u8,
     ) -> Result<()> {
-        let slots = dentry_slots(name.len());
-        let de = F2fsDirEntry {
-            hash_code: target.hash,
+        put_dentry(
+            &mut target.block,
+            target.slot,
+            target.hash,
             ino,
-            name_len: name.len() as u16,
+            name,
             file_type,
-        };
-        let off = DENTRY_OFF + target.slot * F2fsDirEntry::SIZE;
-        de.write(&mut target.block[off..]);
-        let noff = FILENAME_OFF + target.slot * F2FS_SLOT_LEN;
-        target.block[noff..noff + name.len()].copy_from_slice(name);
-        // The dentry bitmap is LSB-first; see crate::bit.  A name occupying
-        // `slots` slots needs **every** one of them marked: a reader checks all of
-        // them before trusting the entry, so marking only the first makes the
-        // entry invisible and leaves the remaining slots looking free, so the next
-        // name is placed inside this one's name bytes.
-        for i in 0..slots {
-            crate::bit::set_bit_le(target.slot + i, &mut target.block[..]);
-        }
+        );
         self.dev
             .write_block(u64::from(target.addr), &target.block)
             .map_err(Error::Io)
@@ -773,6 +809,83 @@ impl<'d> Writer<'d> {
         self.clear_dentry(&mut found)
     }
 
+    /// Renames an entry within one directory.
+    ///
+    /// Inside a single directory a rename changes only the name: no link moves, no
+    /// block changes owner, so the entry is rewritten in the same block it was in.
+    /// The new name's hash is recomputed, which is what makes the hashed lookup find
+    /// it, and the inode's own recorded name is updated to match, because that copy
+    /// is what fsync and roll-forward recovery consult.
+    ///
+    /// Renaming **across** directories is refused rather than half-done: it has to
+    /// add a link in the target, drop one in the source, and for a directory rewrite
+    /// the moved directory's `..` as well.  Those are three separate structural
+    /// changes, and doing two of them is worse than doing none.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the old name is absent, [`Error::Unsupported`] if the
+    /// new name is already in use, plus I/O and corruption errors.
+    pub fn rename(&mut self, parent_ino: u32, old_name: &[u8], new_name: &[u8]) -> Result<()> {
+        if new_name.is_empty() || new_name.len() > F2FS_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
+        if old_name == new_name {
+            return Ok(());
+        }
+        let parent = self.read_inode(parent_ino)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        let addr = self.data_at(&parent, 0)?;
+        if addr == NULL_ADDR {
+            return Err(Error::Corrupt(FsError::CorruptedDirent));
+        }
+        let mut block = self.read_block(addr)?;
+        let mut hit: Option<(usize, u32, u16, u8)> = None;
+        let mut taken = false;
+        {
+            let view = DentryView::block(&block);
+            view.for_each(|slot, de, nm| {
+                if nm == old_name {
+                    hit = Some((slot, de.ino, de.name_len, de.file_type));
+                }
+                if nm == new_name {
+                    taken = true;
+                }
+                Ok(())
+            })?;
+        }
+        if taken {
+            return Err(Error::unsupported("the new name is already in use"));
+        }
+        let (old_slot, ino, old_len, file_type) = hit.ok_or(Error::NotFound)?;
+
+        // Reserve the new name first and clear the old one second, so the inode is
+        // never left with no name at all -- and do both in this one buffer, because
+        // two read-modify-writes of the same block would lose the first.
+        let new_slot = first_free_run(&block, dentry_slots(new_name.len())).ok_or(Error::NoSpace)?;
+        put_dentry(
+            &mut block,
+            new_slot,
+            crate::hash::dentry_hash(new_name),
+            ino,
+            new_name,
+            file_type,
+        );
+        clear_dentry_at(&mut block, old_slot, old_len);
+        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)?;
+
+        // The inode's own copy of the name.  Rewriting the inode also carries its
+        // data summaries with the bumped NAT version, which is why a renamed file
+        // with content stays valid.
+        let mut inode = self.read_inode(ino)?;
+        inode.i.i_name = [0u8; F2FS_NAME_LEN];
+        inode.i.i_name[..new_name.len()].copy_from_slice(new_name);
+        inode.i.i_namelen = new_name.len() as u32;
+        inode.i.i_ctime = CREATE_TIMESTAMP;
+        self.rewrite_inode(ino, &inode.i)
+    }
+
     /// Locates a name in a one-block directory, for removal.
     ///
     /// Shared by `unlink` and `rmdir` so that the two cannot disagree about which
@@ -811,16 +924,7 @@ impl<'d> Writer<'d> {
     /// every bitmap bit must go -- the mirror of the insert path, where marking only
     /// one bit let the next name be written inside this one's name bytes.
     fn clear_dentry(&self, d: &mut FoundDentry) -> Result<()> {
-        let slots = dentry_slots(usize::from(d.name_len));
-        for i in 0..slots {
-            crate::bit::clear_bit_le(d.slot + i, &mut d.block[..]);
-        }
-        let eoff = DENTRY_OFF + d.slot * F2fsDirEntry::SIZE;
-        d.block[eoff..eoff + F2fsDirEntry::SIZE].fill(0);
-        let noff = FILENAME_OFF + d.slot * F2FS_SLOT_LEN;
-        let nend = (noff + slots * F2FS_SLOT_LEN)
-            .min(FILENAME_OFF + NR_DENTRY_IN_BLOCK * F2FS_SLOT_LEN);
-        d.block[noff..nend].fill(0);
+        clear_dentry_at(&mut d.block, d.slot, d.name_len);
         self.dev
             .write_block(u64::from(d.addr), &d.block)
             .map_err(Error::Io)
@@ -2142,6 +2246,168 @@ mod tests {
         assert!(w.truncate(ino, 3).is_ok());
         // And shortening an inline file to zero is allowed.
         assert!(w.truncate(ino, 0).is_ok());
+    }
+
+    #[test]
+    fn renaming_within_a_directory_keeps_the_inode_and_only_changes_the_name() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let before = Checkpoint::read(&dev, &sb).unwrap().raw;
+
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_inline_file(3, b"old.txt", b"payload").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.rename(3, b"old.txt", b"new.txt").unwrap();
+        w.commit().unwrap();
+
+        // A rename moves no links and no blocks, so the accounting is untouched --
+        // apart from the inode's node block moving, which nets to zero.
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_block_count, before.valid_block_count + 1, "plus its one new inode");
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), after.raw.valid_block_count as u64);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(fs.lookup(&root, b"new.txt", false).unwrap(), Some(ino));
+        assert_eq!(fs.lookup(&root, b"old.txt", false).unwrap(), None);
+        // The inode is the same one, with its content intact.
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(fs.read_all(&inode).unwrap(), b"payload".to_vec());
+        // And the inode's own copy of the name was updated, which fsync and
+        // roll-forward consult.
+        assert_eq!(inode.i.i_namelen as usize, b"new.txt".len());
+        assert_eq!(&inode.i.i_name[..inode.i.i_namelen as usize], b"new.txt");
+        // The directory holds exactly one name.
+        let mut names = Vec::new();
+        fs.readdir(&root, |e| {
+            names.push(e.name.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, vec![b".".to_vec(), b"..".to_vec(), b"new.txt".to_vec()]);
+    }
+
+    /// Renaming a file with content rewrites its inode, which bumps its NAT version,
+    /// so its data summaries have to come along -- the invariant that cost three
+    /// rounds on `mkdir`, exercised here on a new path.
+    #[test]
+    fn renaming_a_file_carries_its_data_summaries() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let geo = sb.geometry;
+        let content = distinguishable(2, 64);
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"a.bin", &content).unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.rename(3, b"a.bin", b"b.bin").unwrap();
+        w.commit().unwrap();
+
+        let sb = Superblock::read(&dev).unwrap();
+        let ck = Checkpoint::read(&dev, &sb).unwrap();
+        let nat = Nat::empty();
+        let version = nat.entry(&dev, &geo, &ck, ino).unwrap().version;
+        assert!(version > 0, "the rename rewrote the inode, bumping its version");
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(fs.read_all(&inode).unwrap(), content, "content survives the rename");
+        let blocks = inode.size().div_ceil(BLK_SIZE as u64);
+        for i in 0..blocks {
+            let addr = inode.i.i_addr[i as usize];
+            let saddr = crate::ssa::summary_addr(&geo, geo.segno_of(addr)).unwrap();
+            let mut b = vec![0u8; BLK_SIZE];
+            dev.read_block(u64::from(saddr), &mut b).unwrap();
+            let e = SummaryBlock::new(&b)
+                .unwrap()
+                .entry((addr % geo.blocks_per_seg) as usize)
+                .unwrap();
+            assert_eq!(e.nid, ino);
+            assert_eq!(
+                e.version, version,
+                "data block {i}'s summary must agree with the NAT version"
+            );
+        }
+    }
+
+    /// A directory keeps its type and its `..` through a rename: only the name in the
+    /// parent changes, so nothing about the directory's own structure moves.
+    #[test]
+    fn renaming_a_directory_preserves_its_type_and_parent() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let dir = w.mkdir(3, b"before").unwrap();
+        w.commit().unwrap();
+        let links_before = Checkpoint::read(&dev, &Superblock::read(&dev).unwrap())
+            .unwrap()
+            .raw
+            .valid_block_count;
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.rename(3, b"before", b"after").unwrap();
+        w.commit().unwrap();
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(fs.lookup(&root, b"after", false).unwrap(), Some(dir));
+        assert_eq!(fs.lookup(&root, b"before", false).unwrap(), None);
+        let moved = fs.inode(dir).unwrap();
+        assert!(moved.is_dir(), "still a directory");
+        assert_eq!(moved.i.i_pino, 3, "its parent is unchanged");
+        assert_eq!(moved.i.i_links, 2, "its own dot entries are unchanged");
+        assert_eq!(root.links(), 3, "and the parent's link count is untouched");
+        // `.` and `..` still point where they did.
+        let mut names = Vec::new();
+        fs.readdir(&moved, |e| {
+            names.push((e.name.clone(), e.ino));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, vec![(b".".to_vec(), dir), (b"..".to_vec(), 3)]);
+        drop(fs);
+        // A rename changes no block count: it moves the inode, which nets to zero.
+        let links_after = Checkpoint::read(&dev, &Superblock::read(&dev).unwrap())
+            .unwrap()
+            .raw
+            .valid_block_count;
+        assert_eq!(links_after, links_before);
+    }
+
+    #[test]
+    fn rename_refuses_what_it_cannot_do() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_inline_file(3, b"one.txt", b"1").unwrap();
+        w.create_inline_file(3, b"two.txt", b"2").unwrap();
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        // A name already in use is refused rather than replacing its target.
+        assert!(matches!(
+            w.rename(3, b"one.txt", b"two.txt"),
+            Err(Error::Unsupported { .. })
+        ));
+        // An absent source name.
+        assert_eq!(w.rename(3, b"absent", b"x").unwrap_err(), Error::NotFound);
+        // A file as the parent.
+        assert_eq!(w.rename(4, b"one.txt", b"x").unwrap_err(), Error::NotADirectory);
+        // A name too long for the format.
+        let long = "a".repeat(F2FS_NAME_LEN + 1);
+        assert_eq!(
+            w.rename(3, b"one.txt", long.as_bytes()).unwrap_err(),
+            Error::NameTooLong
+        );
+        // Renaming to the same name is a no-op, not an error.
+        assert!(w.rename(3, b"one.txt", b"one.txt").is_ok());
+        // And the dot entries are not renamable into existence.
+        assert!(w.rename(3, b"absent", b"..").is_err());
     }
 
     #[test]
