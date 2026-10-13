@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The Segment Information Table: which blocks inside each segment are live.
+//!
+//! SIT is the inverse of the allocation log.  A segment is 512 blocks; each SIT
+//! entry carries a 64-byte bitmap of which of those blocks still hold live data,
+//! plus the segment's allocation type and age.  Free-space accounting, segment
+//! selection for writing, and garbage collection are all driven from here, so a
+//! misread SIT means the allocator overwrites live data.
+//!
+//! # Addressing, and why the two copies are bit-selected
+//!
+//! `SIT_ENTRY_PER_BLOCK` is 55, so SIT block `i` covers segments
+//! `[55i, 55(i+1))`.  Like NAT, each SIT block has two possible homes and the
+//! checkpoint's SIT version bitmap records which one is live
+//! (`current_sit_addr()` in `fs/f2fs/segment.h`):
+//!
+//! ```text
+//! sit_base_addr + (segno / 55)                     copy A
+//! sit_base_addr + (segno / 55) + sit_blocks        copy B
+//! ```
+//!
+//! # Why the load is verified rather than trusted
+//!
+//! Two invariants are cheap and decisive:
+//!
+//! * the popcount of `valid_map` must equal the entry's stored valid-block count
+//!   (this is `fsck.f2fs`'s `Wrong SIT valid blocks` assertion); and
+//! * the sum over all segments must equal the checkpoint's `valid_block_count`
+//!   (the check `fsck.f2fs` reports as `valid_block_count matching with CP`).
+//!
+//! The second is also how a **SIT journal** shows up: on a volume that was not
+//! cleanly unmounted the checkpoint carries recent SIT updates in its journals,
+//! and the on-disk area alone is then stale.  Journal replay is **not
+//! implemented** here, so a mismatch is reported as a specific, actionable error
+//! instead of being silently absorbed into wrong free-space figures.
+
+use alloc::vec::Vec;
+
+use crate::checkpoint::Checkpoint;
+use crate::error::{Error, FsError, Result};
+use crate::layout::{F2fsSitEntry, BLK_SIZE, SIT_ENTRY_PER_BLOCK};
+use crate::superblock::Geometry;
+use crate::BlockDevice;
+
+/// `current_sit_addr()`: the live block address of the SIT block covering
+/// `segno`.
+#[must_use]
+pub fn sit_addr(geo: &Geometry, ck: &Checkpoint, segno: u32) -> u32 {
+    let index = segno / SIT_ENTRY_PER_BLOCK as u32;
+    geo.sit_blkaddr + index + if ck.sit_copy_is_second(index) { geo.sit_blocks } else { 0 }
+}
+
+/// The Segment Information Table, fully loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sit {
+    entries: Vec<F2fsSitEntry>,
+}
+
+impl Sit {
+    /// Reads every SIT entry for the main area.
+    ///
+    /// # Errors
+    /// * [`Error::Corrupt`] with [`FsError::InconsistentSit`] if an entry's
+    ///   `valid_map` disagrees with its own valid-block count.
+    /// * [`Error::Unsupported`] if the total disagrees with the checkpoint,
+    ///   which on a non-clean volume means unimplemented journal replay.
+    /// * [`Error::Io`] on a device failure.
+    pub fn load(dev: &dyn BlockDevice, geo: &Geometry, ck: &Checkpoint) -> Result<Self> {
+        let main_segs = geo.segment_count_main;
+        let blocks = geo.sit_block_count;
+        let mut entries = Vec::with_capacity(main_segs as usize);
+
+        for b in 0..blocks {
+            let index = b;
+            let addr = geo.sit_blkaddr
+                + index
+                + if ck.sit_copy_is_second(index) { geo.sit_blocks } else { 0 };
+            let mut buf = alloc::vec![0u8; BLK_SIZE];
+            dev.read_block(u64::from(addr), &mut buf).map_err(Error::Io)?;
+
+            let first = index * SIT_ENTRY_PER_BLOCK as u32;
+            let last = ((index + 1) * SIT_ENTRY_PER_BLOCK as u32).min(main_segs);
+            for segno in first..last {
+                let off = (segno % SIT_ENTRY_PER_BLOCK as u32) as usize * F2fsSitEntry::SIZE;
+                let entry = F2fsSitEntry::read(&buf[off..]);
+                // The bitmap and the count must agree, or we would report free
+                // space for blocks that are actually live.
+                let counted = crate::bit::count_ones(&entry.valid_map, geo.blocks_per_seg as usize);
+                if counted != usize::from(entry.valid_blocks()) {
+                    return Err(Error::Corrupt(FsError::InconsistentSit));
+                }
+                entries.push(entry);
+            }
+        }
+
+        let total: u64 = entries.iter().map(|e| u64::from(e.valid_blocks())).sum();
+        let want = ck.raw.valid_block_count;
+        if total != want {
+            return Err(Error::Unsupported {
+                what: "SIT total disagrees with the checkpoint; the volume was not cleanly \
+                       unmounted and SIT journal replay is not implemented",
+            });
+        }
+
+        Ok(Self { entries })
+    }
+
+    /// The entry for `segno`, or `None` if out of range.
+    #[must_use]
+    pub fn get(&self, segno: u32) -> Option<&F2fsSitEntry> {
+        self.entries.get(segno as usize)
+    }
+
+    /// Total live blocks, which equals the checkpoint's `valid_block_count`.
+    #[must_use]
+    pub fn valid_blocks(&self) -> u64 {
+        self.entries.iter().map(|e| u64::from(e.valid_blocks())).sum()
+    }
+
+    /// Segments in the main area.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the table is empty (only possible on a degenerate volume).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Every entry, indexed by segment number.
+    #[must_use]
+    pub fn entries(&self) -> &[F2fsSitEntry] {
+        &self.entries
+    }
+
+    /// Whether a main-area block address currently holds live data.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] if `blkaddr` is outside the main area.
+    pub fn is_block_valid(&self, geo: &Geometry, blkaddr: u32) -> Result<bool> {
+        if !geo.is_main_addr(blkaddr) {
+            return Err(Error::Corrupt(FsError::InvalidBlkaddr));
+        }
+        let segno = geo.segno_of(blkaddr);
+        let off = geo.blkoff_of(blkaddr) as usize;
+        Ok(self
+            .get(segno)
+            .map(|e| e.is_valid_block(off))
+            .unwrap_or(false))
+    }
+
+    /// Segments with no live blocks, i.e. reclaimable or never used.
+    #[must_use]
+    pub fn free_segment_count(&self) -> u32 {
+        self.entries.iter().filter(|e| e.valid_blocks() == 0).count() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two copies, selected by one bit of the SIT version bitmap per SIT
+    /// block index.
+    #[test]
+    fn addressing_selects_the_copy_by_bitmap_bit() {
+        let raw = crate::superblock::tests::reference_superblock();
+        let geo = crate::superblock::validate(&raw, 32768).unwrap();
+        let mk = |bit: bool| {
+            let mut ck = crate::checkpoint::tests::reference_checkpoint();
+            let mut vb = alloc::vec![0u8; BLK_SIZE - crate::layout::F2fsCheckpoint::SIZE];
+            if bit {
+                crate::bit::set_bit_msb(0, &mut vb[0..64]);
+            }
+            ck.ckpt_flags = 0;
+            crate::checkpoint::Checkpoint {
+                raw: ck,
+                pack: crate::checkpoint::Pack::One,
+                pack_addr: 512,
+                version_bitmap: vb,
+            }
+        };
+        let a = mk(false);
+        let b = mk(true);
+        // SIT block 0 covers segments 0..55; block 1 covers 55..110.
+        assert_eq!(sit_addr(&geo, &a, 0), 1536);
+        assert_eq!(sit_addr(&geo, &a, 54), 1536);
+        assert_eq!(sit_addr(&geo, &a, 55), 1537);
+        // The bit for SIT block 0 moves every segment it covers, and only those.
+        assert_eq!(sit_addr(&geo, &b, 0), 1536 + 512);
+        assert_eq!(sit_addr(&geo, &b, 54), 1536 + 512);
+        assert_eq!(sit_addr(&geo, &b, 55), 1537, "SIT block 1 has its own bit");
+        assert_eq!(geo.sit_blocks, 512);
+    }
+
+    /// A segment whose bitmap and count disagree must be rejected: the count is
+    /// what free-space accounting trusts, and the bitmap is what allocation
+    /// obeys, so a disagreement means writing over live data.
+    #[test]
+    fn bitmap_count_disagreement_is_rejected() {
+        let raw = crate::superblock::tests::reference_superblock();
+        let geo = crate::superblock::validate(&raw, 32768).unwrap();
+        let ck = {
+            let mut c = crate::checkpoint::tests::reference_checkpoint();
+            c.valid_block_count = 1; // one live block somewhere
+            c.ckpt_flags = 0;
+            crate::checkpoint::Checkpoint {
+                raw: c,
+                pack: crate::checkpoint::Pack::One,
+                pack_addr: 512,
+                version_bitmap: alloc::vec![0u8; BLK_SIZE - crate::layout::F2fsCheckpoint::SIZE],
+            }
+        };
+        let dev = crate::blockdev::VecDevice::zeroed(32768);
+
+        // All-zero SIT entries: popcount 0, stored count 0, total 0 != 1.
+        assert!(matches!(
+            Sit::load(&dev, &geo, &ck),
+            Err(Error::Unsupported { .. })
+        ));
+
+        // Now a bitmap claiming two live blocks while the count says one.
+        let addr = sit_addr(&geo, &ck, 0);
+        let mut block = alloc::vec![0u8; BLK_SIZE];
+        let mut entry = F2fsSitEntry { vblocks: 1, valid_map: [0; 64], mtime: 0 };
+        crate::bit::set_bit_msb(0, &mut entry.valid_map);
+        crate::bit::set_bit_msb(1, &mut entry.valid_map);
+        entry.write(&mut block[..F2fsSitEntry::SIZE]);
+        dev.write_block(u64::from(addr), &block).unwrap();
+        assert!(matches!(
+            Sit::load(&dev, &geo, &ck),
+            Err(Error::Corrupt(FsError::InconsistentSit))
+        ));
+    }
+
+    #[test]
+    fn loads_a_consistent_table_and_reports_validity() {
+        let raw = crate::superblock::tests::reference_superblock();
+        let geo = crate::superblock::validate(&raw, 32768).unwrap();
+        let ck = {
+            let mut c = crate::checkpoint::tests::reference_checkpoint();
+            c.valid_block_count = 3;
+            c.ckpt_flags = 0;
+            crate::checkpoint::Checkpoint {
+                raw: c,
+                pack: crate::checkpoint::Pack::One,
+                pack_addr: 512,
+                version_bitmap: alloc::vec![0u8; BLK_SIZE - crate::layout::F2fsCheckpoint::SIZE],
+            }
+        };
+        let dev = crate::blockdev::VecDevice::zeroed(32768);
+
+        // Segment 2 has three live blocks, in a copy chosen by the bitmap.
+        let mut entry = F2fsSitEntry { vblocks: 3, valid_map: [0; 64], mtime: 7 };
+        for i in [0usize, 5, 511] {
+            crate::bit::set_bit_msb(i, &mut entry.valid_map);
+        }
+        let addr = sit_addr(&geo, &ck, 2);
+        let mut block = alloc::vec![0u8; BLK_SIZE];
+        entry.write(&mut block[2 * F2fsSitEntry::SIZE..]);
+        dev.write_block(u64::from(addr), &block).unwrap();
+
+        let sit = Sit::load(&dev, &geo, &ck).unwrap();
+        assert_eq!(sit.len(), geo.segment_count_main as usize);
+        assert_eq!(sit.valid_blocks(), 3);
+        assert_eq!(sit.get(2).unwrap().valid_blocks(), 3);
+        assert_eq!(sit.get(2).unwrap().alloc_type(), 0);
+        assert_eq!(sit.free_segment_count(), geo.segment_count_main - 1);
+
+        // Blocks inside segment 2.
+        assert!(sit.is_block_valid(&geo, geo.main_block(2, 0)).unwrap());
+        assert!(sit.is_block_valid(&geo, geo.main_block(2, 5)).unwrap());
+        assert!(sit.is_block_valid(&geo, geo.main_block(2, 511)).unwrap());
+        assert!(!sit.is_block_valid(&geo, geo.main_block(2, 1)).unwrap());
+        // A different segment is untouched.
+        assert!(!sit.is_block_valid(&geo, geo.main_block(3, 0)).unwrap());
+        // Outside the main area is an error, not a false.
+        assert!(sit.is_block_valid(&geo, geo.main_blkaddr - 1).is_err());
+    }
+}

@@ -218,6 +218,20 @@ pub const fn new_encode_dev(dev: DeviceNumber) -> u32 {
     (dev.minor & 0xFF) | ((dev.major & 0xFFF) << 8) | ((dev.minor & !0xFF) << 12)
 }
 
+/// The identity of a data block's pointer: where it is, which node points at it,
+/// and at which index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockRef {
+    /// The block address, or `NULL_ADDR` for a hole.
+    pub blkaddr: u32,
+    /// The node holding the pointer: the inode for a level-0 mapping, else the
+    /// direct node.  This is the `nid` an SSA summary records.
+    pub holder_nid: u32,
+    /// The index within that node.  This is the `ofs_in_node` an SSA summary
+    /// records.
+    pub ofs_in_node: u32,
+}
+
 /// One directory entry as returned by [`F2fs::readdir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
@@ -306,27 +320,52 @@ impl<'d> F2fs<'d> {
 
     /// The block address backing file block `block` of `inode`.
     ///
-    /// `0` ([`NULL_ADDR`]) means a hole.  For an inline-data inode this returns
-    /// [`COMPRESS_ADDR`] for block 0, matching how the reference marks
-    /// "content lives in the inode".
+    /// `0` (`NULL_ADDR`) means a hole.  For an inline-data inode this returns
+    /// [`COMPRESS_ADDR`] for block 0, matching how the reference marks "content
+    /// lives in the inode".
     ///
     /// # Errors
-    /// [`Error::OutOfRange`] if `block` is past the addressable space, or the
-    /// corruption errors from reading intermediate nodes.
+    /// [`Error::OutOfRange`] past the addressable space, or the corruption errors
+    /// from reading intermediate nodes.
     pub fn data_blkaddr(&self, inode: &Inode, block: u64) -> Result<u32> {
+        Ok(self.data_block_ref(inode, block)?.blkaddr)
+    }
+
+    /// Where a data block's pointer lives: the block address, the node that
+    /// holds the pointer, and the index within that node.
+    ///
+    /// These three are exactly what the SSA summary records for a data block
+    /// (`nid` and `ofs_in_node`), which is what makes the summary area
+    /// verifiable against the node tree instead of merely parseable.  Two
+    /// details are load-bearing:
+    ///
+    /// * For a level-0 mapping the **holder is the inode itself**, and
+    ///   `ofs_in_node` is the *logical* index without the extra-attribute shift,
+    ///   because a reader re-applies that shift via `get_dnode_addr()`.
+    /// * For levels 1-3 the holder is the **direct node**, not the indirect node
+    ///   above it — the reference sets `dn->nid` to the node whose address array
+    ///   actually contains the pointer.
+    ///
+    /// # Errors
+    /// As [`Self::data_blkaddr`].
+    pub fn data_block_ref(&self, inode: &Inode, block: u64) -> Result<BlockRef> {
         if inode.i.has_inline_data() {
-            return Ok(if block == 0 { COMPRESS_ADDR } else { NULL_ADDR });
+            return Ok(BlockRef {
+                blkaddr: if block == 0 { COMPRESS_ADDR } else { NULL_ADDR },
+                holder_nid: inode.ino,
+                ofs_in_node: 0,
+            });
         }
         let geo = &self.sb.geometry;
         let path = node_path(inode.layout.addrs_per_inode(), block).ok_or(Error::OutOfRange)?;
 
-        // Helper: read a node only if the id is non-null; a null id is a hole.
+        // Read a node only if the id is non-null; a null id is a hole, and a hole
+        // still reports the holder the pointer *would* have lived in.
         let child = |nid: u32| -> Result<Option<Node>> {
             if nid == 0 {
                 return Ok(None);
             }
             let n = Node::read(self.dev, &self.nat, geo, &self.ck, nid)?;
-            // An xattr node is never part of the data tree.
             n.check(NodeType::NonIxNode)?;
             Ok(Some(n))
         };
@@ -335,29 +374,81 @@ impl<'d> F2fs<'d> {
             0 => {
                 let idx = inode_addr_index(&inode.i, path.offsets[0])
                     .ok_or(Error::Corrupt(FsError::CorruptedInode))?;
-                Ok(inode.i.i_addr[idx])
+                Ok(BlockRef {
+                    blkaddr: inode.i.i_addr[idx],
+                    holder_nid: inode.ino,
+                    ofs_in_node: path.offsets[0],
+                })
             }
-            1 => match child(inode.i.i_nid_for(path.first())?)? {
-                None => Ok(NULL_ADDR),
-                Some(dn) => dn.direct_addr(path.offsets[1] as usize),
-            },
-            2 => match child(inode.i.i_nid_for(path.first())?)? {
-                None => Ok(NULL_ADDR),
-                Some(ind) => match child(ind.indirect_nid(path.offsets[1] as usize)?)? {
-                    None => Ok(NULL_ADDR),
-                    Some(dn) => dn.direct_addr(path.offsets[2] as usize),
-                },
-            },
-            3 => match child(inode.i.i_nid_for(path.first())?)? {
-                None => Ok(NULL_ADDR),
-                Some(l1) => match child(l1.indirect_nid(path.offsets[1] as usize)?)? {
-                    None => Ok(NULL_ADDR),
-                    Some(l2) => match child(l2.indirect_nid(path.offsets[2] as usize)?)? {
-                        None => Ok(NULL_ADDR),
-                        Some(dn) => dn.direct_addr(path.offsets[3] as usize),
-                    },
-                },
-            },
+            1 => {
+                let first = inode.i.i_nid_for(path.first())?;
+                match child(first)? {
+                    None => Ok(BlockRef {
+                        blkaddr: NULL_ADDR,
+                        holder_nid: first,
+                        ofs_in_node: path.offsets[1],
+                    }),
+                    Some(dn) => Ok(BlockRef {
+                        blkaddr: dn.direct_addr(path.offsets[1] as usize)?,
+                        holder_nid: first,
+                        ofs_in_node: path.offsets[1],
+                    }),
+                }
+            }
+            2 => {
+                let first = inode.i.i_nid_for(path.first())?;
+                let Some(ind) = child(first)? else {
+                    return Ok(BlockRef {
+                        blkaddr: NULL_ADDR,
+                        holder_nid: first,
+                        ofs_in_node: path.offsets[2],
+                    });
+                };
+                let dnid = ind.indirect_nid(path.offsets[1] as usize)?;
+                match child(dnid)? {
+                    None => Ok(BlockRef {
+                        blkaddr: NULL_ADDR,
+                        holder_nid: dnid,
+                        ofs_in_node: path.offsets[2],
+                    }),
+                    Some(dn) => Ok(BlockRef {
+                        blkaddr: dn.direct_addr(path.offsets[2] as usize)?,
+                        holder_nid: dnid,
+                        ofs_in_node: path.offsets[2],
+                    }),
+                }
+            }
+            3 => {
+                let first = inode.i.i_nid_for(path.first())?;
+                let Some(l1) = child(first)? else {
+                    return Ok(BlockRef {
+                        blkaddr: NULL_ADDR,
+                        holder_nid: first,
+                        ofs_in_node: path.offsets[3],
+                    });
+                };
+                let nid2 = l1.indirect_nid(path.offsets[1] as usize)?;
+                let Some(l2) = child(nid2)? else {
+                    return Ok(BlockRef {
+                        blkaddr: NULL_ADDR,
+                        holder_nid: nid2,
+                        ofs_in_node: path.offsets[3],
+                    });
+                };
+                let dnid = l2.indirect_nid(path.offsets[2] as usize)?;
+                match child(dnid)? {
+                    None => Ok(BlockRef {
+                        blkaddr: NULL_ADDR,
+                        holder_nid: dnid,
+                        ofs_in_node: path.offsets[3],
+                    }),
+                    Some(dn) => Ok(BlockRef {
+                        blkaddr: dn.direct_addr(path.offsets[3] as usize)?,
+                        holder_nid: dnid,
+                        ofs_in_node: path.offsets[3],
+                    }),
+                }
+            }
             _ => Err(Error::Corrupt(FsError::CorruptedInode)),
         }
     }

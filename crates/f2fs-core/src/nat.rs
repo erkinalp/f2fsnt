@@ -289,11 +289,11 @@ mod tests {
         // version_bitmap[0..64] is the SIT selector; the NAT selector starts at
         // offset sit_ver_bitmap_bytesize (64).  Setting the wrong half is a
         // silent misread, so assert both halves independently.
-        crate::bit::set_bit(0, &mut ck.version_bitmap[0..64]);
+        crate::bit::set_bit_msb(0, &mut ck.version_bitmap[0..64]);
         assert!(!ck.nat_copy_is_second(0), "SIT bit must not move NAT blocks");
         assert_eq!(Nat::block_addr(&geo, &ck, 0), 2560);
 
-        crate::bit::set_bit(0, &mut ck.version_bitmap[64..128]);
+        crate::bit::set_bit_msb(0, &mut ck.version_bitmap[64..128]);
         assert!(ck.nat_copy_is_second(0));
         assert_eq!(Nat::block_addr(&geo, &ck, 0), 2560 + 512);
         // A different NAT block is unaffected.

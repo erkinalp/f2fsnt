@@ -1,0 +1,12 @@
+segment_type(0:HD, 1:WD, 2:CD, 3:HN, 4:WN, 5:CN)
+
+segno:       0	vblocks:  1	seg_type:3	sit_pack:1
+
+  80  00  00  00  00  00  00  00  00  00  00  00  00  00  00  00
+  00  00  00  00  00  00  00  00  00  00  00  00  00  00  00  00
+  00  00  00  00  00  00  00  00  00  00  00  00  00  00  00  00
+  00  00  00  00  00  00  00  00  00  00  00  00  00  00  00  00
+
+segno:       1	vblocks:  0	seg_type:5	sit_pack:1
+
+valid_blocks:[0x1]	valid_segs:119	 free_segs:1

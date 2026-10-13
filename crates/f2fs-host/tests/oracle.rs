@@ -703,3 +703,173 @@ fn xattrs_agree_with_dump_f2fs() {
         sections.len()
     );
 }
+
+/// Reads the SSA entry for `blkaddr`, plus its segment's footer type.
+fn ssa_entry_at(
+    dev: &FileDevice,
+    geo: &f2fs_core::Geometry,
+    blkaddr: u32,
+) -> (f2fs_core::layout::F2fsSummary, u8) {
+    let segno = geo.segno_of(blkaddr);
+    let addr = f2fs_core::summary_addr(geo, segno).expect("summary block exists");
+    let mut b = vec![0u8; 4096];
+    dev.read_block(u64::from(addr), &mut b).expect("read summary block");
+    let sb = f2fs_core::SummaryBlock::new(&b).expect("summary block");
+    (
+        sb.entry(geo.blkoff_of(blkaddr) as usize).expect("summary entry"),
+        sb.entry_type(),
+    )
+}
+
+/// SIT and SSA have no `dump.f2fs` output — `-s` and `-a` print only headers —
+/// so they are verified against structure that *was* verified against
+/// `dump.f2fs`, which is still an independent check:
+///
+/// * **SIT** totals must equal the checkpoint's `valid_block_count`, i.e. the
+///   invariant `fsck.f2fs` reports as `valid_block_count matching with CP`.
+/// * **SSA** must agree with the node tree, block by block: every node block's
+///   summary must name that node and sit in a node segment, and every data
+///   block's summary must name the node that holds its pointer and the index
+///   within it.
+///
+/// The second is the strong one: it re-derives each data block's *identity* from
+/// the node tree and requires the summary area to have recorded the same thing.
+#[test]
+fn sit_and_ssa_agree_with_the_checkpoint_and_the_node_tree() {
+    use f2fs_core::layout::{NEW_ADDR, SUM_TYPE_DATA, SUM_TYPE_NODE};
+
+    let Some((image, _dump, _fixture)) = ensure_image() else { return };
+    let dev = FileDevice::open_read_only(&image).expect("open image");
+    let fs = F2fs::mount(&dev).expect("mount");
+    let geo = *fs.geometry();
+
+    // ---- SIT -----------------------------------------------------------
+    let sit = f2fs_core::Sit::load(&dev, &geo, fs.checkpoint()).expect("SIT load");
+    assert_eq!(sit.len() as u32, geo.segment_count_main);
+    assert_eq!(
+        sit.valid_blocks(),
+        fs.checkpoint().raw.valid_block_count,
+        "SIT total must equal valid_block_count (fsck.f2fs: compatible with CP)"
+    );
+    // The SIT entry's type field is the segment's CURSEG_* type: 0-2 are the
+    // data logs, 3-5 the node logs.  (The checkpoint's `alloc_type[]` is a
+    // different field -- the allocation *mode*, LFS/SSR/AT_SSR -- and confusing
+    // the two is easy.)
+    let mut type_hist = [0usize; 8];
+    for e in sit.entries() {
+        assert!(e.alloc_type() < 6, "unknown CURSEG type {}", e.alloc_type());
+        type_hist[e.alloc_type() as usize] += 1;
+    }
+    eprintln!("SIT segment types (0-2 data, 3-5 node): {type_hist:?}");
+
+    // SIT and SSA must agree about what each non-empty segment holds: a segment
+    // whose SIT type is a data log cannot have a node summary footer, and vice
+    // versa.  This couples the two areas across the whole volume rather than only
+    // where the node tree happens to reach.
+    let mut coupled = 0u64;
+    for segno in 0..geo.segment_count_main {
+        let entry = sit.get(segno).expect("SIT entry");
+        if entry.valid_blocks() == 0 {
+            continue;
+        }
+        let is_node_type = entry.alloc_type() >= 3;
+        let addr = f2fs_core::summary_addr(&geo, segno).expect("summary block");
+        let mut b = vec![0u8; 4096];
+        dev.read_block(u64::from(addr), &mut b).expect("read summary");
+        let sb = f2fs_core::SummaryBlock::new(&b).expect("summary block");
+        assert_eq!(
+            sb.entry_type(),
+            if is_node_type { SUM_TYPE_NODE } else { SUM_TYPE_DATA },
+            "segment {segno}: SIT type {} vs SSA footer type {}",
+            entry.alloc_type(),
+            sb.entry_type()
+        );
+        coupled += 1;
+    }
+    assert!(coupled > 15, "only {coupled} non-empty segments cross-checked");
+    eprintln!("SIT/SSA segment-type coupling checked on {coupled} non-empty segments");
+
+    // ---- SSA against the node tree -------------------------------------
+    let mut node_checked = 0u64;
+    let mut data_checked = 0u64;
+    let mut dirs_checked = 0u64;
+    let mut stack = vec![fs.root_ino()];
+    let mut seen = std::collections::BTreeSet::new();
+
+    while let Some(ino) = stack.pop() {
+        if !seen.insert(ino) {
+            continue;
+        }
+        let inode = fs.inode(ino).unwrap_or_else(|e| panic!("inode {ino}: {e}"));
+
+        // (a) the inode's own node block, described as a node.
+        let nb = inode.node.blk_addr;
+        let (e, t) = ssa_entry_at(&dev, &geo, nb);
+        assert_eq!(t, SUM_TYPE_NODE, "inode {ino} node block is in a data segment");
+        assert_eq!(e.nid, ino, "SSA nid for inode {ino}'s node block");
+        assert!(sit.is_block_valid(&geo, nb).unwrap(), "inode {ino} node block dead in SIT");
+        node_checked += 1;
+
+        // (b) every data block this inode maps.
+        //
+        // Inline-data inodes have their content in the inode, and a special
+        // inode's first two i_addr slots hold a *device number* rather than a
+        // block address -- reading them as block addresses is exactly the
+        // round-trip bug the design doc warns about, so they are excluded
+        // deliberately rather than by accident.
+        let skip_data = inode.i.has_inline_data()
+            || inode.i.has_inline_dentry()
+            || inode.is_special();
+        if !skip_data {
+            for b in 0..inode.size().div_ceil(4096) {
+                let r = fs
+                    .data_block_ref(&inode, b)
+                    .unwrap_or_else(|e| panic!("data_block_ref ino {ino} block {b}: {e}"));
+                if r.blkaddr == 0 || r.blkaddr == NEW_ADDR {
+                    continue;
+                }
+                let (se, st) = ssa_entry_at(&dev, &geo, r.blkaddr);
+                assert_eq!(st, SUM_TYPE_DATA, "ino {ino} block {b} is in a node segment");
+                assert_eq!(
+                    se.nid, r.holder_nid,
+                    "SSA holder for ino {ino} block {b} (blk {})",
+                    r.blkaddr
+                );
+                assert_eq!(
+                    u32::from(se.ofs_in_node),
+                    r.ofs_in_node,
+                    "SSA ofs_in_node for ino {ino} block {b}"
+                );
+                assert!(
+                    sit.is_block_valid(&geo, r.blkaddr).unwrap(),
+                    "ino {ino} block {b} (blk {}) dead in SIT",
+                    r.blkaddr
+                );
+                data_checked += 1;
+            }
+        }
+
+        if inode.is_dir() {
+            dirs_checked += 1;
+            let mut kids = Vec::new();
+            fs.readdir(&inode, |de| {
+                kids.push(de.ino);
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("readdir ino {ino}: {e}"));
+            for k in kids {
+                stack.push(k);
+            }
+        }
+    }
+
+    assert!(node_checked > 100, "only {node_checked} node blocks checked");
+    assert!(data_checked > 1000, "only {data_checked} data blocks checked");
+    eprintln!(
+        "SIT/SSA: {} segments and {} valid blocks agree with the checkpoint; \
+         {node_checked} node blocks and {data_checked} data blocks agree with the node tree \
+         across {dirs_checked} directories",
+        sit.len(),
+        sit.valid_blocks()
+    );
+}

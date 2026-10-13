@@ -138,7 +138,7 @@ impl<'a> DentryView<'a> {
     /// the address arithmetic is explicit rather than assumed.
     #[must_use]
     pub fn is_used(&self, i: usize) -> bool {
-        crate::bit::test_bit(i - self.bitmap_off, self.bitmap())
+        crate::bit::test_bit_le(i - self.bitmap_off, self.bitmap())
     }
 
     /// The directory entry in slot `i`.
@@ -189,7 +189,7 @@ impl<'a> DentryView<'a> {
         let mut best_room = 0usize;
 
         while bit_pos < self.max {
-            if !crate::bit::test_bit(bit_pos, self.bitmap()) {
+            if !crate::bit::test_bit_le(bit_pos, self.bitmap()) {
                 bit_pos += 1;
                 max_len += 1;
                 continue;
@@ -224,7 +224,7 @@ impl<'a> DentryView<'a> {
     pub fn for_each(&self, mut f: impl FnMut(usize, F2fsDirEntry, &'a [u8]) -> Result<()>) -> Result<()> {
         let mut bit_pos = 0usize;
         while bit_pos < self.max {
-            if !crate::bit::test_bit(bit_pos, self.bitmap()) {
+            if !crate::bit::test_bit_le(bit_pos, self.bitmap()) {
                 bit_pos += 1;
                 continue;
             }
@@ -302,7 +302,7 @@ mod tests {
             de.write(&mut b[DENTRY_OFF + slot * F2fsDirEntry::SIZE..]);
             let noff = FILENAME_OFF + slot * crate::layout::F2FS_SLOT_LEN;
             b[noff..noff + name.len()].copy_from_slice(name);
-            crate::bit::set_bit(slot, &mut b[..]);
+            crate::bit::set_bit_le(slot, &mut b[..]);
             slot += dentry_slots(name.len());
         }
         b
@@ -382,7 +382,7 @@ mod tests {
         let mut b = alloc::vec![0u8; BLK_SIZE];
         let de = F2fsDirEntry { hash_code: 1, ino: 1, name_len: 255, file_type: 1 };
         de.write(&mut b[DENTRY_OFF + 213 * F2fsDirEntry::SIZE..]);
-        crate::bit::set_bit(213, &mut b[..]);
+        crate::bit::set_bit_le(213, &mut b[..]);
         let v = DentryView::block(&b);
         assert!(matches!(v.find(1, b"x", true), Err(Error::Corrupt(FsError::CorruptedDirent))));
     }

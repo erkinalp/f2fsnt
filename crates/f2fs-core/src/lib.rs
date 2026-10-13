@@ -48,6 +48,8 @@ pub mod layout;
 pub mod nat;
 pub mod node;
 pub mod pod;
+pub mod sit;
+pub mod ssa;
 pub mod superblock;
 pub mod xattr;
 
@@ -58,8 +60,10 @@ pub use checkpoint::Checkpoint;
 pub use hash::{dentry_hash, tea_hash_name};
 pub use nat::Nat;
 pub use dir::FileType;
-pub use fs::{DirEntry, F2fs, Inode};
+pub use fs::{BlockRef, DirEntry, F2fs, Inode};
 pub use node::{Node, NodeType};
+pub use sit::Sit;
+pub use ssa::{SummaryBlock, summary_addr};
 pub use superblock::{Geometry, Superblock};
 pub use xattr::{XattrEntry, XattrStream};
 

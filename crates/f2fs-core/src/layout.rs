@@ -694,7 +694,7 @@ impl F2fsSitEntry {
     /// Whether block `off` inside the segment is valid.
     #[must_use]
     pub fn is_valid_block(&self, off: usize) -> bool {
-        crate::bit::test_bit(off, &self.valid_map)
+        crate::bit::test_bit_msb(off, &self.valid_map)
     }
 }
 

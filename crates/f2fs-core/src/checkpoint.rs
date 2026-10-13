@@ -341,13 +341,13 @@ impl Checkpoint {
     /// Whether SIT block `index` is in its second copy.
     #[must_use]
     pub fn sit_copy_is_second(&self, index: u32) -> bool {
-        crate::bit::test_bit(index as usize, self.sit_bitmap())
+        crate::bit::test_bit_msb(index as usize, self.sit_bitmap())
     }
 
     /// Whether NAT block `index` is in its second copy.
     #[must_use]
     pub fn nat_copy_is_second(&self, index: u32) -> bool {
-        crate::bit::test_bit(index as usize, self.nat_bitmap())
+        crate::bit::test_bit_msb(index as usize, self.nat_bitmap())
     }
 
     /// Blocks occupied by the checkpoint NAT integrity bitmap, if present.
@@ -684,10 +684,10 @@ pub(crate) mod tests {
     #[test]
     fn sit_and_nat_bitmaps_are_read_independently() {
         let mut ck = checkpoint_with(reference_checkpoint());
-        crate::bit::set_bit(0, &mut ck.version_bitmap[0..64]);
+        crate::bit::set_bit_msb(0, &mut ck.version_bitmap[0..64]);
         assert!(ck.sit_copy_is_second(0));
         assert!(!ck.nat_copy_is_second(0));
-        crate::bit::set_bit(1, &mut ck.version_bitmap[64..128]);
+        crate::bit::set_bit_msb(1, &mut ck.version_bitmap[64..128]);
         assert!(ck.nat_copy_is_second(1));
         assert!(!ck.sit_copy_is_second(1));
     }
