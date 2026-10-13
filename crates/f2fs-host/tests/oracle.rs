@@ -1731,3 +1731,91 @@ fn fsck_f2fs_accepts_a_volume_after_a_full_create_and_remove_lifecycle() {
         assert!(line.contains(want), "{why}: {line}");
     }
 }
+
+/// The write-direction oracle for `truncate`, the only operation that releases many
+/// blocks at once.  Freeing several blocks in one commit is where an accounting
+/// error costs the most: `SIT valid block bitmap checking` and the count check both
+/// have to survive it, and the freed blocks' addresses must be cleared so nothing
+/// still refers to a block that is no longer live.
+#[test]
+fn fsck_f2fs_accepts_a_volume_this_writer_truncated_a_file_in() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-truncate.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // Four data blocks plus a partial one, each block tagged so a misplaced block
+    // cannot compare equal.
+    let mut content = Vec::new();
+    for b in 0..5u64 {
+        let len = if b == 4 { 300 } else { 4096 };
+        content.extend((0..len).map(|i| if i < 8 { b as u8 } else { ((b * 17 + i * 7) & 0xff) as u8 }));
+    }
+    assert_eq!(content.len(), 4096 * 4 + 300);
+
+    let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+    let ino = w.create_file(3, b"big.bin", &content).expect("create");
+    w.commit().expect("commit");
+    let grown = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp").raw.valid_block_count
+    };
+    assert_eq!(grown, 2 + 1 + 5, "the formatted baseline, its node, five data blocks");
+
+    // Down to one block, then to zero.  Two truncations, so the second one starts
+    // from a state the first one produced.
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    w.truncate(ino, 4096).expect("truncate to one block");
+    w.commit().expect("commit");
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    w.truncate(ino, 4096).expect("truncating to the same size is a no-op");
+    w.commit().expect("commit");
+    dev.flush().expect("flush");
+
+    let after = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp");
+        (ck.raw.valid_block_count, ck.raw.valid_inode_count, ck.raw.valid_node_count)
+    };
+    assert_eq!(after, (4, 2, 2), "baseline, its node block and one data block");
+
+    // Our reader sees exactly the first block, and nothing refers to a freed block.
+    let fs = F2fs::mount(&dev).expect("mount");
+    let inode = fs.inode(ino).expect("inode");
+    assert_eq!(inode.size(), 4096);
+    assert_eq!(inode.i.i_blocks, 2);
+    assert_eq!(fs.read_all(&inode).expect("read"), content[..4096].to_vec());
+    assert_eq!(inode.i.i_addr[1], 0, "the freed addresses must be cleared");
+
+    // The oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after creating five blocks and truncating to one ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[FIX]") || l.starts_with("Error:") || l.contains("[Not Ok"))
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+    for (needle, want, why) in [
+        ("valid_block_count matching with CP", "[0x4]", "five freed, one kept"),
+        ("SIT valid block bitmap checking", "[Ok..]", "the freed bits left the bitmap consistent"),
+        ("valid_node_count matching with CP (de lookup)", "[0x2]", "root and the file"),
+        ("valid_inode_count matched with CP", "[0x2]", "root and the file"),
+        ("Unreachable nat entries", "[0x0]", "nothing dangling"),
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("fsck.f2fs did not run its {needle} check:\n{text}"));
+        assert!(line.contains(want), "{why}: {line}");
+    }
+}

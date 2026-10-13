@@ -630,6 +630,70 @@ impl<'d> Writer<'d> {
         self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
     }
 
+    /// Shrinks a file, releasing the data blocks beyond the new size.
+    ///
+    /// Extending is **refused**, not faked.  Growing a file has to supply the new
+    /// bytes -- zeroes for a plain `truncate` upward, real content for a write -- and
+    /// returning success for an extension whose bytes are undefined is exactly the
+    /// kind of quiet wrong answer this project tries not to ship.  A `seekeof`-style
+    /// extension belongs with the write path.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] when asked to grow, to truncate a directory, or to
+    /// truncate a file needing an indirect node block; plus I/O and corruption
+    /// errors.
+    pub fn truncate(&mut self, ino: u32, new_size: u64) -> Result<()> {
+        let mut inode = self.read_inode(ino)?;
+        let old_size = inode.size();
+        if new_size > old_size {
+            return Err(Error::unsupported(
+                "extending a file belongs to the write path, which does not exist yet",
+            ));
+        }
+        if new_size == old_size {
+            return Ok(());
+        }
+        if inode.is_dir() {
+            return Err(Error::unsupported("truncating a directory"));
+        }
+
+        if inode.i.has_inline_data() {
+            // The content lives in the node block, so only the size changes: a
+            // reader stops at `i_size`, and the node block is rewritten out of place
+            // as usual.  The bytes past the new end are *left* rather than zeroed,
+            // which is safe only because extension is refused above, so nothing can
+            // later expose them.  When a write path lands this must zero the inline
+            // tail; this comment is the reminder that it is load-bearing.
+            inode.i.i_size = new_size;
+            return self.rewrite_inode(ino, &inode.i);
+        }
+
+        let old_blocks = old_size.div_ceil(BLK_SIZE as u64);
+        let new_blocks = new_size.div_ceil(BLK_SIZE as u64);
+        let direct = InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
+        if old_blocks > direct {
+            return Err(Error::unsupported(
+                "truncating a file that needs an indirect node block",
+            ));
+        }
+
+        // Release the blocks past the new end, then clear their addresses so that
+        // nothing still refers to a block that is no longer live.
+        for i in new_blocks..old_blocks {
+            let addr = inode.i.i_addr[i as usize];
+            if addr != NULL_ADDR && addr != 0 {
+                self.free_block(addr)?;
+            }
+        }
+        for i in new_blocks..old_blocks {
+            inode.i.i_addr[i as usize] = NULL_ADDR;
+        }
+        inode.i.i_size = new_size;
+        // Its own node block plus its data blocks.
+        inode.i.i_blocks = new_blocks + 1;
+        self.rewrite_inode(ino, &inode.i)
+    }
+
     /// Removes a name from a directory and releases what it referred to.
     ///
     /// This is the first operation that gives storage *back*, so it is the mirror
@@ -1971,6 +2035,113 @@ mod tests {
         // Neither removes the dot entries, which are real on-disk names.
         assert!(w.rmdir(3, b"..").is_err());
         assert!(w.unlink(3, b".").is_err());
+    }
+
+    /// Truncation is the first operation that gives back *many* blocks at once, so
+    /// it tests the deallocation accounting in bulk rather than one block at a time.
+    #[test]
+    fn truncating_a_file_releases_the_blocks_beyond_the_new_end() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let baseline = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        let content = distinguishable(5, 111);
+
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"big.bin", &content).unwrap();
+        w.commit().unwrap();
+        let grown = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        assert_eq!(grown, baseline + 1 + 5, "its node block and five data blocks");
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.truncate(ino, BLK_SIZE as u64).unwrap();
+        assert_eq!(
+            w.counters().valid_blocks,
+            baseline + 1 + 1,
+            "four data blocks came back"
+        );
+        w.commit().unwrap();
+
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_block_count, baseline + 1 + 1);
+        assert_eq!(after.raw.valid_inode_count, 2, "the file still exists");
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), after.raw.valid_block_count);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(inode.size(), BLK_SIZE as u64);
+        assert_eq!(inode.i.i_blocks, 2, "its node block plus one data block");
+        assert_eq!(fs.read_all(&inode).unwrap(), content[..BLK_SIZE].to_vec());
+        assert_eq!(inode.i.i_addr[1], NULL_ADDR, "the freed addresses are cleared");
+        drop(fs);
+
+        // Truncating to zero releases the last data block too, leaving only the
+        // inode itself.
+        let mut w = Writer::open(&dev).unwrap();
+        w.truncate(ino, 0).unwrap();
+        w.commit().unwrap();
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_block_count, baseline + 1);
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), after.raw.valid_block_count);
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(inode.size(), 0);
+        assert_eq!(inode.i.i_blocks, 1);
+        assert!(fs.read_all(&inode).unwrap().is_empty());
+        assert_eq!(fs.lookup(&fs.inode(3).unwrap(), b"big.bin", false).unwrap(), Some(ino));
+    }
+
+    #[test]
+    fn truncating_an_inline_file_shortens_it_without_touching_any_block() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_inline_file(3, b"small.txt", b"0123456789").unwrap();
+        w.commit().unwrap();
+        let before = Checkpoint::read(&dev, &Superblock::read(&dev).unwrap())
+            .unwrap()
+            .raw
+            .valid_block_count;
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.truncate(ino, 4).unwrap();
+        w.commit().unwrap();
+        // An inline file owns no data blocks, so nothing is released -- but its node
+        // block was rewritten out of place, which nets to zero.
+        let after = Checkpoint::read(&dev, &Superblock::read(&dev).unwrap())
+            .unwrap()
+            .raw
+            .valid_block_count;
+        assert_eq!(after, before);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert!(inode.i.has_inline_data(), "it stays inline");
+        assert_eq!(inode.size(), 4);
+        assert_eq!(fs.read_all(&inode).unwrap(), b"0123".to_vec());
+    }
+
+    #[test]
+    fn truncate_refuses_what_it_cannot_do() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_inline_file(3, b"f.txt", b"abc").unwrap();
+        // The commit is required: `read_inode` reads through the device, and a node
+        // created in this session is not visible until its NAT entry is written.
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        // Growing is a different operation, and faking it would return success for
+        // bytes that are undefined.
+        assert!(matches!(w.truncate(ino, 10), Err(Error::Unsupported { .. })));
+        // A directory has no end.
+        assert!(matches!(w.truncate(3, 0), Err(Error::Unsupported { .. })));
+        // Truncating to the same size is a no-op, not an error.
+        assert!(w.truncate(ino, 3).is_ok());
+        // And shortening an inline file to zero is allowed.
+        assert!(w.truncate(ino, 0).is_ok());
     }
 
     #[test]
