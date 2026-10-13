@@ -224,6 +224,45 @@ Two things this needed, and one that is still missing:
   still needs, and it is the reason the ACL *blob* is verified here rather than the
   cross-platform pair.
 
+## Windows security descriptors, and the ACL mapping
+
+`f2fs-core::ntsec` encodes and decodes a `SECURITY_DESCRIPTOR_RELATIVE`, an `ACL`, an
+`ACCESS_ALLOWED_ACE` and a `SID`, and maps POSIX ACLs to and from them.  The layouts and
+constants are from `mingw-w64`'s `winnt.h`, and every access-mask constant is **asserted
+against that header** when the module is written rather than remembered: `FILE_READ_DATA`,
+`FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_READ_EA`, `FILE_WRITE_EA`, `FILE_EXECUTE`,
+`FILE_READ_ATTRIBUTES`, `FILE_WRITE_ATTRIBUTES`, `SYNCHRONIZE`,
+`ACCESS_ALLOWED_ACE_TYPE`, `SECURITY_DESCRIPTOR_REVISION`, `SE_DACL_PRESENT` and
+`SE_SELF_RELATIVE`.
+
+Verified by unit test, and nothing here has been near a Windows kernel:
+
+* a SID's bytes: revision, subauthority count, a **big-endian** `IdentifierAuthority`, then
+  little-endian subauthorities.  `S-1-5-32-544` and `S-1-22-1-1000` are pinned exactly;
+* a descriptor's offsets are **relative to its own start** and four-byte aligned, so a member
+  moves when an earlier one grows -- which a fixed layout would get wrong;
+* the mapping property the design asks for: `acl -> SD -> acl` returns the same ACL when the
+  mask is exactly the union of the grants, and preserves **effective rights** when it is
+  wider.  The asymmetry is real and deliberate: an SD records grants, so a mask's spare bits
+  are not recoverable, and the returned mask is the union of what was granted;
+* two things are **refused rather than approximated**: a `DENY` ACE (no POSIX ACL can express
+  it, and folding it into a grant changes who is denied -- a privilege escalation), and a
+  named user or group whose id *is* the owner or group (one SID cannot carry both meanings,
+  so the inverse could not tell them apart).
+
+One bug is worth recording because of how it was found.  `struct _ACL` is
+`BYTE AclRevision; BYTE Sbz1; WORD AclSize; WORD AceCount; WORD Sbz2` -- **eight** bytes, with
+the two leading *bytes* sharing a word.  Writing the revision and `Sbz1` as two separate `u16`s
+pushed every later field two bytes along, so the reader took `AclSize` for `AceCount` and the
+descriptor failed to parse.  The header was found by printing the encoded bytes through a
+deliberate assertion failure and parsing them by hand; nothing in the type system or the tests
+said which side was wrong.
+
+**Not verified**: the driver side.  A real `IRP_MJ_SET_SECURITY`/`IRP_MJ_QUERY_SECURITY` needs a
+Windows host, and `f2fs-nt` does not implement them; the `ntsec` codec is therefore the
+platform-neutral half only.  This is also the piece the objective's "ACLs round trip both ways"
+still wants that the ACL *blob* verification cannot give.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run
