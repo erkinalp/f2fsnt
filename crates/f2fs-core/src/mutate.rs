@@ -468,9 +468,30 @@ impl<'d> Writer<'d> {
         // Deriving the pack's summaries from the SSA area rather than from memory
         // makes the two consistent by construction, which is the invariant
         // `fsck.f2fs` checks.
-        let data_summaries = alloc::vec![self.read_block(
-            crate::ssa::summary_addr(&self.geo, self.cur_data_segno[0])
-                .ok_or(Error::Corrupt(FsError::InconsistentSummary))?,
+        // The compacted data summary is [NAT journal][SIT journal][entries of the
+        // three data cursors in order], not a copy of one segment's summary block.
+        // This writer keeps no summary journal (it writes entries directly into the
+        // SSA area), so the journal halves are zeros, which is the state a volume
+        // with no journalled allocations has.
+        let mut cursor_entries: Vec<Vec<F2fsSummary>> = Vec::new();
+        for i in 0..3usize {
+            let addr = crate::ssa::summary_addr(&self.geo, self.cur_data_segno[i])
+                .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
+            let blk = self.read_block(addr)?;
+            let summary = SummaryBlock::new(&blk)?;
+            let used = usize::from(self.cur_data_blkoff[i]);
+            let mut entries = Vec::with_capacity(used);
+            for j in 0..used {
+                entries.push(summary.entry(j)?);
+            }
+            cursor_entries.push(entries);
+        }
+        let refs: Vec<&[F2fsSummary]> = cursor_entries.iter().map(|v| v.as_slice()).collect();
+        let nat_journal = [0u8; SUM_JOURNAL_SIZE];
+        let sit_journal = [0u8; SUM_JOURNAL_SIZE];
+        let data_summaries = alloc::vec![crate::format::compact_data_summary(
+            [&nat_journal[..], &sit_journal[..]],
+            &refs,
         )?];
         let mut node_summaries = Vec::new();
         for segno in self.cur_node_segno {

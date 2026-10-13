@@ -561,10 +561,18 @@ fn write_ssa(
 fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) -> Result<u64> {
     // The bootstrap state has one live data block and one live node block, both
     // belonging to the root inode.
-    let mut data_sum = alloc::vec![0u8; BLK_SIZE];
-    F2fsSummary { nid: ck.valid_inode_count, version: 0, ofs_in_node: 0 }
-        .write(&mut data_sum[..F2fsSummary::SIZE]);
-    SummaryFooter { entry_type: SUM_TYPE_DATA, check_sum: 0 }.write(&mut data_sum[SUM_FOOTER_OFF..]);
+    // The journals are empty on a freshly formatted volume (nothing has been
+    // allocated through a journal yet), so only the entries are real.
+    let hot_entries = [F2fsSummary { nid: 3, version: 0, ofs_in_node: 0 }];
+    // Both journals are zero *of the right length*: the block always reserves
+    // `2 * SUM_JOURNAL_SIZE` bytes for them, so a short slice would put the
+    // entries where the reader looks for the journals.
+    let nat_journal = [0u8; SUM_JOURNAL_SIZE];
+    let sit_journal = [0u8; SUM_JOURNAL_SIZE];
+    let data_sum = compact_data_summary(
+        [&nat_journal[..], &sit_journal[..]],
+        &[&hot_entries],
+    )?;
 
     let mut node_sums = Vec::new();
     for i in 0..NR_CURSEG_NODE_TYPE {
@@ -576,6 +584,50 @@ fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) 
         node_sums.push(b);
     }
     write_pack(dev, base, ck, &[data_sum], &node_sums)
+}
+
+/// Builds the compacted data summary block.
+///
+/// With `CP_COMPACT_SUM_FLAG` the pack's data summary block is **not** a copy of a
+/// segment summary.  `write_compacted_summaries` (`fs/f2fs/segment.c`) lays the
+/// HOT_DATA cursor's **NAT journal** first, then the COLD_DATA cursor's **SIT
+/// journal**, and only then packs the *entries* of the three data cursors in
+/// order.  The reader mirrors that exactly (`read_compacted_summaries` reads the
+/// journals from the block's first `2 * sum_journal_size` bytes).
+///
+/// Writing an entry-array copy instead places entries precisely where the reader
+/// looks for the NAT journal, so the reader interprets summary bytes as
+/// `{nid, nat_entry}` pairs and derives an impossible node address from them.
+///
+/// # Errors
+/// [`Error::Unsupported`] if the journals are the wrong size or the entries do not
+/// fit in one block.
+pub(crate) fn compact_data_summary(
+    journals: [&[u8]; 2],
+    cursor_entries: &[&[F2fsSummary]],
+) -> Result<Vec<u8>> {
+    let mut block = alloc::vec![0u8; BLK_SIZE];
+    let mut off = 0usize;
+    for journal in journals {
+        if journal.len() != SUM_JOURNAL_SIZE {
+            return Err(Error::unsupported("summary journal must be SUM_JOURNAL_SIZE"));
+        }
+        block[off..off + journal.len()].copy_from_slice(journal);
+        off += journal.len();
+    }
+    for entries in cursor_entries {
+        for e in entries.iter() {
+            if off + F2fsSummary::SIZE > SUM_FOOTER_OFF {
+                return Err(Error::unsupported(
+                    "compacted summaries do not fit in one block",
+                ));
+            }
+            e.write(&mut block[off..]);
+            off += F2fsSummary::SIZE;
+        }
+    }
+    SummaryFooter { entry_type: SUM_TYPE_DATA, check_sum: 0 }.write(&mut block[SUM_FOOTER_OFF..]);
+    Ok(block)
 }
 
 /// Writes one pack from caller-supplied summary blocks.

@@ -973,8 +973,8 @@ fn a_formatted_volume_is_accepted_by_fsck_f2fs() {
     // it.  Any other repair, or a growing count, is a regression and fails here.
     let fixes: Vec<&str> = text.lines().filter(|l| l.starts_with("[FIX]")).collect();
     assert!(
-        fixes.len() <= 1,
-        "fsck.f2fs needed more than the one known recomputation:\n{text}"
+        fixes.is_empty(),
+        "fsck.f2fs had to repair the volume:\n{text}"
     );
     for f in &fixes {
         assert!(
@@ -1269,6 +1269,13 @@ fn fsck_f2fs_accepts_a_volume_this_writer_created_a_file_in() {
         text.contains("[0x2]"),
         "fsck.f2fs should see two live inodes:\n{text}"
     );
+    // Looking for the word "fail" does not catch an "Error:" line or a "[FIX]"
+    // line, so assert on those directly.
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[FIX]") || l.starts_with("Error:") || l.contains("[Not Ok"))
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
 }
 
 /// The write-direction oracle for **data blocks**: create a file too large to
@@ -1391,8 +1398,8 @@ fn fsck_f2fs_accepts_a_volume_this_writer_stored_a_data_file_in() {
         assert!(f.contains("is_valid_ssa_data_blk"), "unexpected fsck.f2fs repair: {f}");
     }
     assert!(
-        errors.len() <= 1 && fixes.len() <= 4,
-        "fsck.f2fs did more than the known SSA-journal reconstruction:\n{text}"
+        errors.is_empty() && fixes.is_empty(),
+        "fsck.f2fs had to repair or reported an error:\n{text}"
     );
     eprintln!(
         "fsck.f2fs: {} error line(s) and {} repair line(s), all traced to the unwritten SSA journal",
