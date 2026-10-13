@@ -1533,14 +1533,21 @@ fn fsck_f2fs_accepts_a_volume_this_writer_unlinked_from() {
 ///
 /// What remains, and where to look next: the rewrite **frees the parent's old node
 /// block** (4096), and that block's SSA summary entry still names nid 3, so two
-/// blocks on the volume claim the same inode.  F2FS itself leaves stale summaries
-/// behind (the kernel never clears them; only live blocks are consulted), but
-/// `fsck.f2fs` builds part of its view from the summaries of the current segment,
-/// so a stale entry is the leading suspect.  Next step: clear the summary entry in
-/// `free_block` -- zeroing the nid, version and ofs_in_node of that block's slot --
-/// and re-run this test.  If that is not it, instrument by running fsck on
-/// `format + mkdir + commit` alone (no second create) and read its full output for
-/// a complaint that is not about inode 3.
+/// blocks on the volume claim the same inode.
+///
+/// FALSIFIED: clearing that stale summary entry inside `free_block` (zeroing the
+/// nid, version and ofs_in_node of the freed block's slot) does **not** fix this.
+/// It was tried and reverted, so it need not be tried again.
+///
+/// Next step: run fsck on `format + mkdir + commit` alone, with no second create,
+/// and read its **full** output rather than the filtered lines -- looking for a
+/// complaint that is not about inode 3, and for whether fsck mentions the freed
+/// block 4096 at all.  Two further candidates worth stating, since the inode bytes
+/// are excluded: the checkpoint's curseg state after a rewrite (`cur_node_blkoff`
+/// advanced past a block that was then freed, in the middle of the segment rather
+/// than at its tail), and the fact that the freed block is not at the end of the
+/// current segment, so the segment now has a hole that `fsck`'s "next block offset
+/// is free" reasoning may read differently.
 #[ignore = "fsck.f2fs reads the rewritten root inode as inline-dentry; see the comment above for the exact complaint and the next diagnostic step"]
 /// The write-direction oracle for `mkdir`, which is also the first test of
 /// **rewriting an inode**: a directory changes its parent's link count, and a node
