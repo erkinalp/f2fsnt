@@ -327,9 +327,9 @@ impl SecurityDescriptor {
             None => None,
         };
 
-        let owner = owner_bytes.as_deref().map(|b| place(&mut tail, b)).unwrap_or(0);
-        let group = group_bytes.as_deref().map(|b| place(&mut tail, b)).unwrap_or(0);
-        let dacl = acl_bytes.as_deref().map(|b| place(&mut tail, b)).unwrap_or(0);
+        let owner = owner_bytes.as_deref().map_or(0, |b| place(&mut tail, b));
+        let group = group_bytes.as_deref().map_or(0, |b| place(&mut tail, b));
+        let dacl = acl_bytes.as_deref().map_or(0, |b| place(&mut tail, b));
 
         let mut control = SE_SELF_RELATIVE;
         if dacl != 0 {
@@ -511,9 +511,9 @@ pub fn sd_to_acl(sd: &SecurityDescriptor) -> Result<PosixAcl> {
     };
     let mut entries = alloc::vec![AclEntry::named(ACL_USER_OBJ, owner, ACL_UNDEFINED_ID)];
     // Named entries before the group class, which is the order `setfacl` writes.
-    entries.extend(named.iter().filter(|e| e.tag == ACL_USER).cloned());
+    entries.extend(named.iter().filter(|e| e.tag == ACL_USER).copied());
     entries.push(AclEntry::named(ACL_GROUP_OBJ, group, ACL_UNDEFINED_ID));
-    entries.extend(named.iter().filter(|e| e.tag == ACL_GROUP).cloned());
+    entries.extend(named.iter().filter(|e| e.tag == ACL_GROUP).copied());
     if !named.is_empty() {
         // The mask must cover every named entry and the group class, or the kernel calls the
         // ACL invalid.

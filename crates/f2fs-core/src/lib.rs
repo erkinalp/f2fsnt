@@ -34,7 +34,7 @@
 //! * It is a seam for a **Rust** host.  A host in another language cannot link this
 //!   crate at all; it would have to reimplement the format.
 //! * **This crate is GPL-2.0-only**, because it is a port of GPL-2.0-only code, so
-//!   it cannot be linked into a GPLv3 or LGPLv3 tree.  That rules out the Greentea
+//!   it cannot be linked into a GPLv3 or `LGPLv3` tree.  That rules out the Greentea
 //!   OS components, whose Tofita and Caramel are LGPL-3.0.  See `NOTICE`; this is a
 //!   licence boundary rather than an oversight, and it is not something a licence
 //!   line can be edited out of.

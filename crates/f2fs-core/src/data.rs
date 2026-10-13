@@ -214,8 +214,8 @@ mod tests {
         assert_eq!(blocks, 1_057_053_439);
         let bytes = blocks * 4096;
         let tib = 1u64 << 40;
-        assert!(bytes > 3 * tib, "{} bytes is under 3 TiB", bytes);
-        assert!(bytes < 4 * tib, "{} bytes is over 4 TiB", bytes);
+        assert!(bytes > 3 * tib, "{bytes} bytes is under 3 TiB");
+        assert!(bytes < 4 * tib, "{bytes} bytes is over 4 TiB");
         assert_eq!((1u64 << 32) * 4096, 16 * tib);
     }
 }

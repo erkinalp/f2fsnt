@@ -933,7 +933,7 @@ impl F2fsInode {
         if !self.has_extra_attr() {
             return Ok(0);
         }
-        let bytes = u32::from(self.i_addr[0] & 0xFFFF);
+        let bytes = self.i_addr[0] & 0xFFFF;
         if bytes % 4 != 0 || bytes > F2FS_TOTAL_EXTRA_ATTR_SIZE as u32 {
             return Err(crate::error::Error::corrupt(
                 crate::error::FsError::CorruptedInode,

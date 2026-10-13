@@ -83,7 +83,7 @@ fn dispatch(argv: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
         return Ok(2);
     };
     let dev = FileDevice::open(&path, true)?;
-    Ok(run(&dev, &req, &mut std::io::stdout())?)
+    run(&dev, &req, &mut std::io::stdout())
 }
 
 #[allow(clippy::unnecessary_wraps)]

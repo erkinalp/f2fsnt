@@ -117,11 +117,11 @@ pub fn parse_uuid(text: &str) -> Result<[u8; 16], String> {
     };
     let mut out = [0u8; 16];
     // Groups 1-3 are stored least-significant byte first, group 4 in order.
-    for i in 0..4 {
-        out[i] = byte(3 - i);
+    for (i, slot) in out.iter_mut().take(4).enumerate() {
+        *slot = byte(3 - i);
     }
-    for i in 0..2 {
-        out[4 + i] = byte(5 - i);
+    for (i, slot) in out.iter_mut().skip(4).take(2).enumerate() {
+        *slot = byte(5 - i);
     }
     for i in 0..2 {
         out[6 + i] = byte(7 - i);
@@ -146,8 +146,7 @@ fn generate_uuid() -> [u8; 16] {
     }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     for (i, b) in out.iter_mut().enumerate() {
         *b = ((nanos >> ((i % 16) * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(31);
     }

@@ -209,7 +209,7 @@ impl Checkpoint {
         self.raw.cur_node_blkoff[log]
     }
 
-    /// The `alloc_type` (LFS/SSR/AT_SSR) for one of the 16 log slots.
+    /// The `alloc_type` (`LFS/SSR/AT_SSR`) for one of the 16 log slots.
     #[must_use]
     pub const fn alloc_type(&self, slot: usize) -> u8 {
         self.raw.alloc_type[slot]
@@ -523,7 +523,7 @@ impl Checkpoint {
 
 /// `F2FS_BLK_ALIGN` for an already-known geometry.
 fn blk_align(bytes: u32) -> u32 {
-    (bytes + BLK_SIZE as u32 - 1) / BLK_SIZE as u32
+    bytes.div_ceil(BLK_SIZE as u32)
 }
 
 /// `f2fs_sanity_check_ckpt()`.

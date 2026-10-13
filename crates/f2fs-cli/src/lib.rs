@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use f2fs_core::checkpoint::Checkpoint;
 use f2fs_core::fs::{F2fs, Inode};
-use f2fs_core::layout::*;
+use f2fs_core::layout::{BLK_SIZE, CP_UMOUNT_FLAG, CP_ORPHAN_PRESENT_FLAG, CP_COMPACT_SUM_FLAG, CP_TRIMMED_FLAG, CP_ERROR_FLAG, CP_FSCK_FLAG, F2FS_NAME_LEN, NULL_ADDR};
 use f2fs_core::sit::Sit;
 use f2fs_core::superblock::{Geometry, Superblock};
 use f2fs_core::{decode_nul_padded_utf8, BlockDevice};
@@ -793,7 +793,7 @@ mod tests {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
                 out.push((rel.clone(), is_dir));
                 if is_dir {
                     stack.push((e.path(), rel));

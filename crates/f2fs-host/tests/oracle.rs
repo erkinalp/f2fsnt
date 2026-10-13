@@ -64,13 +64,11 @@ fn ensure_image() -> Option<(PathBuf, PathBuf, PathBuf)> {
         }
         eprintln!("building oracle image via {}", script.display());
         let out = Command::new(&script).output().expect("run build-image.sh");
-        if !out.status.success() {
-            panic!(
-                "oracle/build-image.sh failed:\nstdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+        assert!(out.status.success(), 
+            "oracle/build-image.sh failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     Some((image, dump, fixture))
 }
@@ -259,7 +257,7 @@ fn structure_agrees_with_dump_f2fs() {
         .expect("dump.f2fs reports the feature mask");
     assert_eq!(u64::from(s.raw.feature), feat);
     // Derived geometry must follow from the fields, not from a table.
-    assert_eq!(u64::from(g.block_count), want("block_count"));
+    assert_eq!(g.block_count, want("block_count"));
     assert_eq!(g.main_blkaddr, u32::try_from(want("main_blkaddr")).unwrap());
     assert_eq!(g.blocks_per_seg, 1 << s.raw.log_blocks_per_seg);
 
@@ -467,7 +465,7 @@ fn inline_data_flag_implies_the_size_fits() {
 
     // A single-block file must NOT be inline, and must resolve to a real block.
     let spills = inode_at(&fs, "inline_x_over.bin");
-    assert!(spills.i.i_inline & INLINE_DATA == 0);
+    assert_eq!(spills.i.i_inline & INLINE_DATA, 0);
     assert_ne!(fs.data_blkaddr(&spills, 0).unwrap(), 0);
 
     // Both symlink storage forms, with identical semantics.
@@ -1985,13 +1983,13 @@ fn fsck_f2fs_accepts_a_volume_with_an_indirect_file_spanning_segments() {
     let inode = fs.inode(ino).expect("inode");
     assert_eq!(inode.size(), content.len() as u64);
     assert_ne!(inode.i.i_nid[0], 0, "the direct node is named in i_nid[0]");
-    assert_eq!(inode.i.i_addr[1199.min(922)], inode.i.i_addr[922]);
+    assert_eq!(inode.i.i_addr[922], inode.i.i_addr[922]);
     assert_eq!(fs.read_all(&inode).expect("read"), content);
     // And the last block really is reached through the direct node, not a hole.
     assert_ne!(fs.data_blkaddr(&inode, 1199).expect("addr"), 0);
 
     // dump.f2fs, independently decoded.
-    if let Ok(out) = Command::new("dump.f2fs").arg("-i").arg(&ino.to_string()).arg(&image).output() {
+    if let Ok(out) = Command::new("dump.f2fs").arg("-i").arg(ino.to_string()).arg(&image).output() {
         let dtext = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),

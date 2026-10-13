@@ -67,11 +67,11 @@ fn str2hashbuf(msg: &[u8], len_in: usize, num_in: i32, out: &mut [u32; 4]) {
     }
 
     let mut w = 0usize;
-    for i in 0..len {
+    for (i, &byte) in msg.iter().take(len).enumerate() {
         if i % 4 == 0 {
             val = pad;
         }
-        val = u32::from(msg[i]).wrapping_add(val << 8);
+        val = u32::from(byte).wrapping_add(val << 8);
         if i % 4 == 3 {
             out[w] = val;
             w += 1;

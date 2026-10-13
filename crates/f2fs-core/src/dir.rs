@@ -346,7 +346,7 @@ mod tests {
     fn hash_gate_and_linear_fallback() {
         let mut b = make_block(&[(b"target", 9, FileType::RegFile)]);
         // Corrupt the stored hash.
-        b[DENTRY_OFF + 0..DENTRY_OFF + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        b[DENTRY_OFF..DENTRY_OFF + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         let v = DentryView::block(&b);
         assert_eq!(v.find(tea_hash_name(b"target"), b"target", true).unwrap().0, None);
         assert_eq!(v.find(tea_hash_name(b"target"), b"target", false).unwrap().0, Some(0));

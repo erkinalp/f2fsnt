@@ -7,7 +7,7 @@
 //! * [`FileDevice`] — a regular image file, positioned reads and writes, the
 //!   backend used by every test and by the CLI.
 //! * [`raw::RawVolume`] — a raw volume/block device (`\\.\X:` on Windows), the
-//!   backend a WinFsp or NT front end uses against a real disk.
+//!   backend a `WinFsp` or NT front end uses against a real disk.
 //!
 //! Both are deliberately positioned-I/O based (`read_at`/`write_at`) rather
 //! than `Seek` + `Read`, so that concurrent readers do not share a file cursor.
@@ -35,7 +35,7 @@ pub fn map_io(e: &std::io::Error) -> IoError {
         _ => match e.raw_os_error() {
             // Windows ERROR_CRC / ERROR_DEVICE_NOT_CONNECTED style media faults
             // and POSIX EIO both land here.
-            Some(5) | Some(23) | Some(1117) => IoErrorKind::MediaError,
+            Some(5 | 23 | 1117) => IoErrorKind::MediaError,
             _ => IoErrorKind::Other,
         },
     };

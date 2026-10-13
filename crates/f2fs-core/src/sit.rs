@@ -106,7 +106,6 @@ impl Sit {
     }
 
     /// The entry for `segno`, or `None` if out of range.
-    #[must_use]
     /// Replaces a segment's entry.
     ///
     /// The write path uses this to mark a newly allocated block live.  It
@@ -127,6 +126,7 @@ impl Sit {
     }
 
     /// Gets a segment's entry, if `segno` is inside the main area.
+    #[must_use]
     pub fn get(&self, segno: u32) -> Option<&F2fsSitEntry> {
         self.entries.get(segno as usize)
     }
@@ -167,8 +167,7 @@ impl Sit {
         let off = geo.blkoff_of(blkaddr) as usize;
         Ok(self
             .get(segno)
-            .map(|e| e.is_valid_block(off))
-            .unwrap_or(false))
+            .is_some_and(|e| e.is_valid_block(off)))
     }
 
     /// Segments with no live blocks, i.e. reclaimable or never used.

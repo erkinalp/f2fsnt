@@ -402,7 +402,7 @@ mod tests {
             let p = utf16(input);
             let got: Vec<String> = split_nt_path(&p)
                 .into_iter()
-                .map(|c| String::from_utf16_lossy(c))
+                .map(String::from_utf16_lossy)
                 .collect();
             let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(got, want, "splitting {input:?}");

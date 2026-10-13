@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 
 use crate::checkpoint::Pack;
 use crate::error::{Error, FsError, Result};
-use crate::layout::*;
+use crate::layout::{BLK_SIZE, F2fsSuperBlock, SUPER_OFFSET, NR_CURSEG_PERSIST_TYPE, SIT_ENTRY_PER_BLOCK, NAT_ENTRY_PER_BLOCK, SUPER_MAGIC, BLK_BITS, MAX_VOLUME_NAME, FEATURE_SB_CHKSUM, VERSION_LEN, VERSION_NAME_LEN, F2fsInode, NODE_BODY_SIZE, NodeFooter, NODE_FOOTER_SIZE, F2fsDirEntry, F2FS_DOT_HASH, DENTRY_OFF, FILENAME_OFF, F2FS_SLOT_LEN, F2fsNatEntry, F2fsCheckpoint, CP_UMOUNT_FLAG, CP_TRIMMED_FLAG, CP_COMPACT_SUM_FLAG, NR_CURSEG_NODE_TYPE, CP_CHKSUM_OFFSET, F2fsSitEntry, SIT_VBLOCK_MAP_SIZE, SIT_VBLOCKS_SHIFT, NR_CURSEG_DATA_TYPE, SUM_TYPE_NODE, SUM_TYPE_DATA, F2fsSummary, SummaryFooter, SUM_FOOTER_OFF, SUM_JOURNAL_SIZE};
 use crate::superblock::Geometry;
 use crate::BlockDevice;
 
@@ -614,7 +614,7 @@ fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) 
 ///
 /// With `CP_COMPACT_SUM_FLAG` the pack's data summary block is **not** a copy of a
 /// segment summary.  `write_compacted_summaries` (`fs/f2fs/segment.c`) lays the
-/// HOT_DATA cursor's **NAT journal** first, then the COLD_DATA cursor's **SIT
+/// `HOT_DATA` cursor's **NAT journal** first, then the `COLD_DATA` cursor's **SIT
 /// journal**, and only then packs the *entries* of the three data cursors in
 /// order.  The reader mirrors that exactly (`read_compacted_summaries` reads the
 /// journals from the block's first `2 * sum_journal_size` bytes).
@@ -640,7 +640,7 @@ pub(crate) fn compact_data_summary(
         off += journal.len();
     }
     for entries in cursor_entries {
-        for e in entries.iter() {
+        for e in *entries {
             if off + F2fsSummary::SIZE > SUM_FOOTER_OFF {
                 return Err(Error::unsupported(
                     "compacted summaries do not fit in one block",

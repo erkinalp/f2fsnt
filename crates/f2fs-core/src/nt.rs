@@ -103,8 +103,7 @@ impl core::fmt::Display for NameError {
         match self {
             Self::TooLongBytes { bytes, utf16_units } => write!(
                 f,
-                "name is {bytes} bytes ({} UTF-16 units); the limit is {MAX_NAME_BYTES} bytes",
-                utf16_units
+                "name is {bytes} bytes ({utf16_units} UTF-16 units); the limit is {MAX_NAME_BYTES} bytes"
             ),
             other => f.write_str(other.as_str()),
         }

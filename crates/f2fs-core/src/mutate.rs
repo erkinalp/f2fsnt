@@ -54,7 +54,7 @@ use crate::checkpoint::{Checkpoint, CopyKind, Pack};
 use crate::dir::{DentryView, FileType};
 use crate::error::{Error, FsError, Result};
 use crate::format::write_pack;
-use crate::layout::*;
+use crate::layout::{F2fsDirEntry, DENTRY_OFF, FILENAME_OFF, F2FS_SLOT_LEN, dentry_slots, NR_DENTRY_IN_BLOCK, F2fsNatEntry, F2fsInode, NODE_BODY_SIZE, INLINE_XATTR, InodeLayout, F2FS_NAME_LEN, BLK_SIZE, DEF_ADDRS_PER_BLOCK, SUM_TYPE_DATA, SUM_TYPE_NODE, NULL_ADDR, NR_CURSEG_DATA_TYPE, F2fsSitEntry, SIT_VBLOCKS_SHIFT, INLINE_DATA, DATA_EXIST, F2FS_DOT_HASH, NAT_ENTRY_PER_BLOCK, SIT_ENTRY_PER_BLOCK, F2fsSummary, SUM_JOURNAL_SIZE, NodeFooter, NODE_FOOTER_SIZE, XATTR_NODE_OFFSET, OFFSET_BIT_SHIFT, F2FS_RESERVED_NODE_NUM, SUM_FOOTER_OFF, SummaryFooter};
 use crate::nat::Nat;
 use crate::node::{Node, NodeType};
 use crate::sit::{sit_addr, Sit};
@@ -213,8 +213,7 @@ pub fn max_inline_content(geo: &Geometry) -> usize {
     let mut template = F2fsInode::read(&[0u8; NODE_BODY_SIZE]);
     template.i_inline = INLINE_XATTR;
     InodeLayout::new(&template, geo.feature)
-        .map(|l| l.max_inline_data())
-        .unwrap_or(0)
+        .map_or(0, |l| l.max_inline_data())
 }
 
 impl<'d> Writer<'d> {
@@ -290,7 +289,7 @@ impl<'d> Writer<'d> {
     /// Creates a regular file in `parent_ino`, choosing how to store `content`.
     ///
     /// Content that fits in the inode is stored inline; anything larger gets
-    /// data blocks appended to the HOT_DATA current segment.  The choice is
+    /// data blocks appended to the `HOT_DATA` current segment.  The choice is
     /// observable through `i_inline` and `i_blocks`, and it matters to a reader
     /// because an inline file's content lives in the node block while a
     /// block-backed file's lives in the main area.
@@ -339,7 +338,7 @@ impl<'d> Writer<'d> {
         // flags as the one built below, so the boundary cannot drift away from it.
         let mut probe = F2fsInode::read(&[0u8; NODE_BODY_SIZE]);
         probe.i_inline = 0;
-        let direct = InodeLayout::new(&probe, self.geo.feature)?.addrs_per_inode() as u32;
+        let direct = InodeLayout::new(&probe, self.geo.feature)?.addrs_per_inode();
         let indirect = nblocks.saturating_sub(direct);
         if indirect > DEF_ADDRS_PER_BLOCK as u32 {
             return Err(Error::unsupported(
@@ -519,7 +518,7 @@ impl<'d> Writer<'d> {
                 };
                 if let Some(slot) = first_free_run(&block, slots) {
                     if fresh {
-                        let direct = parent.addrs_per_inode() as u64;
+                        let direct = u64::from(parent.addrs_per_inode());
                         if logical >= direct {
                             return Err(Error::unsupported(
                                 "a directory with more than one direct-address block's \
@@ -540,7 +539,7 @@ impl<'d> Writer<'d> {
                         parent.i.i_ctime = CREATE_TIMESTAMP;
                     }
                     if fresh || grew {
-                        let body = parent.i.clone();
+                        let body = parent.i;
                         self.rewrite_inode(parent_ino, &body)?;
                     }
                     return Ok(DentryTarget { addr, block, slot, hash });
@@ -572,7 +571,7 @@ impl<'d> Writer<'d> {
             .map_err(Error::Io)
     }
 
-    /// Appends to the HOT_DATA current segment, opening a new one when it is full.
+    /// Appends to the `HOT_DATA` current segment, opening a new one when it is full.
     fn alloc_data_block(&mut self) -> Result<(u32, u16)> {
         self.ensure_room(false)?;
         let blkoff = self.cur_data_blkoff[0];
@@ -888,7 +887,7 @@ impl<'d> Writer<'d> {
         // inode with data silently invalidates all of it.
         if !inode.has_inline_data() {
             let blocks = inode.i_size.div_ceil(BLK_SIZE as u64);
-            let direct = InodeLayout::new(inode, self.geo.feature)?.addrs_per_inode() as u64;
+            let direct = u64::from(InodeLayout::new(inode, self.geo.feature)?.addrs_per_inode());
             // Only the blocks the *inode itself* points at carry the inode's NAT
             // version.  A block reached through a direct node carries that node's
             // version instead, so rewriting the inode must leave those alone -- and
@@ -969,7 +968,7 @@ impl<'d> Writer<'d> {
 
         let old_blocks = old_size.div_ceil(BLK_SIZE as u64);
         let new_blocks = new_size.div_ceil(BLK_SIZE as u64);
-        let direct = InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
+        let direct = u64::from(InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode());
         if old_blocks > direct {
             return Err(Error::unsupported(
                 "truncating across a direct node: shrinking into one has to rewrite \
@@ -1293,9 +1292,8 @@ impl<'d> Writer<'d> {
     /// Locates a name in a one-block directory, for removal.
     ///
     /// Shared by `unlink` and `rmdir` so that the two cannot disagree about which
-    /// slot a name occupies or how many slots it spans.
-
-    /// Clears every slot a name occupied and writes the block back.
+    /// slot a name occupies or how many slots it spans.  Clears every slot a name occupied
+    /// and writes the block back.
     ///
     /// An entry lives only at the first slot, but the name spans all of them, and
     /// every bitmap bit must go -- the mirror of the insert path, where marking only
@@ -1322,7 +1320,7 @@ impl<'d> Writer<'d> {
         if !inode.i.has_inline_data() {
             let nblocks = inode.size().div_ceil(BLK_SIZE as u64);
             let direct =
-                InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
+                u64::from(InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode());
             for i in 0..nblocks.min(direct) {
                 let addr = inode.i.i_addr[i as usize];
                 if addr != NULL_ADDR && addr != 0 {
@@ -1381,8 +1379,7 @@ impl<'d> Writer<'d> {
             let empty = self
                 .sit
                 .get(segno)
-                .map(|e| e.valid_blocks() == 0)
-                .unwrap_or(false);
+                .is_some_and(|e| e.valid_blocks() == 0);
             let current = self.cur_node_segno.contains(&segno)
                 || self.cur_data_segno.contains(&segno);
             if empty && !current {
@@ -1492,7 +1489,7 @@ impl<'d> Writer<'d> {
             }
             cursor_entries.push(entries);
         }
-        let refs: Vec<&[F2fsSummary]> = cursor_entries.iter().map(|v| v.as_slice()).collect();
+        let refs: Vec<&[F2fsSummary]> = cursor_entries.iter().map(alloc::vec::Vec::as_slice).collect();
         let nat_journal = [0u8; SUM_JOURNAL_SIZE];
         let sit_journal = [0u8; SUM_JOURNAL_SIZE];
         let data_summaries = alloc::vec![crate::format::compact_data_summary(
@@ -1760,7 +1757,7 @@ impl<'d> Writer<'d> {
         Err(Error::NoSpace)
     }
 
-    /// Appends to the HOT_NODE current segment.
+    /// Appends to the `HOT_NODE` current segment.
     fn alloc_node_block(&mut self) -> Result<(u32, u16)> {
         self.ensure_room(true)?;
         let blkoff = self.cur_node_blkoff[0];
@@ -1829,9 +1826,8 @@ impl<'d> Writer<'d> {
     /// Writes one SSA entry, leaving the rest of the summary block alone.
     ///
     /// `ofs_in_node` is which address of the holder points at this block: 0 for a
-    /// node block (there is no holder), and the `i_addr` index for a data block.
-
-    /// Copies the live checkpoint's summary entries for the blocks already in a segment
+    /// node block (there is no holder), and the `i_addr` index for a data block.  Copies the
+    /// live checkpoint's summary entries for the blocks already in a segment
     /// into that segment's SSA block.
     ///
     /// Called from `commit` for each segment that was current when the session opened, and
@@ -2348,7 +2344,7 @@ mod tests {
         // The holder rule, checked on both sides of the boundary: a block in the
         // inode's own addresses names the inode, and one in the direct node names the
         // direct node with the index *within it*.
-        let direct = inode.addrs_per_inode() as u32;
+        let direct = inode.addrs_per_inode();
         for i in [0u32, direct - 1, direct, direct + 1, 1199] {
             let addr = fs.data_blkaddr(&inode, u64::from(i)).unwrap();
             let saddr = crate::ssa::summary_addr(&geo, geo.segno_of(addr)).unwrap();
@@ -2639,7 +2635,7 @@ mod tests {
         w.commit().unwrap();
         let fs = F2fs::mount(&dev).unwrap();
         let root = fs.inode(3).unwrap();
-        assert_eq!(fs.lookup(&root, b"other.bin", false).unwrap().is_some(), true);
+        assert!(fs.lookup(&root, b"other.bin", false).unwrap().is_some());
         assert_eq!(fs.lookup(&root, b"nine.bin!", false).unwrap(), None);
     }
 
@@ -2918,9 +2914,8 @@ mod tests {
         // Refused means refused: the directory is untouched.
         let fs = F2fs::mount(&dev).unwrap();
         assert_eq!(fs.inode(dir).unwrap().links(), 2);
-        assert_eq!(
-            fs.lookup(&fs.inode(dir).unwrap(), b"inside.txt", false).unwrap().is_some(),
-            true
+        assert!(
+            fs.lookup(&fs.inode(dir).unwrap(), b"inside.txt", false).unwrap().is_some()
         );
         drop(fs);
 
@@ -3088,7 +3083,7 @@ mod tests {
         let after = Checkpoint::read(&dev, &sb).unwrap();
         assert_eq!(after.raw.valid_block_count, before.valid_block_count + 1, "plus its one new inode");
         let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
-        assert_eq!(sit.valid_blocks(), after.raw.valid_block_count as u64);
+        assert_eq!(sit.valid_blocks(), after.raw.valid_block_count);
 
         let fs = F2fs::mount(&dev).unwrap();
         let root = fs.inode(3).unwrap();

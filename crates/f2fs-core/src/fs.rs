@@ -4,7 +4,7 @@
 //! This is the seam the NT front ends consume.  Everything here is expressed in
 //! byte-oriented, host-independent terms — names are `&[u8]` UTF-8, offsets are
 //! `u64` — so a Windows/ReactOS driver adds only the UTF-16 conversion, the IRP
-//! plumbing and the security mapping, and the FreeLoader reader adds only the
+//! plumbing and the security mapping, and the `FreeLoader` reader adds only the
 //! BIOS I/O.
 
 use alloc::vec::Vec;

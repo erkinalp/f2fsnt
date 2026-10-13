@@ -2,7 +2,7 @@
 //! Extended attributes.
 //!
 //! Xattrs are how F2FS stores anything that is not file content or a
-//! directory entry — POSIX ACLs, SELinux labels, file capabilities, and (per
+//! directory entry — POSIX ACLs, `SELinux` labels, file capabilities, and (per
 //! `docs/nt-integration.md`) the Windows Mark-of-the-Web tag.  So this module is
 //! load-bearing for cross-platform round-tripping, not a nicety.
 //!
@@ -378,6 +378,52 @@ pub const fn is_acl(index: u8) -> bool {
 /// A dangling offset that must stay in step with `BLK_SIZE`.
 const _: () = assert!(XATTR_BLOCK_SIZE + crate::layout::NODE_FOOTER_SIZE == BLK_SIZE);
 
+/// Serialises a stream: the 24-byte header, the entries in order, and the terminator.
+///
+/// The exact inverse of [`XattrStream::entries`]: stride `align4(4 + name + value)`, and a
+/// zero entry terminating.  Rounding either differently still parses as *something*.
+///
+/// # Errors
+/// [`Error::Unsupported`] for a name or value that cannot be encoded, or entries that do
+/// not fit one node body.
+pub fn build(entries: &[(u8, &[u8], &[u8])]) -> Result<Vec<u8>> {
+    let mut needed = XATTR_HDR_SIZE + XATTR_ENTRY_HDR;
+    for (index, name, value) in entries {
+        // An empty `e_name` is legal, and required, for the indices whose prefix *is* the
+        // whole name: `system.posix_acl_access`, `system.posix_acl_default` and
+        // `system.advise`.  Rejecting it made ACLs unwritable, which is how this was found.
+        if name.len() > u8::MAX as usize {
+            return Err(Error::unsupported("an xattr name of at most 255 bytes"));
+        }
+        if name.is_empty() && !crate::xattr::prefix_only(*index) {
+            return Err(Error::unsupported("an xattr whose name is its prefix only"));
+        }
+        if value.len() > u16::MAX as usize {
+            return Err(Error::unsupported("an xattr value of at most 65535 bytes"));
+        }
+        needed += align4(XATTR_ENTRY_HDR + name.len() + value.len());
+    }
+    if needed > XATTR_BLOCK_SIZE {
+        return Err(Error::unsupported("xattrs that do not fit in one node block"));
+    }
+    let mut out = alloc::vec![0u8; needed];
+    out[..4].copy_from_slice(&XATTR_MAGIC.to_le_bytes());
+    // One inode references the node, so its refcount is one.
+    out[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut pos = XATTR_HDR_SIZE;
+    for (index, name, value) in entries {
+        out[pos] = *index;
+        out[pos + 1] = name.len() as u8;
+        out[pos + 2..pos + 4].copy_from_slice(&(value.len() as u16).to_le_bytes());
+        out[pos + XATTR_ENTRY_HDR..pos + XATTR_ENTRY_HDR + name.len()].copy_from_slice(name);
+        let voff = pos + XATTR_ENTRY_HDR + name.len();
+        out[voff..voff + value.len()].copy_from_slice(value);
+        pos = align4(voff + value.len());
+    }
+    // The tail is already zero, which *is* the terminator entry.
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,7 +580,7 @@ mod tests {
             .entries()
             .unwrap()
             .iter()
-            .filter_map(|e| e.full_name())
+            .filter_map(super::XattrEntry::full_name)
             .collect();
         assert_eq!(names.len(), 2);
         assert_eq!(names[0], b"security.selinux".to_vec());
@@ -568,50 +614,4 @@ mod tests {
             XATTR_BLOCK_SIZE
         );
     }
-}
-
-/// Serialises a stream: the 24-byte header, the entries in order, and the terminator.
-///
-/// The exact inverse of [`XattrStream::entries`]: stride `align4(4 + name + value)`, and a
-/// zero entry terminating.  Rounding either differently still parses as *something*.
-///
-/// # Errors
-/// [`Error::Unsupported`] for a name or value that cannot be encoded, or entries that do
-/// not fit one node body.
-pub fn build(entries: &[(u8, &[u8], &[u8])]) -> Result<Vec<u8>> {
-    let mut needed = XATTR_HDR_SIZE + XATTR_ENTRY_HDR;
-    for (index, name, value) in entries {
-        // An empty `e_name` is legal, and required, for the indices whose prefix *is* the
-        // whole name: `system.posix_acl_access`, `system.posix_acl_default` and
-        // `system.advise`.  Rejecting it made ACLs unwritable, which is how this was found.
-        if name.len() > u8::MAX as usize {
-            return Err(Error::unsupported("an xattr name of at most 255 bytes"));
-        }
-        if name.is_empty() && !crate::xattr::prefix_only(*index) {
-            return Err(Error::unsupported("an xattr whose name is its prefix only"));
-        }
-        if value.len() > u16::MAX as usize {
-            return Err(Error::unsupported("an xattr value of at most 65535 bytes"));
-        }
-        needed += align4(XATTR_ENTRY_HDR + name.len() + value.len());
-    }
-    if needed > XATTR_BLOCK_SIZE {
-        return Err(Error::unsupported("xattrs that do not fit in one node block"));
-    }
-    let mut out = alloc::vec![0u8; needed];
-    out[..4].copy_from_slice(&XATTR_MAGIC.to_le_bytes());
-    // One inode references the node, so its refcount is one.
-    out[4..8].copy_from_slice(&1u32.to_le_bytes());
-    let mut pos = XATTR_HDR_SIZE;
-    for (index, name, value) in entries {
-        out[pos] = *index;
-        out[pos + 1] = name.len() as u8;
-        out[pos + 2..pos + 4].copy_from_slice(&(value.len() as u16).to_le_bytes());
-        out[pos + XATTR_ENTRY_HDR..pos + XATTR_ENTRY_HDR + name.len()].copy_from_slice(name);
-        let voff = pos + XATTR_ENTRY_HDR + name.len();
-        out[voff..voff + value.len()].copy_from_slice(value);
-        pos = align4(voff + value.len());
-    }
-    // The tail is already zero, which *is* the terminator entry.
-    Ok(out)
 }

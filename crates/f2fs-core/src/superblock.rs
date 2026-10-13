@@ -554,7 +554,8 @@ pub(crate) mod tests {
         let good = reference_superblock();
         assert!(validate(&good, 32768).is_ok());
 
-        let cases: [(&str, fn(&mut F2fsSuperBlock)); 12] = [
+        type Case = (&'static str, fn(&mut F2fsSuperBlock));
+        let cases: [Case; 12] = [
             ("bad magic", |s| s.magic = 0),
             ("log_blocksize", |s| s.log_blocksize = 11),
             ("log_blocks_per_seg", |s| s.log_blocks_per_seg = 10),
