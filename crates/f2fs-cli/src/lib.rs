@@ -11,6 +11,7 @@
 //! without spawning a process.
 
 
+pub mod format;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
