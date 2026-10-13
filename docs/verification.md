@@ -150,6 +150,32 @@ Stated plainly, because a boundary that is not written down looks like coverage.
 
 ## Extended attributes: what is measured, and what is not
 
+**Writing them is not implemented.**  A second attempt got further than the first and
+explained its failure, and the explanation is worth recording because it is the *opposite*
+of the obvious design:
+
+* **which place a stream lives in is decided by `INLINE_XATTR`, and the files this writer
+  creates set it.**  `create_inline_file` mirrors `sload.f2fs` and sets
+  `i_inline = INLINE_DATA | INLINE_DOTS | INLINE_XATTR`, so every reader -- this one and
+  `dump.f2fs` alike -- looks in the inode body's inline area and *never* at an xattr node.
+  A node-based attempt therefore looked correct, allocated a node, and was unfindable;
+  `dump.f2fs -i` printed `i_xattr_nid` and no attribute at all;
+* the inline area is `i_addr[DEF_ADDRS_PER_INODE - inline_xattr_addrs..]` in the node body,
+  i.e. byte 3852 with the default 50 addresses -- which is why `addrs_per_inode` excludes
+  it;
+* `F2fsInode::inline_xattr_addrs()` is the **raw on-disk field and is zero** unless the
+  volume has `FLEXIBLE_INLINE_XATTR`; the resolved value is on `InodeLayout`, whose own doc
+  comment says so.  Reading it raw gave a zero-byte area and a refusal to write anything.
+  The *reader* already used the resolved offset, which is why only the writer was wrong.
+
+What remained, and is the next step: with the inline path in place a first `set_xattr`
+works and reads back, but a **second session's** `set_xattr` does not see what the first
+wrote -- it produced a stream containing only the new attribute, while the same reader
+outside the writer saw the old one.  So the bug is inside `set_xattr`'s own "read the
+existing stream" step, not in the write path, and that is a narrow place to look.
+
+
+
 Reading them is oracle-verified (`xattrs_agree_with_dump_f2fs`).  **Writing** them is not
 implemented, and an attempt to add it was reverted rather than shipped unverified.  What
 that attempt did establish, by reading a real xattr node out of
