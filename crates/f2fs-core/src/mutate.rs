@@ -37,6 +37,14 @@
 //!   directory.
 //! * **Existing names are refused**, rather than replaced, because a failure mode
 //!   that silently overwrites is worse than one that reports.
+//! * **An operation cannot see what the same session has not yet committed.**
+//!   `read_inode` reads through the device, and NAT changes are buffered until
+//!   [`Writer::commit`] — deferring them is what keeps each NAT block written and
+//!   its copy bit flipped exactly once — so a node created earlier in the *same*
+//!   session is not yet visible to it.  A caller that creates something and then
+//!   operates on it must commit in between.  A kernel keeps the inode in its cache
+//!   and has no such step, so this is an artifact of the writer's shape rather
+//!   than of the format.
 
 use alloc::vec::Vec;
 
@@ -460,6 +468,145 @@ impl<'d> Writer<'d> {
         Ok(nid)
     }
 
+    /// Removes a name from a directory and releases what it referred to.
+    ///
+    /// This is the first operation that gives storage *back*, so it is the mirror
+    /// of allocation and the place where accounting errors surface.  Three things
+    /// must move together or `fsck.f2fs`' `valid_block_count matching with CP`
+    /// cross-check fails: the SIT bit and its segment's count, the checkpoint's
+    /// `valid_block_count`, and the NAT entry.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the name is absent, [`Error::Unsupported`] if it
+    /// names a directory (that needs `rmdir`), plus I/O and corruption errors.
+    pub fn unlink(&mut self, parent_ino: u32, name: &[u8]) -> Result<()> {
+        if name.is_empty() || name.len() > F2FS_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
+        let parent = self.read_inode(parent_ino)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        let addr = self.data_at(&parent, 0)?;
+        if addr == NULL_ADDR {
+            return Err(Error::Corrupt(FsError::CorruptedDirent));
+        }
+        let mut block = self.read_block(addr)?;
+        let mut found: Option<(usize, u32, u16, u8)> = None;
+        {
+            let view = DentryView::block(&block);
+            view.for_each(|slot, de, nm| {
+                if nm == name {
+                    found = Some((slot, de.ino, de.name_len, de.file_type));
+                }
+                Ok(())
+            })?;
+        }
+        let (slot, ino, name_len, file_type) = found.ok_or(Error::NotFound)?;
+        // `F2FS_FT_DIR`.  A directory's removal also has to drop the parent's link
+        // count and verify emptiness, so it is a separate operation.
+        if file_type == 2 {
+            return Err(Error::unsupported("removing a directory needs rmdir"));
+        }
+
+        // Release the storage *before* clearing the name, so that a failure
+        // part-way through leaves a file that is still reachable rather than a leak
+        // with nothing referring to it.
+        let inode = self.read_inode(ino)?;
+        self.free_inode(ino, &inode)?;
+
+        // Clear every slot the name occupied.  An entry lives only at the first
+        // slot, but the name spans all of them, and every bitmap bit must go --
+        // the mirror of the insert path, where marking only one bit let the next
+        // name be written inside this one's name bytes.
+        let slots = dentry_slots(usize::from(name_len));
+        for i in 0..slots {
+            crate::bit::clear_bit_le(slot + i, &mut block[..]);
+        }
+        let eoff = DENTRY_OFF + slot * F2fsDirEntry::SIZE;
+        block[eoff..eoff + F2fsDirEntry::SIZE].fill(0);
+        let noff = FILENAME_OFF + slot * F2FS_SLOT_LEN;
+        let nend = (noff + slots * F2FS_SLOT_LEN)
+            .min(FILENAME_OFF + NR_DENTRY_IN_BLOCK * F2FS_SLOT_LEN);
+        block[noff..nend].fill(0);
+        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
+    }
+
+    /// Releases an inode's storage: its data blocks, its node block, and its nid.
+    fn free_inode(&mut self, ino: u32, inode: &crate::fs::Inode) -> Result<()> {
+        // An inline file has no data blocks: its content lives in the node block,
+        // which is freed below.
+        if !inode.i.has_inline_data() {
+            let nblocks = inode.size().div_ceil(BLK_SIZE as u64);
+            let direct =
+                InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
+            if nblocks > direct {
+                return Err(Error::unsupported(
+                    "cannot release a file that needs an indirect node block",
+                ));
+            }
+            for i in 0..nblocks {
+                let addr = inode.i.i_addr[i as usize];
+                if addr != NULL_ADDR && addr != 0 {
+                    self.free_block(addr)?;
+                }
+            }
+        }
+        let nat = Nat::empty();
+        let entry = nat.entry(self.dev, &self.geo, &self.ck, ino)?;
+        if entry.block_addr != NULL_ADDR && entry.block_addr != 0 {
+            self.free_block(entry.block_addr)?;
+        }
+        // The nid is released with its version bumped, so that a journal replay can
+        // tell a deletion from the creation that reused the id.
+        self.set_nat_entry(
+            ino,
+            F2fsNatEntry { version: entry.version.wrapping_add(1), ino: 0, block_addr: 0 },
+        )?;
+        self.counters.valid_nodes = self.counters.valid_nodes.saturating_sub(1);
+        self.counters.valid_inodes = self.counters.valid_inodes.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Frees one block: clears its SIT bit and decrements the checkpoint count.
+    fn free_block(&mut self, addr: u32) -> Result<()> {
+        let segno = self.geo.segno_of(addr);
+        let blkoff = bpos_of(self.geo.blocks_per_seg, addr) as usize;
+        if self.mark_sit_dead(segno, blkoff)? {
+            self.counters.valid_blocks = self.counters.valid_blocks.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Clears a block's SIT bit, keeping the segment's `CURSEG_*` type.
+    ///
+    /// Returns whether the block was live, so the caller decrements the count only
+    /// for a block that was really accounted for.  Counting a block twice, or not
+    /// at all, is exactly what the checkpoint cross-check detects.
+    fn mark_sit_dead(&mut self, segno: u32, blkoff: usize) -> Result<bool> {
+        if !self.dirty_sit_segs.contains(&segno) {
+            self.dirty_sit_segs.push(segno);
+        }
+        let entry = self
+            .sit
+            .get(segno)
+            .copied()
+            .ok_or(Error::Corrupt(FsError::InconsistentSit))?;
+        let mut map = entry.valid_map;
+        if !crate::bit::test_bit_msb(blkoff, &map) {
+            return Ok(false);
+        }
+        crate::bit::clear_bit_msb(blkoff, &mut map);
+        let updated = F2fsSitEntry {
+            vblocks: (entry.alloc_type() << SIT_VBLOCKS_SHIFT)
+                | entry.valid_blocks().saturating_sub(1),
+            valid_map: map,
+            mtime: entry.mtime,
+        };
+        self.sit.replace(segno, updated)?;
+        Ok(true)
+    }
+
     /// Writes the SIT, SSA and checkpoint changes.
     ///
     /// # Errors
@@ -604,8 +751,19 @@ impl<'d> Writer<'d> {
     /// Finds a free node id, and advances `next_free_nid`.
     fn alloc_nid(&mut self) -> Result<u32> {
         let fs_nat = Nat::empty();
-        let start = self.next_free_nid.max(F2FS_RESERVED_NODE_NUM + 1);
+        // Scan from the first non-reserved id rather than from `next_free_nid`.
+        // That field is a *hint* the checkpoint carries for the kernel's benefit;
+        // treating it as a floor would mean a released node id is never reused,
+        // which turns every unlink into a permanent leak of the id space.
+        let start = F2FS_RESERVED_NODE_NUM + 1;
         for nid in start..self.geo.max_nid {
+            // A nid buffered for this commit is already taken: its NAT entry is
+            // only written at commit, so the on-disk entry still reads as free and
+            // two creates in one session would otherwise be handed the same id,
+            // aliasing both names onto a single inode.
+            if self.pending_nat.iter().any(|(buffered, _)| *buffered == nid) {
+                continue;
+            }
             let e = fs_nat.entry(self.dev, &self.geo, &self.ck, nid)?;
             if e.block_addr == NULL_ADDR {
                 self.next_free_nid = nid + 1;
@@ -684,6 +842,14 @@ impl<'d> Writer<'d> {
         SummaryFooter { entry_type: kind, check_sum: 0 }.write(&mut block[SUM_FOOTER_OFF..]);
         self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
     }
+}
+
+/// The block offset of `addr` inside its segment.
+///
+/// `Geometry` has no accessor for this, and the value is needed wherever a block
+/// address has to be turned back into a SIT bit position.
+fn bpos_of(blocks_per_seg: u32, addr: u32) -> u32 {
+    addr % blocks_per_seg
 }
 
 /// The first index where `slots` consecutive dentry slots are free.
@@ -1143,6 +1309,123 @@ mod tests {
             Writer::open(&dev).is_ok(),
             "the old checkpoint is clean, so writing may resume only after fsck"
         );
+    }
+
+    /// `unlink` is the first operation that gives storage back, so it is where
+    /// accounting errors surface: the SIT bit, its segment's count, the
+    /// checkpoint's `valid_block_count` and the NAT entry all have to move
+    /// together, and the reader's own SIT invariant catches it if they do not.
+    #[test]
+    fn unlinking_a_file_gives_its_storage_and_its_node_id_back() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let baseline = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        assert_eq!(baseline, 2);
+
+        // A block-backed file, so data blocks as well as a node block are freed.
+        let mut w = Writer::open(&dev).unwrap();
+        let nid = w.create_file(3, b"temp.bin", &distinguishable(2, 100)).unwrap();
+        w.commit().unwrap();
+        let created = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(created.raw.valid_block_count, baseline + 1 + 2);
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.unlink(3, b"temp.bin").unwrap();
+        w.commit().unwrap();
+
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_block_count, baseline, "every block came back");
+        assert_eq!(after.raw.valid_inode_count, 1);
+        assert_eq!(after.raw.valid_node_count, 1);
+        // The reader refuses to load a SIT that disagrees with the checkpoint, so
+        // this is the invariant, not a restatement of the counters.
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), baseline);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(fs.lookup(&root, b"temp.bin", false).unwrap(), None);
+        assert!(fs.inode(nid).is_err(), "the nid no longer resolves");
+        let mut names = Vec::new();
+        fs.readdir(&root, |e| {
+            names.push(e.name.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, vec![b".".to_vec(), b"..".to_vec()], "only the dot entries remain");
+
+        // The released id comes back, which is what makes this a release and not
+        // just a forgotten name.
+        let mut w = Writer::open(&dev).unwrap();
+        assert_eq!(w.create_inline_file(3, b"reuse.txt", b"z").unwrap(), nid);
+        w.commit().unwrap();
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(fs.lookup(&root, b"reuse.txt", false).unwrap(), Some(nid));
+        assert_eq!(fs.read_all(&fs.inode(nid).unwrap()).unwrap(), b"z");
+    }
+
+    /// The name-clearing path must release *every* slot it occupied: a name that
+    /// spans two slots and leaves its second bit set makes the next name at that
+    /// position invisible, which is the insert-side bug seen from the other side.
+    #[test]
+    fn unlinking_a_multi_slot_name_releases_all_of_its_slots() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        // Nine bytes needs two slots.
+        assert_eq!(dentry_slots(9), 2);
+        w.create_inline_file(3, b"nine.bin!", b"a").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.unlink(3, b"nine.bin!").unwrap();
+        w.commit().unwrap();
+
+        let block = read_block(&dev, 5632);
+        // The two dot entries keep their slots; only the two the name occupied are
+        // released.  Clearing the dots too would be a worse bug than the one this
+        // guards against.
+        assert!(crate::bit::test_bit_le(0, &block), "'.' keeps its slot");
+        assert!(crate::bit::test_bit_le(1, &block), "'..' keeps its slot");
+        for slot in 2..4 {
+            assert!(
+                !crate::bit::test_bit_le(slot, &block),
+                "slot {slot} must be free again"
+            );
+        }
+        assert_eq!(first_free_run(&block, 1), Some(2), "the first free slot is 2");
+        // And a new name of the same length goes back in that run.
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_inline_file(3, b"other.bin", b"b").unwrap();
+        w.commit().unwrap();
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(fs.lookup(&root, b"other.bin", false).unwrap().is_some(), true);
+        assert_eq!(fs.lookup(&root, b"nine.bin!", false).unwrap(), None);
+    }
+
+    #[test]
+    fn unlink_refuses_what_it_cannot_do() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        // A name that is not there.
+        assert_eq!(w.unlink(3, b"absent").unwrap_err(), Error::NotFound);
+        // The dot entries are real on-disk names whose type is a directory, so
+        // they are refused for exactly the same reason a directory is.
+        assert!(
+            matches!(w.unlink(3, b".."), Err(Error::Unsupported { .. })),
+            "removing '..' must be refused"
+        );
+        assert!(w.unlink(3, b".").is_err());
+        // A file, not a directory, as the parent.  The commit is required: until it
+        // happens the new node id is only buffered, so `read_inode` cannot see it.
+        w.create_inline_file(3, b"file.txt", b"x").unwrap();
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        assert_eq!(w.unlink(4, b"file.txt").unwrap_err(), Error::NotADirectory);
     }
 
     #[test]

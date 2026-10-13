@@ -1407,3 +1407,99 @@ fn fsck_f2fs_accepts_a_volume_this_writer_stored_a_data_file_in() {
         fixes.len()
     );
 }
+
+/// The write-direction oracle for **deallocation**.
+///
+/// `unlink` gives storage back, and free-space accounting is what `fsck.f2fs`
+/// checks hardest: a block freed twice, or freed without decrementing the
+/// checkpoint's `valid_block_count`, fails `valid_block_count matching with CP`.
+/// This also exercises allocate -> free -> reallocate, because the second create
+/// reuses the *node id* the first one released (blocks themselves are not reused
+/// positionally until garbage collection, which is correct log-structured
+/// behaviour).
+#[test]
+fn fsck_f2fs_accepts_a_volume_this_writer_unlinked_from() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-unlink.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    let content: Vec<u8> = (0..3u64)
+        .flat_map(|b| {
+            let len = if b == 2 { 700 } else { 4096 };
+            (0..len).map(move |i| if i < 8 { b as u8 } else { ((b * 29 + i * 11) & 0xff) as u8 })
+        })
+        .collect();
+    assert_eq!(content.len(), 4096 * 2 + 700);
+
+    // Allocate: root node, root dentry, one inode node, three data blocks.
+    let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+    let first = w.create_file(3, b"first.bin", &content).expect("create");
+    w.commit().expect("commit");
+    let after_create = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp")
+    };
+    assert_eq!(after_create.raw.valid_block_count, 6);
+
+    // Free: every block it held must come back.
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    w.unlink(3, b"first.bin").expect("unlink");
+    w.commit().expect("commit");
+    let after_unlink = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp")
+    };
+    assert_eq!(after_unlink.raw.valid_block_count, 2, "back to the baseline");
+    assert_eq!(after_unlink.raw.valid_inode_count, 1);
+
+    // Reallocate: the released node id is handed back out, and the volume is still
+    // consistent.
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
+    let second = w.create_file(3, b"second.bin", &content).expect("recreate");
+    assert_eq!(second, first, "the released node id is reused");
+    w.commit().expect("commit");
+    dev.flush().expect("flush");
+
+    let fs = F2fs::mount(&dev).expect("mount");
+    let root = fs.inode(3).expect("root");
+    assert_eq!(fs.lookup(&root, b"first.bin", false).expect("lookup"), None);
+    assert_eq!(fs.lookup(&root, b"second.bin", false).expect("lookup"), Some(second));
+    assert_eq!(fs.read_all(&fs.inode(second).expect("inode")).expect("read"), content);
+
+    // The oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after create, unlink and reallocate ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[FIX]") || l.starts_with("Error:") || l.contains("[Not Ok"))
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+    // Counts must be exact, not merely "Ok": a free that was not accounted for
+    // would still show [Ok] against a *wrong* checkpoint count.
+    let blocks = text
+        .lines()
+        .find(|l| l.contains("valid_block_count matching with CP"))
+        .expect("the count check must run");
+    assert!(blocks.contains("[0x6]"), "six live blocks: {blocks}");
+    let inodes = text
+        .lines()
+        .find(|l| l.contains("valid_inode_count matched with CP"))
+        .expect("the inode check must run");
+    assert!(inodes.contains("[0x2]"), "root plus the recreated file: {inodes}");
+    let unreachable = text
+        .lines()
+        .find(|l| l.contains("Unreachable nat entries"))
+        .expect("the NAT reachability check must run");
+    assert!(unreachable.contains("[0x0]"), "nothing left dangling: {unreachable}");
+}
