@@ -177,4 +177,34 @@ grep -q 'valid_block_count matching with CP.*\[Ok' "${LOGS}/fsck-base.log" \
 echo "Info: dumping reference structure"
 dump.f2fs -d 1 "$IMAGE" > "${LOGS}/dump-base.txt" 2>&1
 
+# ---------------------------------------------------------------------------
+# Second image: extended attributes.
+#
+# sload.f2fs does not copy xattrs from the source tree, but its `-s` option sets
+# security.selinux from a file_contexts file -- real xattr data written by the
+# official tool.  dump.f2fs prints the entries, giving an independent oracle for
+# the xattr reader across *both* storage layouts (inline area and xattr node).
+# ---------------------------------------------------------------------------
+XIMG="${IMGDIR}/f2fs-xattr.img"
+XSRC="${HERE}/xattr-src"
+rm -rf "$XSRC"
+mkdir -p "$XSRC"
+printf 'hello xattr\n' > "$XSRC/probe.txt"
+printf 'second\n' > "$XSRC/other.txt"
+printf '/(.*)? u:object_r:system_file:s0\n/probe\\.txt u:object_r:probe_file:s0\n' > "${LOGS}/file_contexts"
+
+truncate -s 64M "$XIMG"
+mkfs.f2fs -f -l f2fsxt "$XIMG" > "${LOGS}/mkfs-xattr.log" 2>&1
+sload.f2fs -f "$XSRC" -s "${LOGS}/file_contexts" "$XIMG" > "${LOGS}/sload-xattr.log" 2>&1
+fsck.f2fs -f "$XIMG" > "${LOGS}/fsck-xattr.log" 2>&1 || true
+
+# `dump.f2fs -i <ino>` on a regular file prompts to dump the file's contents, so
+# stdin is closed; the nonzero exit that follows is ignored because the inode and
+# xattr lines we parse are printed before the prompt.
+: > "${LOGS}/dump-xattr.txt"
+for ino in 3 4 5; do
+    echo "### inode $ino" >> "${LOGS}/dump-xattr.txt"
+    dump.f2fs -i "$ino" "$XIMG" < /dev/null >> "${LOGS}/dump-xattr.txt" 2>&1 || true
+done
+
 echo "Info: oracle image ready: ${IMAGE}"

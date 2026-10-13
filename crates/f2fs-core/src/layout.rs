@@ -950,6 +950,20 @@ impl InodeLayout {
         OFFSET_OF_END_OF_I_EXT + 4 * (self.extra_isize_units as usize + 1)
     }
 
+    /// `inline_xattr_size(inode)` = `get_inline_xattr_addrs(inode) * sizeof(__le32)`.
+    #[must_use]
+    pub const fn inline_xattr_size(&self) -> usize {
+        self.inline_xattr_addrs as usize * 4
+    }
+
+    /// `inline_xattr_addr()`: the inline xattr area sits at the **end** of
+    /// `i_addr`, not after the extra attributes.
+    #[must_use]
+    pub const fn inline_xattr_offset(&self) -> usize {
+        OFFSET_OF_END_OF_I_EXT
+            + 4 * (DEF_ADDRS_PER_INODE - self.inline_xattr_addrs as usize)
+    }
+
     /// `NR_INLINE_DENTRY`.
     #[must_use]
     pub const fn nr_inline_dentry(&self) -> usize {

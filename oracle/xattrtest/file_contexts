@@ -1,0 +1,2 @@
+/(.*)? u:object_r:system_file:s0
+/probe\.txt u:object_r:probe_file:s0

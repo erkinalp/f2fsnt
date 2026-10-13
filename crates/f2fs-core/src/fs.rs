@@ -623,6 +623,53 @@ impl<'d> F2fs<'d> {
         Ok(())
     }
 
+    /// Assembles `inode`'s extended-attribute stream, if it has one.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] with [`FsError::CorruptedXattr`] for a malformed
+    /// xattr node or header, plus I/O errors.
+    pub fn xattr_stream(&self, inode: &Inode) -> Result<Option<crate::xattr::XattrStream>> {
+        if !crate::xattr::XattrStream::is_present(&inode.i, &inode.layout) {
+            return Ok(None);
+        }
+        let s = crate::xattr::XattrStream::assemble(
+            self.dev,
+            &self.nat,
+            &self.sb.geometry,
+            &self.ck,
+            &inode.i,
+            &inode.node.bytes,
+            &inode.layout,
+        )?;
+        s.check_header()?;
+        Ok(Some(s))
+    }
+
+    /// `f2fs_listxattr`: full names and value sizes of every listable attribute.
+    ///
+    /// # Errors
+    /// As [`Self::xattr_stream`].
+    pub fn list_xattr(&self, inode: &Inode) -> Result<Vec<(Vec<u8>, usize)>> {
+        match self.xattr_stream(inode)? {
+            None => Ok(Vec::new()),
+            Some(s) => s.list(),
+        }
+    }
+
+    /// `f2fs_getxattr`: the value of one attribute, by full name.
+    ///
+    /// `name` is the assembled form (`security.selinux`,
+    /// `system.posix_acl_access`), not the on-disk suffix.
+    ///
+    /// # Errors
+    /// As [`Self::xattr_stream`].
+    pub fn xattr(&self, inode: &Inode, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.xattr_stream(inode)? {
+            None => Ok(None),
+            Some(s) => Ok(s.get(name)?.map(Vec::from)),
+        }
+    }
+
     /// Resolves `name` inside `dir` to an inode, following one level.
     ///
     /// # Errors

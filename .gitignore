@@ -5,3 +5,4 @@
 /oracle/fixture/
 # Recon scratch: fetched reference sources and the format probe
 /recon/
+/oracle/xattr-src/

@@ -551,3 +551,155 @@ fn a_read_only_device_is_reported_read_only() {
     let fs = F2fs::mount(&dev).expect("mount");
     assert!(fs.is_read_only());
 }
+
+/// Ensures the xattr oracle image exists.
+fn ensure_xattr_image() -> Option<(PathBuf, PathBuf)> {
+    let oracle = oracle_dir();
+    let image = oracle.join("img/f2fs-xattr.img");
+    let dump = oracle.join("logs/dump-xattr.txt");
+    if !(image.is_file() && dump.is_file()) {
+        let _ = ensure_image(); // build both
+    }
+    if image.is_file() && dump.is_file() {
+        Some((image, dump))
+    } else {
+        eprintln!("SKIP: xattr oracle image not available");
+        None
+    }
+}
+
+/// Splits `dump.f2fs` output into `(inode number, text)` sections.
+fn split_dump_sections(text: &str) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("### inode ") {
+            let ino: u32 = rest.trim().parse().expect("inode number");
+            out.push((ino, String::new()));
+        } else if let Some(last) = out.last_mut() {
+            last.1.push_str(line);
+            last.1.push('\n');
+        }
+    }
+    out
+}
+
+/// Parses `xattr: e_name_index:N e_name:NAME e_name_len:L e_value_size:S e_value:`
+/// followed by a hex value line.
+///
+/// `dump.f2fs` formats ACL / encryption / verity values differently, so this
+/// asserts the value line is hex rather than silently mis-reading it.
+fn parse_dump_xattrs(text: &str) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix("xattr: e_name_index:") else { continue };
+        let (idx, rest) = rest.split_once(" e_name:").expect("e_name");
+        let (name, rest) = rest.split_once(" e_name_len:").expect("e_name_len");
+        let (_nlen, rest) = rest.split_once(" e_value_size:").expect("e_value_size");
+        let (vsize, rest) = rest.split_once(" e_value:").expect("e_value");
+        assert!(rest.trim().is_empty(), "unexpected trailing text: {rest:?}");
+        let hex = lines.next().expect("value line").trim().to_owned();
+        assert!(
+            hex.len() % 2 == 0 && !hex.is_empty() && hex.bytes().all(|c| c.is_ascii_hexdigit()),
+            "dump.f2fs printed a non-hex value (ACL?) for index {idx}: {hex:?}"
+        );
+        let value: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex"))
+            .collect();
+        assert_eq!(
+            value.len(),
+            vsize.trim().parse::<usize>().expect("value size"),
+            "value size disagrees with the hex it printed"
+        );
+        out.push((idx.trim().parse().expect("index"), name.as_bytes().to_vec(), value));
+    }
+    out
+}
+
+/// The xattr reader must agree with `dump.f2fs` on a real image, across **both**
+/// storage layouts: the inline area at the tail of `i_addr`, and the dedicated
+/// xattr node reached through `i_xattr_nid`.
+#[test]
+fn xattrs_agree_with_dump_f2fs() {
+    let Some((image, dump_path)) = ensure_xattr_image() else { return };
+    let dump = std::fs::read_to_string(&dump_path).expect("read dump-xattr.txt");
+    let sections = split_dump_sections(&dump);
+    assert!(!sections.is_empty(), "no inode sections captured");
+
+    let dev = FileDevice::open_read_only(&image).expect("open image");
+    let fs = F2fs::mount(&dev).expect("mount");
+
+    let mut node_layout = 0usize;
+    let mut inline_layout = 0usize;
+    let mut compared = 0usize;
+
+    for (ino, text) in &sections {
+        let want = parse_dump_xattrs(text);
+        let inode = fs.inode(*ino).unwrap_or_else(|e| panic!("inode {ino}: {e}"));
+
+        // The reference's `i_xattr_nid` must match ours.
+        let xattr_nid_line = text
+            .lines()
+            .find(|l| l.starts_with("i_xattr_nid"))
+            .expect("i_xattr_nid line");
+        let want_nid: u32 = xattr_nid_line
+            .rsplit(':')
+            .next()
+            .expect("value")
+            .trim()
+            .trim_end_matches(']')
+            .parse()
+            .expect("nid");
+        assert_eq!(inode.i.i_xattr_nid, want_nid, "i_xattr_nid for inode {ino}");
+
+        if want_nid != 0 {
+            node_layout += 1;
+        } else {
+            inline_layout += 1;
+        }
+
+        let stream = fs
+            .xattr_stream(&inode)
+            .unwrap_or_else(|e| panic!("xattr stream for {ino}: {e}"))
+            .unwrap_or_else(|| panic!("inode {ino} has xattrs in the dump but none in our read"));
+        let got = stream.entries().expect("entries");
+
+        let got_tuples: Vec<(u8, Vec<u8>, Vec<u8>)> = got
+            .iter()
+            .map(|e| (e.index, e.e_name.to_vec(), e.value.to_vec()))
+            .collect();
+        assert_eq!(
+            got_tuples, want,
+            "xattr entries for inode {ino} (inline_size={}, has_block={})",
+            stream.inline_size(),
+            stream.has_block()
+        );
+        compared += want.len();
+
+        // And the full name must be reconstructed from the index prefix.  Index 6
+        // is `security.`; assuming ext4's numbering would print `trusted.` here.
+        for e in &got {
+            let full = e.full_name().expect("index 6 has a prefix");
+            let mut expected = b"security.".to_vec();
+            expected.extend_from_slice(e.e_name);
+            assert_eq!(full, expected, "full name for inode {ino}");
+        }
+        // `get` by full name must find the same value.
+        if let Some(e) = got.first() {
+            let full = e.full_name().expect("prefix");
+            assert_eq!(
+                fs.xattr(&inode, &full).expect("getxattr").as_deref(),
+                Some(e.value)
+            );
+        }
+    }
+
+    assert!(compared > 0, "no xattr entries compared; test is vacuous");
+    assert!(node_layout > 0, "the xattr-node layout was never exercised");
+    assert!(inline_layout > 0, "the inline-area layout was never exercised");
+    eprintln!(
+        "verified {compared} xattr entries across {} inodes ({node_layout} via xattr node, \
+         {inline_layout} via inline area)",
+        sections.len()
+    );
+}

@@ -49,6 +49,7 @@ pub mod nat;
 pub mod node;
 pub mod pod;
 pub mod superblock;
+pub mod xattr;
 
 pub use blockdev::BlockDevice;
 pub use error::{Error, FsError, IoError, IoErrorKind, Result};
@@ -60,6 +61,7 @@ pub use dir::FileType;
 pub use fs::{DirEntry, F2fs, Inode};
 pub use node::{Node, NodeType};
 pub use superblock::{Geometry, Superblock};
+pub use xattr::{XattrEntry, XattrStream};
 
 /// The volume label F2FS stores, decoded from its UTF-16 storage.
 ///

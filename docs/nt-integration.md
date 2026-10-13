@@ -366,10 +366,22 @@ avoid here.
 ### POSIX ACLs
 
 F2FS stores ACLs as **POSIX ACL xattrs** (`system.posix_acl_access`,
-`system.posix_acl_default`), using the ext4-compatible xattr *name index* space
-(`user.`, `system.posix_acl_access`, `system.posix_acl_default`, `trusted.`,
-`security.`) whose exact numeric values will be pinned from `fs/f2fs/xattr.c`
-before this is implemented.  NT has no POSIX ACL, so a mapping is unavoidable and
+`system.posix_acl_default`), using the xattr *name index* space.  The numeric values are taken from
+`fs/f2fs/xattr.h` and are **not** ext4's — `TRUSTED` is 4 and `SECURITY` is 6,
+where ext4 has `SECURITY` at 8.  Assuming ext4's numbering here is a silent
+mislabel (it still parses, it just reports `trusted.*` for a `security.*` label),
+which is why the table below is pinned to the source rather than inferred:
+
+| index | prefix | note |
+| --- | --- | --- |
+| 1 | `user.` | |
+| 2 | `system.posix_acl_access` | the name *is* the prefix; `e_name` is empty |
+| 3 | `system.posix_acl_default` | ditto |
+| 4 | `trusted.` | |
+| 5 | `lustre.` | |
+| 6 | `security.` | SELinux labels, file capabilities |
+| 7 | `system.advise` | `F2FS_SYSTEM_ADVISE_NAME`; `e_name` empty |
+| 9 / 11 | — | encryption / verity: unreachable, since `READ_SUPPORTED_FEATURES` refuses both features at mount |  NT has no POSIX ACL, so a mapping is unavoidable and
 must be written down rather than improvised:
 
 | POSIX ACL entry | Windows ACE |
@@ -456,11 +468,27 @@ write path must treat them as opaque and preserved:
   **recomputed** on every inode write, or Linux rejects the inode;
 * the superblock `crc` likewise under `F2FS_FEATURE_SB_CHKSUM`.
 
-**Status: not implemented yet.**  `f2fs-core` currently reads superblock,
-checkpoint, NAT, nodes, inodes, directories and file data, but has no xattr
-reader.  That makes xattrs (and therefore ACLs and the MOTW tag) the next
-work item, and until it lands `WRITE_SUPPORTED_FEATURES` must not include
-anything whose integrity depends on fields the write path cannot yet round-trip.
+**Status.**  The xattr *reader* is implemented and oracle-verified:
+`sload.f2fs -s file_contexts` writes real `security.selinux` xattrs, and
+`dump.f2fs` prints them, so the reader is checked against the official tool
+across **both** storage layouts — the inline area at the tail of `i_addr`
+(`i_xattr_nid == 0`) and the dedicated xattr node (`i_xattr_nid != 0`).  What
+that verification covers matters, so to be precise:
+
+* Verified against the oracle: the 24-byte `f2fs_xattr_header` (it is 24, not 12
+  — `h_reserved` is four words), the 4-byte-aligned entry stride, the unaligned
+  value offset `e_name + e_name_len`, the all-zero-word terminator, and the
+  index→prefix reconstruction.
+* Implemented per `read_all_xattrs()` and **not** reachable in the oracle: the
+  case where the kernel spills *some* xattrs so that entries run across the join
+  from the inline area into the xattr node.  `sload.f2fs` never produces it
+  because it chooses one region per inode, so it is covered by a synthetic unit
+  test rather than an end-to-end one.
+* Still outstanding: decoding POSIX ACLs from their xattr bytes, hydrating
+  `user.DosStream.*` as `:name:$DATA`, and the whole write path.  Until the write
+  path can round-trip `i_xattr_nid` and the inline area,
+  `WRITE_SUPPORTED_FEATURES` must not claim anything whose integrity depends on
+  them.
 
 ## 7. Verification status (honest)
 
