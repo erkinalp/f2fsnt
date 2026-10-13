@@ -44,6 +44,15 @@ use crate::BlockDevice;
 const CACHE_BLOCKS: usize = 8;
 
 /// Node Address Table reader.
+///
+/// # Cache validity, and a trap worth stating
+///
+/// Blocks are cached by NAT block index alone, which makes the cache valid for
+/// exactly one checkpoint state: the version bitmap decides *which copy* a NAT
+/// block index maps to, so an entry cached before a commit is stale after it, and
+/// the cache cannot tell.  A caller must therefore construct a fresh `Nat` (or call
+/// [`Nat::invalidate`]) whenever the checkpoint or its version bitmap changes.
+/// Mounting does this naturally; reusing one `Nat` across a write is the mistake.
 #[derive(Debug)]
 pub struct Nat {
     cache: RefCell<Vec<(u32, Vec<u8>)>>,

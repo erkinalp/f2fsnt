@@ -557,14 +557,35 @@ impl<'d> Writer<'d> {
         let segno = self.geo.segno_of(addr);
         self.mark_sit_live(segno, usize::from(blkoff))?;
         self.write_ssa_entry(segno, usize::from(blkoff), ino, 0, SUM_TYPE_NODE)?;
+        let new_version = previous.version.wrapping_add(1);
         self.set_nat_entry(
             ino,
-            F2fsNatEntry {
-                version: previous.version.wrapping_add(1),
-                ino,
-                block_addr: addr,
-            },
+            F2fsNatEntry { version: new_version, ino, block_addr: addr },
         )?;
+
+        // Every data block this inode holds carries the inode's NAT version in its
+        // summary, and `fsck.f2fs` cross-checks the two: `is_valid_ssa_data_blk`
+        // rejects a block whose summary version disagrees with the version it read
+        // "from nat", reporting "summary data block is not valid" and dropping the
+        // block.  So bumping the version here obliges us to update the summaries of
+        // this inode's data blocks in the same commit -- otherwise rewriting any
+        // inode with data silently invalidates all of it.
+        if !inode.has_inline_data() {
+            let blocks = inode.i_size.div_ceil(BLK_SIZE as u64);
+            let direct = InodeLayout::new(inode, self.geo.feature)?.addrs_per_inode() as u64;
+            if blocks > direct {
+                return Err(Error::unsupported(
+                    "cannot version the data summaries of an inode with an indirect node",
+                ));
+            }
+            for i in 0..blocks {
+                let daddr = inode.i_addr[i as usize];
+                if daddr != NULL_ADDR && daddr != 0 {
+                    self.set_ssa_version(daddr, new_version)?;
+                }
+            }
+        }
+
         // ...and the old one is released, which is what keeps the two balanced.
         if previous.block_addr != NULL_ADDR && previous.block_addr != 0 {
             self.free_block(previous.block_addr)?;
@@ -944,6 +965,25 @@ impl<'d> Writer<'d> {
             mtime: entry.mtime,
         };
         self.sit.replace(segno, updated)
+    }
+
+    /// Sets just the `version` byte of a data block's summary entry.
+    ///
+    /// The summary records the holder inode's NAT version, and `fsck.f2fs`
+    /// compares the two, so a node move has to carry its data blocks' summaries
+    /// with it.  Only the version byte changes, so the rest of the entry -- and of
+    /// the block -- is left alone.
+    fn set_ssa_version(&self, blkaddr: u32, version: u8) -> Result<()> {
+        let segno = self.geo.segno_of(blkaddr);
+        let blkoff = (blkaddr % self.geo.blocks_per_seg) as usize;
+        let addr = crate::ssa::summary_addr(&self.geo, segno)
+            .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
+        let mut block = self.read_block(addr)?;
+        let off = blkoff * F2fsSummary::SIZE + 4;
+        if off < block.len() {
+            block[off] = version;
+        }
+        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
     }
 
     /// Writes one SSA entry, leaving the rest of the summary block alone.
@@ -1660,6 +1700,71 @@ mod tests {
         assert_eq!(sit.valid_blocks(), ck.raw.valid_block_count);
         assert_eq!(ck.raw.valid_inode_count, 4, "root, sub, deep and the file");
         assert_eq!(ck.raw.valid_node_count, 4, "one node block each");
+    }
+
+    /// The invariant that cost several rounds and that only an external oracle could
+    /// reveal: a data block's summary carries its **holder inode's NAT version**,
+    /// so a node move has to carry the data summaries with it.  Asserted here, in
+    /// process, so a regression is caught without needing fsck.
+    #[test]
+    fn a_version_bump_carries_the_inodes_data_summaries_with_it() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let geo = sb.geometry;
+        let ck0 = Checkpoint::read(&dev, &sb).unwrap();
+        let nat = Nat::empty();
+        assert_eq!(nat.entry(&dev, &geo, &ck0, 3).unwrap().version, 0);
+
+        // `mkdir` rewrites the parent inode, which bumps the parent's NAT version.
+        let mut w = Writer::open(&dev).unwrap();
+        w.mkdir(3, b"sub").unwrap();
+        w.commit().unwrap();
+
+        let sb = Superblock::read(&dev).unwrap();
+        let ck = Checkpoint::read(&dev, &sb).unwrap();
+        // A *fresh* `Nat`.  Its block cache is keyed by NAT block index alone, so it
+        // is valid only for one checkpoint state -- including which copy the version
+        // bitmap selects -- and reusing one across a commit returns the pre-commit
+        // entry.  Production never does this (a mount owns one `Nat` and the bitmap
+        // cannot change while mounted), but the trap is real: it caught this test
+        // with a silently stale value before anything else noticed.
+        let nat = Nat::empty();
+        let root_version = nat.entry(&dev, &geo, &ck, 3).unwrap().version;
+        assert_eq!(root_version, 1, "the rewrite bumps the root's NAT version");
+
+        // The root's dentry block is in HOT_DATA segment 3 at offset 0, and its
+        // summary must now carry that same version, or fsck drops the block.
+        let saddr = crate::ssa::summary_addr(&geo, 3).unwrap();
+        let mut b = vec![0u8; BLK_SIZE];
+        dev.read_block(u64::from(saddr), &mut b).unwrap();
+        let summary = SummaryBlock::new(&b).unwrap();
+        let e = summary.entry(0).unwrap();
+        assert_eq!(e.nid, 3, "the holder is the root inode");
+        assert_eq!(e.ofs_in_node, 0, "and the index within it");
+        assert_eq!(
+            e.version, root_version,
+            "the summary must agree with the NAT, or fsck reports it invalid"
+        );
+
+        // The subdirectory's own dentry block: holder nid 4, whose version is 0.
+        let e1 = summary.entry(1).unwrap();
+        assert_eq!(e1.nid, 4);
+        assert_eq!(e1.version, nat.entry(&dev, &geo, &ck, 4).unwrap().version);
+
+        // And the same holds in the checkpoint pack, which copies the SSA area.
+        let base = if ck.pack == Pack::Two {
+            geo.cp_blkaddr + geo.blocks_per_seg
+        } else {
+            geo.cp_blkaddr
+        };
+        let mut ds = vec![0u8; BLK_SIZE];
+        dev.read_block(u64::from(base) + u64::from(ck.raw.cp_pack_start_sum), &mut ds)
+            .unwrap();
+        // Entries start after the two 507-byte journals.
+        let off = 2 * SUM_JOURNAL_SIZE;
+        assert_eq!(u32::from_le_bytes(ds[off..off + 4].try_into().unwrap()), 3);
+        assert_eq!(ds[off + 4], root_version, "the pack's copy must agree too");
     }
 
     #[test]

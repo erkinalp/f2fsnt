@@ -1504,69 +1504,18 @@ fn fsck_f2fs_accepts_a_volume_this_writer_unlinked_from() {
     assert!(unreachable.contains("[0x0]"), "nothing left dangling: {unreachable}");
 }
 
-/// KNOWN FAILURE, deliberately not deleted.
+/// The write-direction oracle for `mkdir`, and for **rewriting an inode**.
 ///
-/// `mkdir` passes its unit tests, but `fsck.f2fs` rejects the result, and the shape
-/// of the complaint is specific: it believes the **rewritten** root inode uses
-/// inline dentries.  It reports `[0x3] i_addr[0] = 0` (setting it), forces
-/// `i_blocks` 2 -> 1, sets `inline_dots`, and rewrites `i_links` 3 -> 2 -- after
-/// which the root's dentry block is unreferenced and the subdirectory is *lost*,
-/// leaving 2 unreachable NAT entries and the counts collapsing to 1.
-///
-/// That the root inode is *not* inline-dentry is what my own reader reports and
-/// what the unit tests assert (`i_inline == 0`, `i_blocks == 2`,
-/// `i_addr[0] == 5632`), so this is a shared misinterpretation between this
-/// implementation's reader and writer that fsck exposes -- precisely what the
-/// oracle is for.
-///
-/// MEASURED, and it rules out the whole first hypothesis.  The test preserves the
-/// pre-fsck image (`f2fs-mkdir-fresh.img`), and diffing the raw bytes of the
-/// rewritten root inode (block 4098) against the original the formatter wrote
-/// (block 4096) shows the rewrite is **byte-perfect**: the only differences are
-/// i_links 2 -> 3 at byte 12, i_ctime at 40 and i_mtime at 48 -- exactly the
-/// fields `mkdir` intends to change.  `i_inline` is 0, `i_blocks` is 2,
-/// `i_addr[0]` is 0x1600, `i_dir_level` is 0, and the extra-attribute tail of the
-/// address array is all zero, all identical to the node block fsck accepts from
-/// `format`.  So this is NOT the inode bytes, and the suspects proposed earlier --
-/// `i_extra_isize` and the `i_inline_xattr_size` in `i_addr[0]`'s high bits -- are
-/// excluded.
-///
-/// What remains, and where to look next: the rewrite **frees the parent's old node
-/// block** (4096), and that block's SSA summary entry still names nid 3, so two
-/// blocks on the volume claim the same inode.
-///
-/// FALSIFIED, twice, both tried and reverted:
-///
-/// * clearing that stale summary entry inside `free_block` changes nothing;
-/// * not freeing the old block at all when it sits *below* the cursor of a current
-///   segment -- on the theory that a current segment's SIT cannot represent a hole
-///   before its cursor -- changes nothing either, and costs a leaked block.
-///
-/// AND THE FIRST COMPLAINT IS NOW KNOWN.  Running fsck on `format + mkdir +
-/// commit` alone (preserved here as `f2fs-mkdir-committed.img`) and reading its
-/// output **unfiltered** shows the very first line is not about the inode at all:
-///
-///     [ASSERT] (fsck_chk_data_blk:1869) --> summary data block is not valid. [0x3]
-///
-/// Every inode complaint -- i_addr[0] = 0, i_blocks 2 -> 1, i_links 3 -> 2, set
-/// inline_dots -- comes *after* that line and is downstream of it.  So the thing
-/// to fix is a **data block's summary**, not an inode field, and the earlier hunt
-/// through inode fields was aimed one step too late in the sequence.
-///
-/// `SIT valid block bitmap checking` also fails here and was `[Ok..]` in every
-/// round before mkdir, so two things are wrong at once.  `next block offset is
-/// free` passes, so the shape of the current segment is not it.
-///
-/// This is exactly the case I expected: filtering fsck's output to the lines that
-/// mention inode 3 hid the line that mattered.  Read it unfiltered first next time.
-///
-/// Next step: determine what `fsck_chk_data_blk` rejects for `[0x3]`.  Dump the
-/// segment-3 SSA block and the checkpoint pack's compacted data summary from
-/// `f2fs-mkdir-committed.img` and compare them against the same two structures in
-/// an image that passes (the create/unlink tests' images), looking for a
-/// difference in the *first two* entry slots -- mkdir is the first case with more
-/// than one live data block in the HOT_DATA segment.
-#[ignore = "fsck.f2fs reads the rewritten root inode as inline-dentry; see the comment above for the exact complaint and the next diagnostic step"]
+/// A directory changes its parent's link count, and a node block cannot be
+/// modified where it lies, so the parent's inode moves to a new block and its old
+/// one is released.  This test is also what found the invariant that a node move
+/// must carry its data blocks' summaries with it: a data block's SSA entry records
+/// its holder inode's *NAT version*, and `is_valid_ssa_data_blk` in `fsck.f2fs`
+/// compares the two, so bumping the version without updating the summaries makes
+/// fsck report "summary data block is not valid" and drop the block -- which then
+/// cascades into it reading the directory as inline-dentry and losing the
+/// subdirectory.  That cascade is why the failure looked like an inode bug for
+/// several rounds; the fix is in `Writer::set_ssa_version`.
 /// The write-direction oracle for `mkdir`, which is also the first test of
 /// **rewriting an inode**: a directory changes its parent's link count, and a node
 /// block cannot be modified where it lies, so the parent's inode moves to a new
