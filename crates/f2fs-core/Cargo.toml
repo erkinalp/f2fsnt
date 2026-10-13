@@ -1,0 +1,23 @@
+[package]
+name = "f2fs-core"
+description = "Platform-independent F2FS on-disk format implementation (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "f2fs_core"
+
+[dependencies]
+
+[features]
+default = []
+# Adds `std::error::Error` impls and other host conveniences.  The core itself
+# never needs std, which is what makes it usable from an NT kernel driver.
+std = []
+
+[lints]
+workspace = true

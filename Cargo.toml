@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/f2fs-core",
+    "crates/f2fs-host",
+    "crates/f2fs-cli",
+]
+default-members = ["crates/f2fs-core", "crates/f2fs-host", "crates/f2fs-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-2.0-only"
+repository = "https://github.com/erkinalp/f2fsnt"
+authors = ["erkinalp"]
+
+# f2fsnt is a from-scratch Rust implementation of the F2FS on-disk format.
+#
+# It is a derivative work of the Linux kernel F2FS implementation
+# (fs/f2fs/, include/linux/f2fs_fs.h - Copyright (c) 2012 Samsung Electronics
+# Co., Ltd.) and of f2fs-tools.  Both are GPL-2.0, so this workspace is
+# GPL-2.0-only.  See NOTICE for the full attribution chain.
+#
+# Deliberately dependency-free: f2fs-core must compile for a `no_std` NT kernel
+# driver, so it pulls in nothing outside `core` and `alloc`.
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Layout code names fields after the on-disk specification on purpose.
+doc_markdown = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

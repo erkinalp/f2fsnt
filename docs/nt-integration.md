@@ -1,0 +1,434 @@
+# NT integration: `f2fs.sys`, partitions, and hosting a ReactOS `\WINDOWS`
+
+This document is the contract for the Windows NT / ReactOS front end.  It records
+what the driver must be, how it is installed and configured, and exactly what is
+required to boot a ReactOS `\WINDOWS` tree off an F2FS volume.
+
+Evidence for every claim about ReactOS is a file path in `reactos/reactos` on
+`master`; the readings are recorded in `docs/verification.md`.
+
+---
+
+## 1. Driver identity and file layout
+
+| Artifact | Path on target | Notes |
+| --- | --- | --- |
+| Kernel driver | `%SystemRoot%\system32\drivers\f2fs.sys` | Matches ReactOS's `Ntfs` `ImagePath` shape (`system32\drivers\ntfs.sys`, `boot/bootdata/hivesys.inf:1897`). |
+| Setup information | `f2fs.inf` | Copy + `AddService`; mirrors `drivers/filesystems/btrfs/btrfs.inf`. |
+| Registry settings | `f2fs_reg.inf` | Defaults under `Services\f2fs\Parameters`; mirrors `btrfs_reg.inf`. |
+| User-mode tooling | `f2format.exe`, `f2chk.exe`, `f2fsctl.exe` | `mkfs`/`fsck` equivalents plus volume control. |
+| Bootloader reader | FreeLoader `f2fs` module | See §5; **required** to boot from F2FS. |
+
+`f2fs.sys` must be buildable **without the C runtime**: a `SERVICE_BOOT_START`
+driver is loaded before `ntdll`-based user-mode services are available, so it
+may only link `ntoskrnl.exe` and `hal.dll`.  This is why `f2fs-core` is
+`#![no_std]` + `alloc` with zero external dependencies — the same code compiles
+into the driver and into the test binary.
+
+---
+
+## 2. Installation: the service key
+
+Registry shape, taken from ReactOS's own filesystem driver entry
+(`boot/bootdata/hivesys.inf:1894-1899`):
+
+```
+HKLM,"SYSTEM\CurrentControlSet\Services\Ntfs","ErrorControl",0x00010001,0x00000001
+HKLM,"SYSTEM\CurrentControlSet\Services\Ntfs","Group",0x00000000,"File System"
+HKLM,"SYSTEM\CurrentControlSet\Services\Ntfs","ImagePath",0x00020000,"system32\drivers\ntfs.sys"
+HKLM,"SYSTEM\CurrentControlSet\Services\Ntfs","Start",0x00010001,0x00000003
+HKLM,"SYSTEM\CurrentControlSet\Services\Ntfs","Type",0x00010001,0x00000002
+```
+
+So `f2fs.sys` is declared:
+
+```
+HKLM,"SYSTEM\CurrentControlSet\Services\f2fs","ErrorControl",0x00010001,0x00000001
+HKLM,"SYSTEM\CurrentControlSet\Services\f2fs","Group",0x00000000,"File System"
+HKLM,"SYSTEM\CurrentControlSet\Services\f2fs","ImagePath",0x00020000,"system32\drivers\f2fs.sys"
+HKLM,"SYSTEM\CurrentControlSet\Services\f2fs","Start",0x00010001,0x00000003
+HKLM,"SYSTEM\CurrentControlSet\Services\f2fs","Type",0x00010001,0x00000002
+```
+
+* `Type = 2` is `SERVICE_FILE_SYSTEM_DRIVER`.
+* `Start = 3` is `SERVICE_DEMAND_START`, and it is deliberately what **ReactOS
+  uses for NTFS**.  That is the key insight for §5: on ReactOS the volume that
+  holds `\WINDOWS` is *not* read by the FSD during boot — the bootloader reads it
+  and the FSD is started later by `I/O` manager demand.
+* `Start = 0` (`SERVICE_BOOT_START`) + `Group = "Boot file system"` is the
+  Windows-NT shape for a boot-volume FSD.  Whether a ReactOS install needs it
+  depends on whether `ntoskrnl` is asked to page from the volume before the
+  demand-start pass; that is a bring-up experiment, not an assumption.
+
+---
+
+## 3. Mount path
+
+ReactOS's NTFS driver shows the contract in two lines
+(`drivers/filesystems/ntfs/ntfs.c`):
+
+```c
+    IoRegisterFileSystem(NtfsGlobalData->DeviceObject);      /* ntfs.c:154 */
+```
+
+An FSD therefore:
+
+1. creates a control device object and calls `IoRegisterFileSystem()`;
+2. handles `IRP_MJ_FILE_SYSTEM_CONTROL` / minor `IRP_MN_MOUNT_VOLUME`: probe the
+   volume (read both superblock copies at byte 1024 and 5120, validate, pick a
+   checkpoint pack), and on success create a volume device object, link it into
+   the `VPB` (`Vpb->DeviceObject`, `Vpb->RealDevice`), set `VPB_MOUNTED` and
+   return `STATUS_SUCCESS`;
+3. handles `IRP_MN_VERIFY_VOLUME`, `IRP_MN_LOAD_FILE_SYSTEM` and
+   `IRP_MN_USER_FS_REQUEST`.
+
+### There is no F2FS boot-sector signature
+
+F2FS's magic is `0xF2F52010` at **byte 1024**, not in the first 512 bytes.
+`fs_rec.sys` (`drivers/filesystems/fs_rec`) recognises volumes from their boot
+sector, so **an F2FS volume must not be expected to be auto-detected by
+signature** in the way FAT/NTFS are.  Two supported configurations:
+
+* **Probe-based (recommended, zero external changes):** the FSD is registered, so
+  the I/O manager offers every volume to it via `IRP_MN_MOUNT_VOLUME`, and the
+  driver accepts those whose superblock validates.  This is how a third-party FSD
+  normally mounts.
+* **Partition-type-based:** mark the partition so the user/administrator-side
+  tooling (and `f2fsctl.exe`) knows what it is.  See §4.
+
+Optional: contribute an F2FS branch to `fs_rec` that reads offset 1024.  That is
+a ReactOS-side patch, not a driver requirement, and should only be pursued after
+the probe path works.
+
+---
+
+## 4. Partition and volume management
+
+The driver does **not** parse MBR/GPT; that is `partmgr`/`disk`/`mountmgr`
+territory and implementing it in an FSD would be wrong.  What the F2FS
+installation needs is for the *partition* to be discoverable and the *volume* to
+be assignable.  Concretely:
+
+### 4.1 Partition type
+
+F2FS has no IANA-registered MBR type byte and no assigned GPT type GUID (it is
+absent from the Discoverable Partitions Specification, which only defines
+`root` GUIDs).  Choose one and document it:
+
+* **MBR:** `0x83` ("Linux"), so existing Linux tooling that creates the partition
+  also produces something Windows enumerates as a volume.  `partmgr` creates a
+  `\Device\HarddiskVolumeN` regardless of type, so the FSD still gets its
+  `IRP_MN_MOUNT_VOLUME`.
+* **GPT:** reuse the Linux filesystem-data GUID
+  `0FC63DAF-8483-4772-8E79-3D69D8477DE4`, for the same reason.  If a private
+  GUID is preferred, it must be documented and used consistently by
+  `f2format.exe` and `f2fsctl.exe`.
+
+### 4.2 Volume naming and drive letters
+
+Drive letters and mount points are `mountmgr`'s job: the driver only has to
+answer `IRP_MJ_FILE_SYSTEM_CONTROL` / `FSCTL_...` queries correctly and publish
+`FileFsVolumeInformation`, `FileFsSizeInformation`, `FileFsDeviceInformation`
+and `FileFsAttributeInformation`.  `f2fsctl.exe` is the supported operator
+surface:
+
+| Command | Idiomatic mechanism |
+| --- | --- |
+| list candidate volumes | enumerate `\Device\HarddiskVolume*`, open each, `FSCTL`-query for the F2FS label |
+| assign a drive letter | `DefineDosDevice` / `SetVolumeMountPoint` (the `mountvol` mechanism) |
+| mount into a folder | `SetVolumeMountPoint` |
+| dismount / flush | `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` |
+| format | `f2format.exe` writes the superblock areas; the driver is not involved |
+| verify/repair | `f2chk.exe` (offline; the driver must be stopped or the volume locked) |
+
+### 4.3 Volume flags the driver must report honestly
+
+`FileFsAttributeInformation` must advertise **exactly** the semantics the driver
+implements:
+
+* `FILE_CASE_PRESERVED_NAMES` — **set** (F2FS stores names verbatim).
+* `FILE_UNICODE_ON_DISK` — **set** (names are UTF-8, converted to UTF-16 at the
+  boundary).
+* `FILE_CASE_SENSITIVE_SEARCH` — **not set by default.**  Win32 and most of
+  `\WINDOWS` assume case-insensitive lookup, so the driver performs a
+  case-insensitive fallback scan on a miss.  Set it only when the volume was
+  created with the F2FS `casefold` feature *and* the operator opts in.
+* `FILE_NAMED_STREAMS` — **not set**: F2FS has no alternate data streams, so
+  `name:stream` opens must fail with `STATUS_INVALID_PARAMETER` rather than being
+  silently accepted.
+* `FILE_SUPPORTS_REPARSE_POINTS` — **set**: symlinks are served as
+  `IO_REPARSE_TAG_SYMLINK` reparse points (§6.2), so this bit is earned.
+* `FILE_SUPPORTS_ENCRYPTION`, `FILE_SUPPORTS_OBJECT_IDS` — **not set**: F2FS
+  encryption is not exposed and F2FS has no object ids.
+* `FILE_SUPPORTS_HARD_LINKS` — **set**: `i_links` is a real hard-link count.
+
+---
+
+## 5. Booting a ReactOS `\WINDOWS` from F2FS
+
+This is the hard requirement, and it is **two deliverables, not one**.
+
+ReactOS's precedent is Btrfs (`drivers/filesystems/btrfs/`), which ships
+`btrfs.sys` *and* `boot.c` *and* `btrfs.inf`/`btrfs_reg.inf` *and* a separate
+FreeLoader reader.  ReactOS's bootloader carries its own filesystem readers
+(`boot/freeldr/freeldr/lib/fs/`), because the FSD is only demand-started
+(`Start=3`, §2).  Therefore:
+
+1. **`f2fs.sys`** — the FSD, so ReactOS can run with `\WINDOWS` on F2FS.
+2. **A FreeLoader F2FS reader** under `boot/freeldr/freeldr/lib/fs/` — so the
+   bootloader can read `\WINDOWS\system32\...`, `\WINDOWS\system32\config\SYSTEM`
+   and the rest *before* any driver exists.  This reader is a **read-only**
+   consumer of exactly the same `f2fs-core` code, which is only possible because
+   the core is `no_std` with no OS dependencies.
+
+Without (2), F2FS can host a data volume but cannot host `\WINDOWS`.
+`mkfs`/`fsck` (`f2format.exe`/`f2chk.exe`) are the third leg — an OS you cannot
+format or repair is not usable.
+
+### 5.1 What `\WINDOWS` actually exercises
+
+Hosting the system directory is a much harder workload than hosting data.  The
+driver must support, at minimum:
+
+* **Paging I/O and the pagefile** — `IRP_MJ_READ`/`IRP_MJ_WRITE` with
+  `IRP_PAGING_IO`/`IRP_SYNCHRONOUS_PAGING_IO` flags, plus `MmCreateSection` on
+  files (sections are used to load every image).
+* **Fast I/O** — `IRP_MJ_FAST_IO` dispatch (`FastIoRead`, `FastIoWrite`,
+  `AcquireFileForNtCreateSection`, …) via `FsRtlRegisterFileSystemFilterCallbacks`;
+  shipping without it works but costs badly on image loads.
+* **Byte-range locks and cleanups** — `IRP_MJ_LOCK_CONTROL` (`FsRtlProcessFileLock`),
+  `IRP_MJ_CLEANUP`, `IRP_MJ_CLOSE`.
+* **Synchronous and buffered semantics** — `FILE_NO_INTERMEDIATE_BUFFERING`,
+  correct `FileStandardInformation`/`FilePositionInformation`/
+  `FileEndOfFileInformation` (truncate) handling.
+* **`IRP_MJ_SHUTDOWN`** — flush the checkpoint so the volume is cleanly unmounted
+  (`CP_UMOUNT_FLAG`), which our core already models.
+* **Registry and event-log workloads** — many small synchronous writes, renames
+  (`IRP_MJ_SET_INFORMATION`/`FileRenameInformation`) and hard links, which F2FS
+  supports natively.
+* **No ADS, no object IDs, no compression.**
+
+---
+
+## 6. Semantics mapping (NT ⇄ F2FS)
+
+| NT concept | F2FS source of truth | Mapping |
+| --- | --- | --- |
+| Timestamps | `i_atime`/`i_ctime`/`i_mtime` (+`_nsec`) | 100-ns FILETIMEs from seconds+nanoseconds; `i_crtime` when the `inode_crtime` feature is set, else fall back to `i_ctime`. |
+| Size | `i_size`, `i_blocks` | `i_blocks` is in 4096-byte units as stored (`dump.f2fs` reports `2` for a one-block directory).  Verify before publishing `AllocationSize`. |
+| Allocation size | `i_size` rounded up to a cluster | Must agree with `FileEndOfFileInformation` and `FileAllocationInformation`. |
+| Security | `i_uid`, `i_gid`, `i_mode` | Synthesised DACL from mode bits; owner SID from a configurable uid↔SID table (`Parameters\UidMap`).  A volume with no mapping gets `Parameters\DefaultSecurity` (an SDDL string), defaulting to `BUILTIN\Administrators:F` + `Everyone:R`. |
+| Read-only | mode bits, `FEATURE_RO`, `i_flags` immutable/append | `F2FS_IMMUTABLE_FL`/`F2FS_APPEND_FL` must become `FILE_ATTRIBUTE_READONLY` + enforcing checks, or `\WINDOWS` will corrupt its own state. |
+| Symlinks | `i_mode` S_IFLNK (fast = inline data, slow = data block) | **Fully implemented as reparse points** — see §6.2.  A Linux/Android data partition routinely contains symlinks, so this is not an edge case. |
+| Hard links | `i_links` | Native; `FileLinkInformation` must work. |
+| Names | raw UTF-8 bytes, ≤255 | UTF-16 ⇄ UTF-8 at the boundary; on a decode failure use a documented lossy policy or refuse.  `F2FS_NAME_LEN` = 255 *bytes*, so a long UTF-16 name may not fit — must return `STATUS_OBJECT_NAME_INVALID`, not truncate. |
+| Case | byte-exact on disk | Exact match first, then a case-insensitive directory scan, unless `casefold` is enabled. |
+
+### 6.2 Symlinks as reparse points
+
+F2FS symlinks appear in real data partitions, so the driver implements them
+properly rather than degrading them.  F2FS has both **fast symlinks** (target
+stored inline in the inode, `F2FS_INLINE_DATA`) and **slow symlinks** (target in
+a data block); both are just "the file's bytes" and `f2fs-core` reads them the
+same way as any file content.
+
+Mechanics, which are the standard NT reparse contract:
+
+* `IRP_MJ_CREATE` **without** `FILE_OPEN_REPARSE_POINT` → fill
+  `Irp->Tail.Overlay.AuxiliaryBuffer` with a `REPARSE_DATA_BUFFER` carrying
+  `ReparseTag = IO_REPARSE_TAG_SYMLINK`, set `IoStatus.Information = IO_REPARSE`,
+  and return `STATUS_REPARSE`.  The I/O manager then performs the path
+  substitution and re-opens — the FSD never has to re-issue the open itself.
+* `IRP_MJ_CREATE` **with** `FILE_OPEN_REPARSE_POINT` → open the link itself.
+* `FSCTL_GET_REPARSE_POINT` → the same buffer.
+* `FSCTL_SET_REPARSE_POINT` / `FSCTL_DELETE_REPARSE_POINT` → create/remove the
+  F2FS symlink (only when the volume is writable).
+* `FileAttributeTagInformation` → `FILE_ATTRIBUTE_REPARSE_POINT` plus the tag.
+* `FileFsAttributeInformation` must therefore **set** `FILE_SUPPORTS_REPARSE_POINTS`.
+
+#### Which reparse tag, and why not "fast vs slow"
+
+It is tempting to map F2FS's **fast** symlinks (target inline in the inode) to
+junctions and its **slow** symlinks (target in a data block) to symlinks, by
+analogy with how Windows distinguishes mount points from symlinks.  That mapping
+is wrong, and the reason is worth writing down:
+
+* In Windows the two tags differ in **semantics**, not storage.
+  `IO_REPARSE_TAG_MOUNT_POINT` is **directories-only and absolute-local-path
+  only**; `IO_REPARSE_TAG_SYMLINK` is general - it may be relative
+  (`SYMLINK_FLAG_RELATIVE`) and may point at a regular file.
+* In F2FS, fast vs slow is purely a **storage** decision: F2FS keeps the target
+  inline while `i_size <= MAX_INLINE_DATA` (3688 bytes) and spills it to a data
+  block beyond that.  The two forms are semantically identical, and F2FS converts
+  between them on write.
+
+Mapping one to the other would make the tag **flip as the target string grows**,
+and would make an inline-stored *relative* link, or an inline-stored link to a
+file, unrepresentable.
+
+The tag is therefore chosen from the **target's shape**, which is exactly what
+Windows encodes:
+
+| Target (as stored in F2FS) | Tag | Flags / substitute name |
+| --- | --- | --- |
+| relative (`../lib/foo`) | `IO_REPARSE_TAG_SYMLINK` | `SYMLINK_FLAG_RELATIVE`; substitute = target verbatim |
+| absolute, resolves to a **directory** on this volume | `IO_REPARSE_TAG_MOUNT_POINT` | substitute = `\??\<volume>\<path>`, print = `<path>` |
+| absolute, resolves to a **regular file** | `IO_REPARSE_TAG_SYMLINK` | relative flag unset (junctions cannot point at files) |
+| absolute, escapes the volume (`/media/usb/...`) | `IO_REPARSE_TAG_SYMLINK` | relative flag unset; following it yields `STATUS_OBJECT_PATH_NOT_FOUND` |
+| target not valid UTF-8 | - | open refused with `STATUS_OBJECT_NAME_INVALID`; `SymlinkMode=raw` inspects it |
+
+The `MOUNT_POINT` case additionally requires the target to exist *and be a
+directory* at open time - a mount point to a non-directory is an error, whereas a
+dangling symlink is legal.  Reparse chains are bounded (32 levels), and a
+self-referential chain must fail with `STATUS_IO_REPARSE_TAG_INVALID`.
+
+**Fast vs slow is surfaced as diagnostics, never as semantics.**  The storage
+form is exposed to tooling (`f2fsctl.exe --links`, and `f2chk.exe`) as a
+*storage* attribute, where it earns its keep as an on-disk invariant check:
+
+* a **fast** link with `i_size > MAX_INLINE_DATA`;
+* a **slow** link whose target would fit inline while `F2FS_INLINE_DATA` is clear;
+* `F2FS_INLINE_DATA` set without `F2FS_DATA_EXIST`, or vice versa;
+
+are each reportable inconsistencies.  `FSCTL_GET_REPARSE_POINT` must return a
+byte-identical buffer for both forms; if it did not, the storage form would leak
+into the NT surface and change with target length.
+
+`Parameters\SymlinkMode` controls the surface, defaulting to the *useful*
+behaviour rather than the safe one:
+
+* `auto` (**default**) - the tag policy table above.
+* `symlink` - force `IO_REPARSE_TAG_SYMLINK` for every link.  Exists because some
+  backup and archiving tools refuse mount points, and because a junction that
+  points into a not-yet-mounted volume fails harder than a symlink.
+* `raw` - expose the link as an ordinary read-only file whose contents are the
+  raw target bytes, so tooling can read and rewrite targets without reparse
+  machinery.
+* `error` - refuse to open symlinks; for an operator who wants them invisible.
+
+
+### 6.1 Registry configuration surface
+
+All under `HKLM\SYSTEM\CurrentControlSet\Services\f2fs\Parameters`:
+
+| Value | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `CaseInsensitiveSearch` | REG_DWORD | 1 | Enable the case-insensitive fallback scan. |
+| `DefaultSecurity` | REG_SZ | `D:P(A;OICI;GA;;;BA)(A;OICI;GR;;;WD)` | SDDL applied to inodes without a uid/gid mapping. |
+| `UidMap` | REG_MULTI_SZ | empty | `uid=S-1-5-32-544` style lines mapping F2FS ownership to SIDs. |
+| `SymlinkMode` | REG_SZ | `auto` | `auto` \| `symlink` \| `raw` \| `error`. See §6.2. |
+| `MountReadOnly` | REG_DWORD | 0 | Force read-only regardless of the superblock. |
+| `CheckpointSeconds` | REG_DWORD | 5 | Background checkpoint interval (bounds write amplification). |
+| `Discard` | REG_DWORD | 0 | Issue `FSCTL`/ATA TRIM after segment reclaim. |
+| `DebugLevel` | REG_DWORD | 0 | `DbgPrint` verbosity. |
+
+Configuration belongs here and **not** in the mount path, because a boot-start
+driver has no caller to pass options.
+
+---
+
+## 6.3 xattr-backed metadata: ACLs, the "Downloaded" tag, and DOS attributes
+
+F2FS has **no alternate data streams**, but it has **extended attributes**: an
+inline area inside the inode plus, for overflow, a dedicated xattr node reached
+via `i_xattr_nid`.  That is the only general place to persist Windows metadata
+without inventing filenames, so it is where all of the following go.  Inventing
+a companion file or a magic filename is rejected: Linux would see it as junk, and
+the tag would stop being attached to the file it describes.
+
+### The "Downloaded" / Mark-of-the-Web tag
+
+On NTFS, Windows records this in the `Zone.Identifier` stream
+(`[ZoneTransfer]\nZoneId=3\n...`, ~100-200 bytes).  On a filesystem without
+streams the open fails and Windows treats the file as *not* downloaded — which
+is why a file copied to FAT/exFAT loses its warning, and is the behaviour to
+avoid here.
+
+* **Storage:** the F2FS xattr `user.DosStream.Zone.Identifier:$DATA`, which is
+  the naming Samba's `vfs_streams_xattr` uses to represent NTFS streams as
+  xattrs.  Using that name rather than a private one is what makes the tag
+  survive a trip through Samba/CIFS and readable by ordinary Linux tooling
+  (`getfattr`).
+* **Size:** it fits in the inline xattr area, so no xattr node is needed.  Note
+  this *costs* inline capacity: `MAX_INLINE_DATA` shrinks by 4 bytes per
+  descriptor reserved, which is why the value is per-inode (see §6.2's note).
+* **Making Windows honour it:** Windows probes the tag by opening
+  `file:Zone.Identifier:$DATA`.  For that open to succeed the driver must
+  implement xattr-backed streams, which means advertising
+  `FILE_NAMED_STREAMS`.  Two honest configurations, chosen by
+  `Parameters\DosStreams`:
+  * `xattr` (**default**) — advertise `FILE_NAMED_STREAMS` and map any
+    `user.DosStream.<name>` xattr to `:<name>:$DATA`.  The tag works on Windows
+    *and* survives on Linux.
+  * `off` — do not advertise streams; the xattr is still stored and readable on
+    Linux, but Windows will not warn.  Documented, not silent.
+
+### POSIX ACLs
+
+F2FS stores ACLs as **POSIX ACL xattrs** (`system.posix_acl_access`,
+`system.posix_acl_default`), using the ext4-compatible xattr *name index* space
+(`user.`, `system.posix_acl_access`, `system.posix_acl_default`, `trusted.`,
+`security.`) whose exact numeric values will be pinned from `fs/f2fs/xattr.c`
+before this is implemented.  NT has no POSIX ACL, so a mapping is unavoidable and
+must be written down rather than improvised:
+
+| POSIX ACL entry | Windows ACE |
+| --- | --- |
+| `ACL_USER_OBJ` | owner SID (from `UidMap`, else `DefaultSecurity`) |
+| `ACL_GROUP_OBJ` | group SID (from `UidMap`), masked with `Everyone` for the "other" bits |
+| `ACL_USER` (named) | the SID mapped from that uid |
+| `ACL_GROUP` (named) | the SID mapped from that gid |
+| `ACL_MASK` | no NT equivalent: the **effective** rights are `entry & mask`, which is the POSIX meaning anyway |
+| `ACL_OTHER` | `Everyone` |
+
+with `r`→`FILE_GENERIC_READ`, `w`→`FILE_GENERIC_WRITE`, `x`→`FILE_GENERIC_EXECUTE`.
+
+Three rules keep this round-trippable instead of merely plausible:
+
+1. **`system.posix_acl_default` has no NT equivalent and must be preserved
+   verbatim.**  NT expresses inheritance through
+   `OBJECT_INHERIT_ACE`/`CONTAINER_INHERIT_ACE`, not a second ACL, so a driver
+   that re-derives the default ACL from a security descriptor *destroys* it.
+   Default ACLs are preserved and surfaced through tooling.
+2. **Never invent and never drop an ACE.**  An ACE whose SID cannot be mapped to
+   a uid/gid must fail the write with `STATUS_INVALID_ACL`; silently dropping a
+   DENY ACE is a privilege escalation.
+3. **`Parameters\AclMapping`** selects the direction: `posix` (**default**,
+   derive the SD from POSIX ACLs, translate writes back with the documented
+   inverse), `off` (expose the mode bits only and refuse ACL writes, so the
+   on-disk ACL is never touched), or `ntfs` (the SD is authoritative and the
+   POSIX ACL is regenerated — lossy by construction, opt-in only).
+
+### DOS attribute bits
+
+`read-only` / `hidden` / `system` / `archive` map to `user.DOSATTRIB`, again the
+Samba convention, and are also derived from `i_flags`
+(`F2FS_IMMUTABLE_FL`, `F2FS_APPEND_FL`) and the mode bits.
+
+### The non-destruction invariant
+
+Every one of the above is reached through the same two inode fields, so the
+write path must treat them as opaque and preserved:
+
+* `i_xattr_nid` — dropping it orphans **every** xattr (including all ACLs) and
+  makes `fsck.f2fs` report unreachable NAT entries;
+* the inline xattr bytes at the tail of `i_addr`;
+* `i_inode_checksum` — if the volume has `F2FS_FEATURE_INODE_CHKSUM`, it must be
+  **recomputed** on every inode write, or Linux rejects the inode;
+* the superblock `crc` likewise under `F2FS_FEATURE_SB_CHKSUM`.
+
+**Status: not implemented yet.**  `f2fs-core` currently reads superblock,
+checkpoint, NAT, nodes, inodes, directories and file data, but has no xattr
+reader.  That makes xattrs (and therefore ACLs and the MOTW tag) the next
+work item, and until it lands `WRITE_SUPPORTED_FEATURES` must not include
+anything whose integrity depends on fields the write path cannot yet round-trip.
+
+## 7. Verification status (honest)
+
+The core is verified against real `mkfs.f2fs`/`sload.f2fs` images with
+`dump.f2fs`/`fsck.f2fs` as ground truth, on Linux.  The driver is **not yet
+verified on a real ReactOS or Windows kernel**: there is no such host on this
+machine, and `cargo check --target x86_64-pc-windows-msvc` is the strongest
+available signal for the driver crates until a ReactOS VM is available.  What
+that does and does not prove is spelled out in `docs/verification.md`; the status
+of each claim is tracked there rather than being asserted here.

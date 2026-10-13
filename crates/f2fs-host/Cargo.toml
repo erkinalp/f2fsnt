@@ -1,0 +1,21 @@
+[package]
+name = "f2fs-host"
+description = "Host block devices for f2fs-core: image files and raw volumes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+f2fs-core = { path = "../f2fs-core" }
+
+[features]
+default = []
+# Enables the raw-volume device (`\\.\X:` on Windows, a block device node on
+# POSIX).  Off by default so that ordinary image work needs no privileges.
+raw-volume = []
+
+[lints]
+workspace = true

@@ -1,0 +1,52 @@
+f2fsnt — F2FS for Windows NT and ReactOS
+Copyright (C) 2026 erkinalp
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License version 2 as published by the Free
+Software Foundation.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+
+--------------------------------------------------------------------------
+Attribution: this is a port, not an original design
+--------------------------------------------------------------------------
+
+The F2FS on-disk format, and every algorithm implemented here, were designed by
+others.  This repository is a derivative work of:
+
+  * The Linux kernel F2FS implementation, fs/f2fs/ and
+    include/linux/f2fs_fs.h
+      Copyright (c) 2012 Samsung Electronics Co., Ltd.
+      http://www.samsung.com/
+      Licensed GPL-2.0-only.
+
+  * f2fs-tools (mkfs.f2fs, fsck.f2fs, sload.f2fs, dump.f2fs)
+      Copyright (c) 2012 Samsung Electronics Co., Ltd.
+      Licensed GPL-2.0-only.
+      Used here as the reference implementation, and — more importantly — as the
+      independent oracle every test is checked against.
+
+  * Portions of the directory hash derive from linux/fs/ext3/hash.c
+      Copyright (C) 2002 by Theodore Ts'o.
+
+Specific functions were ported line by line and cite their source in a doc
+comment.  The ones that matter:
+
+  TEA_hash_name / str2hashbuf / TEA_transform   fs/f2fs/hash.c
+  get_node_path, ofs_of_node, IS_INODE          fs/f2fs/node.c, fs/f2fs/f2fs.h
+  f2fs_find_target_dentry, dir_block_index      fs/f2fs/dir.c
+  find_in_level, __f2fs_find_entry              fs/f2fs/dir.c
+  f2fs_sanity_check_ckpt                        fs/f2fs/super.c
+  sanity_check_raw_super, area boundary         fs/f2fs/super.c
+  sanity_check_area_boundary                    fs/f2fs/super.c
+  f2fs_sanity_check_node_footer                 fs/f2fs/node.c
+  current_nat_addr, current_sit_addr            fs/f2fs/node.h, fs/f2fs/segment.h
+  f2fs_checkpoint_chksum, __bitmap_ptr          fs/f2fs/checkpoint.c, f2fs.h
+  do_checkpoint pack layout                     fs/f2fs/checkpoint.c
+  __get_inode_rdev / __set_inode_rdev           fs/f2fs/inode.c
+  make_dentry_ptr_inline, MAX_INLINE_DATA       fs/f2fs/f2fs.h
+  get_extra_isize, get_inline_xattr_addrs       fs/f2fs/f2fs.h
+
+Because those are GPL-2.0-only, this workspace is GPL-2.0-only.  See LICENSE.

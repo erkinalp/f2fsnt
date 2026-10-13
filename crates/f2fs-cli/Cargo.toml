@@ -1,0 +1,20 @@
+[package]
+name = "f2fs-cli"
+description = "Command line tools for inspecting F2FS volumes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "f2fsnt"
+path = "src/main.rs"
+
+[dependencies]
+f2fs-core = { path = "../f2fs-core", features = ["std"] }
+f2fs-host = { path = "../f2fs-host" }
+
+[lints]
+workspace = true

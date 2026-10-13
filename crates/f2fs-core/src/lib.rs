@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! # f2fs-core
+//!
+//! A from-scratch, platform-independent implementation of the F2FS on-disk
+//! format, written to be mountable by an NT filesystem driver.
+//!
+//! ## Design
+//!
+//! * `no_std` + `alloc`: the crate must build for an NT kernel driver, so it
+//!   depends on nothing outside `core` and `alloc`.  Nothing here touches the
+//!   host filesystem or the network.
+//! * Zero dependencies.  Everything from the CRC to the TEA directory hash is
+//!   implemented here, because a kernel driver cannot link a user-space crate
+//!   graph.
+//! * `forbid(unsafe_code)`: on-disk parsing is the classic place where an
+//!   out-of-bounds read becomes a privilege escalation, so the parser is built
+//!   from checked slice operations only.
+//! * Host interaction is confined to [`blockdev::BlockDevice`].  The NT and
+//!   POSIX front ends differ only in how they implement that trait.
+//!
+//! ## Provenance
+//!
+//! F2FS is GPL-2.0 (Copyright (c) 2012 Samsung Electronics Co., Ltd.).  This is
+//! a port of that specification: the on-disk layout, the checksum, the
+//! directory hash and the block-mapping algorithm are implemented to match
+//! `fs/f2fs/` and `f2fs-tools` byte for byte.  See `NOTICE`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![warn(clippy::pedantic)]
+
+extern crate alloc;
+
+#[cfg(any(test, feature = "std"))]
+extern crate std;
+
+pub mod bit;
+pub mod blockdev;
+pub mod checkpoint;
+pub mod crc32;
+pub mod data;
+pub mod dir;
+pub mod error;
+pub mod fs;
+pub mod hash;
+pub mod layout;
+pub mod nat;
+pub mod node;
+pub mod pod;
+pub mod superblock;
+
+pub use blockdev::BlockDevice;
+pub use error::{Error, FsError, IoError, IoErrorKind, Result};
+pub use layout::BLK_SIZE;
+pub use checkpoint::Checkpoint;
+pub use hash::{dentry_hash, tea_hash_name};
+pub use nat::Nat;
+pub use dir::FileType;
+pub use fs::{DirEntry, F2fs, Inode};
+pub use node::{Node, NodeType};
+pub use superblock::{Geometry, Superblock};
+
+/// The volume label F2FS stores, decoded from its UTF-16 storage.
+///
+/// F2FS stores `volume_name` as `MAX_VOLUME_NAME` UTF-16 code units, and
+/// `mkfs.f2fs` pads with NULs.
+#[must_use]
+pub fn decode_volume_name(raw: &[u16]) -> alloc::string::String {
+    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    let mut s = alloc::string::String::with_capacity(end);
+    for c in &raw[..end] {
+        // A surrogate or an out-of-range unit cannot be represented; the label
+        // is diagnostic only, so substitute rather than fail.
+        s.push(char::from_u32(u32::from(*c)).unwrap_or('\u{FFFD}'));
+    }
+    s
+}
+
+/// Decodes a NUL-padded byte field such as `init_version` as lossy UTF-8.
+#[must_use]
+pub fn decode_nul_padded_utf8(raw: &[u8]) -> alloc::string::String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let mut s = alloc::string::String::with_capacity(end);
+    for chunk in raw[..end].utf8_chunks() {
+        s.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            s.push('\u{FFFD}');
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_name_stops_at_first_nul() {
+        let mut raw = [0u16; 512];
+        for (i, c) in "f2fsnt".encode_utf16().enumerate() {
+            raw[i] = c;
+        }
+        assert_eq!(decode_volume_name(&raw), "f2fsnt");
+        assert_eq!(decode_volume_name(&[0u16; 512]), "");
+    }
+
+    #[test]
+    fn nul_padded_utf8_is_trimmed_and_lossy() {
+        let mut raw = [0u8; 256];
+        raw[..6].copy_from_slice(b"3.15.0");
+        assert_eq!(decode_nul_padded_utf8(&raw), "3.15.0");
+        raw[6] = 0xFF;
+        assert_eq!(decode_nul_padded_utf8(&raw), "3.15.0\u{FFFD}");
+    }
+}

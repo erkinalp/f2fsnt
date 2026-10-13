@@ -1,0 +1,7 @@
+/target
+# Regenerable by oracle/build-image.sh (256 MB) and its outputs
+/oracle/img/
+/oracle/logs/
+/oracle/fixture/
+# Recon scratch: fetched reference sources and the format probe
+/recon/
