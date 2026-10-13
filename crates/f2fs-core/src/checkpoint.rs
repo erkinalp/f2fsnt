@@ -68,6 +68,20 @@ impl Pack {
     }
 }
 
+/// Which of the two copies of a metadata block a version bit selects.
+///
+/// F2FS keeps two homes for every SIT and NAT block and records, one bit per
+/// block, which home is live.  Updating the non-live home and flipping the bit is
+/// what makes a metadata update crash-atomic: until the checkpoint carrying the
+/// new bitmap is on disk, the old home is still the live one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyKind {
+    /// A SIT block.
+    Sit,
+    /// A NAT block.
+    Nat,
+}
+
 /// A validated checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -295,6 +309,64 @@ impl Checkpoint {
         let mut buf = alloc::vec![0u8; BLK_SIZE];
         dev.read_block(addr, &mut buf).map_err(Error::Io)?;
         Ok(buf)
+    }
+
+    /// The byte length of one half of the version bitmap.
+    fn half_len(&self, which: CopyKind) -> usize {
+        match which {
+            CopyKind::Sit => self.raw.sit_ver_bitmap_bytesize as usize,
+            CopyKind::Nat => self.raw.nat_ver_bitmap_bytesize as usize,
+        }
+    }
+
+    /// Where a half starts inside [`Self::version_bitmap`].
+    ///
+    /// The tail is the SIT bitmap followed by the NAT bitmap, one bit per SIT or
+    /// NAT *block* (`sit_bitmap_ptr` / `nat_bitmap_ptr` in `fs/f2fs/checkpoint.c`).
+    fn half_offset(&self, which: CopyKind) -> usize {
+        match which {
+            CopyKind::Sit => 0,
+            CopyKind::Nat => self.half_len(CopyKind::Sit),
+        }
+    }
+
+    /// Whether a metadata block currently lives in its **second** copy.
+    #[must_use]
+    pub fn is_second_copy(&self, which: CopyKind, index: u32) -> bool {
+        let off = self.half_offset(which);
+        let len = self.half_len(which);
+        let bits = self.version_bitmap.get(off..off + len).unwrap_or(&[]);
+        crate::bit::test_bit_msb(index as usize, bits)
+    }
+
+    /// A copy of this checkpoint with one copy-selection bit set or cleared.
+    ///
+    /// The SIT and NAT address formulas *read* this bit, so flipping it here and
+    /// recomputing an address is how the write path finds the copy it is not
+    /// currently using.  Reusing the formulas rather than restating the
+    /// interleaving keeps one implementation of a scheme that is easy to get
+    /// subtly wrong.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] with [`FsError::CorruptedJournal`] if `index` lies
+    /// outside the bitmap, which a validated checkpoint cannot do.
+    pub fn with_copy_bit(&self, which: CopyKind, index: u32, second: bool) -> Result<Self> {
+        let off = self.half_offset(which);
+        let len = self.half_len(which);
+        let mut ck = self.clone();
+        let bits = ck
+            .version_bitmap
+            .get_mut(off..off + len)
+            .ok_or(Error::Corrupt(FsError::CorruptedJournal))?;
+        if index as usize / 8 >= bits.len() {
+            return Err(Error::Corrupt(FsError::CorruptedJournal));
+        }
+        if second {
+            crate::bit::set_bit_msb(index as usize, bits);
+        } else {
+            crate::bit::clear_bit_msb(index as usize, bits);
+        }
+        Ok(ck)
     }
 
     /// Offset of a version bitmap inside [`Self::version_bitmap`].

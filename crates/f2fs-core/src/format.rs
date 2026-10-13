@@ -583,7 +583,7 @@ fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) 
         SummaryFooter { entry_type: SUM_TYPE_NODE, check_sum: 0 }.write(&mut b[SUM_FOOTER_OFF..]);
         node_sums.push(b);
     }
-    write_pack(dev, base, ck, &[data_sum], &node_sums)
+    write_pack(dev, base, ck, &[], &[data_sum], &node_sums)
 }
 
 /// Builds the compacted data summary block.
@@ -639,6 +639,7 @@ pub(crate) fn write_pack(
     dev: &dyn BlockDevice,
     base: u64,
     ck: &F2fsCheckpoint,
+    version_bitmap: &[u8],
     data_summaries: &[Vec<u8>],
     node_summaries: &[Vec<u8>],
 ) -> Result<u64> {
@@ -647,6 +648,14 @@ pub(crate) fn write_pack(
     // Block 0 of the pack: the checkpoint, CRC applied last.
     let mut cp_block = alloc::vec![0u8; BLK_SIZE];
     ck.write(&mut cp_block);
+    // The version bitmap rides in the checkpoint block's tail, and the CRC covers
+    // it, so it must be copied in before the checksum is computed.  An empty slice
+    // means an all-zero bitmap, which is the bootstrap state `format` writes.
+    if version_bitmap.len() > BLK_SIZE - F2fsCheckpoint::SIZE {
+        return Err(Error::unsupported("version bitmap does not fit in the checkpoint block"));
+    }
+    cp_block[F2fsCheckpoint::SIZE..F2fsCheckpoint::SIZE + version_bitmap.len()]
+        .copy_from_slice(version_bitmap);
     let crc = F2fsCheckpoint::checksum(&cp_block);
     let ofs = ck.checksum_offset as usize;
     cp_block[ofs..ofs + 4].copy_from_slice(&crc.to_le_bytes());

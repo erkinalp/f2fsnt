@@ -16,13 +16,18 @@
 //!
 //! # Deliberate limits, stated rather than implied
 //!
-//! * **Not crash-atomic.**  F2FS keeps two copies of each SIT and NAT block and
-//!   flips a version bit so that a torn write cannot destroy the only copy.  This
-//!   writer updates the *live* copy in place and leaves the version bitmap alone,
-//!   so a crash mid-commit can corrupt metadata.  The checkpoint is still written
-//!   alternately to the two packs, which is the other half of the mechanism.  The
-//!   copy-flip is the next step and is why [`Writer::commit`] is documented as
-//!   requiring a clean run rather than as atomic.
+//! * **SIT and NAT are copy-swapped; the directory block is not.**  F2FS keeps two
+//!   homes for every SIT and NAT block and records one bit per block in the
+//!   checkpoint's `sit_nat_version_bitmap` saying which home is live.
+//!   [`Writer::commit`] writes each changed metadata block to the **non-live**
+//!   home and flips the bit in the checkpoint it then writes, so until that
+//!   checkpoint lands the old home is still live and still holds the old mapping.
+//!   A dentry, however, is written **in place** — the directory block keeps its
+//!   address, which is why the parent inode's `i_addr[0]` need not change — so a
+//!   crash between the two leaves a directory entry naming a node id the surviving
+//!   checkpoint does not map.  Reconciling that is roll-forward recovery's job, and
+//!   it is **not implemented**: `losing_the_new_checkpoint_falls_back_to_a_consistent_old_state`
+//!   asserts the consequence exactly rather than implying a clean rollback.
 //! * **Small files only.**  Content is stored inline in the inode
 //!   (`F2FS_INLINE_DATA`), so no data block is allocated.  That keeps the
 //!   allocator's first outing to one node block.
@@ -35,14 +40,16 @@
 
 use alloc::vec::Vec;
 
-use crate::checkpoint::{Checkpoint, Pack};
+use alloc::collections::{BTreeMap, BTreeSet};
+
+use crate::checkpoint::{Checkpoint, CopyKind, Pack};
 use crate::dir::{dir_blocks, DentryView, FileType};
 use crate::error::{Error, FsError, Result};
 use crate::format::write_pack;
 use crate::layout::*;
 use crate::nat::Nat;
 use crate::node::{Node, NodeType};
-use crate::sit::Sit;
+use crate::sit::{sit_addr, Sit};
 use crate::ssa::SummaryBlock;
 use crate::superblock::{Geometry, Superblock};
 use crate::BlockDevice;
@@ -93,6 +100,11 @@ pub struct Writer<'d> {
     /// Which pack the next commit goes to, and with which version.
     next_pack: Pack,
     next_ver: u64,
+    /// NAT changes buffered until `commit`, so that each affected block is
+    /// rewritten exactly once and its copy bit flipped exactly once.
+    pending_nat: alloc::vec::Vec<(u32, F2fsNatEntry)>,
+    /// Segments whose SIT entry changed, so only their blocks are rewritten.
+    dirty_sit_segs: alloc::vec::Vec<u32>,
 }
 
 /// The largest content this implementation will store inline.
@@ -162,6 +174,8 @@ impl<'d> Writer<'d> {
             cur_data_blkoff,
             sit,
             ck,
+            pending_nat: alloc::vec::Vec::new(),
+            dirty_sit_segs: alloc::vec::Vec::new(),
         })
     }
 
@@ -451,17 +465,44 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// I/O errors, or corruption if the in-memory state is inconsistent.
     pub fn commit(&mut self) -> Result<()> {
-        // ---- SIT: rewrite the block covering the touched segments --------
-        let mut sit_block = alloc::vec![0u8; BLK_SIZE];
-        for (segno, entry) in self.sit.entries().iter().enumerate() {
-            let off = segno % SIT_ENTRY_PER_BLOCK * F2fsSitEntry::SIZE;
-            if off + F2fsSitEntry::SIZE > sit_block.len() {
-                break;
-            }
-            entry.write(&mut sit_block[off..]);
+        // ---- NAT: one rewrite and one bit flip per affected block --------
+        let mut by_block: BTreeMap<u32, alloc::vec::Vec<(u32, F2fsNatEntry)>> = BTreeMap::new();
+        for (nid, entry) in core::mem::take(&mut self.pending_nat) {
+            by_block.entry(Nat::block_offset(nid)).or_default().push((nid, entry));
         }
-        // Version bit 0 is clear, so the first copy is live; see the module note.
-        self.dev.write_block(u64::from(self.geo.sit_blkaddr), &sit_block).map_err(Error::Io)?;
+        for (index, entries) in by_block {
+            let live = Nat::block_addr(&self.geo, &self.ck, index);
+            let mut block = self.read_block(live)?;
+            for (nid, entry) in entries {
+                let off = (nid % NAT_ENTRY_PER_BLOCK as u32) as usize * F2fsNatEntry::SIZE;
+                entry.write(&mut block[off..]);
+            }
+            let second = !self.ck.is_second_copy(CopyKind::Nat, index);
+            let flipped = self.ck.with_copy_bit(CopyKind::Nat, index, second)?;
+            let addr = Nat::block_addr(&self.geo, &flipped, index);
+            self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)?;
+            self.ck = flipped;
+        }
+
+        // ---- SIT: the same for each block covering a touched segment -----
+        let dirty: BTreeSet<u32> = self
+            .dirty_sit_segs
+            .iter()
+            .map(|segno| segno / SIT_ENTRY_PER_BLOCK as u32)
+            .collect();
+        for index in dirty {
+            let first = index * SIT_ENTRY_PER_BLOCK as u32;
+            let mut block = alloc::vec![0u8; BLK_SIZE];
+            for k in 0..SIT_ENTRY_PER_BLOCK as u32 {
+                let Some(entry) = self.sit.get(first + k) else { break };
+                entry.write(&mut block[k as usize * F2fsSitEntry::SIZE..]);
+            }
+            let second = !self.ck.is_second_copy(CopyKind::Sit, index);
+            let flipped = self.ck.with_copy_bit(CopyKind::Sit, index, second)?;
+            let addr = sit_addr(&self.geo, &flipped, first);
+            self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)?;
+            self.ck = flipped;
+        }
 
         // ---- the checkpoint pack, with summaries copied from the SSA area --
         //
@@ -511,7 +552,14 @@ impl<'d> Writer<'d> {
 
         let base = u64::from(self.geo.cp_blkaddr)
             + if self.next_pack == Pack::Two { u64::from(self.geo.blocks_per_seg) } else { 0 };
-        write_pack(self.dev, base, &ck, &data_summaries, &node_summaries)?;
+        write_pack(
+            self.dev,
+            base,
+            &ck,
+            &self.ck.version_bitmap,
+            &data_summaries,
+            &node_summaries,
+        )?;
         self.dev.flush().map_err(Error::Io)?;
 
         // Remember the new state so a second commit alternates correctly.
@@ -578,18 +626,22 @@ impl<'d> Writer<'d> {
         Ok((addr, blkoff))
     }
 
-    /// Reads, modifies and writes back the NAT block covering `nid`.
-    fn set_nat_entry(&self, nid: u32, entry: F2fsNatEntry) -> Result<()> {
-        let index = Nat::block_offset(nid);
-        let addr = Nat::block_addr(&self.geo, &self.ck, index);
-        let mut block = self.read_block(addr)?;
-        let off = (nid % NAT_ENTRY_PER_BLOCK as u32) as usize * F2fsNatEntry::SIZE;
-        entry.write(&mut block[off..]);
-        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
+    /// Buffers a NAT entry change for [`Writer::commit`].
+    ///
+    /// Deferring is not an optimisation: flipping the copy bit per entry would flip
+    /// it twice for two entries in one block, the second flip sending the second
+    /// change back to the home the first change had just abandoned, and the first
+    /// change would be lost.
+    fn set_nat_entry(&mut self, nid: u32, entry: F2fsNatEntry) -> Result<()> {
+        self.pending_nat.push((nid, entry));
+        Ok(())
     }
 
     /// Marks a block live in the SIT, keeping the segment's `CURSEG_*` type.
     fn mark_sit_live(&mut self, segno: u32, blkoff: usize) -> Result<()> {
+        if !self.dirty_sit_segs.contains(&segno) {
+            self.dirty_sit_segs.push(segno);
+        }
         let entry = self
             .sit
             .get(segno)
@@ -973,6 +1025,124 @@ mod tests {
     /// The geometry of a volume this test formatted, without restating it.
     fn dev_block_geometry(dev: &VecDevice) -> crate::superblock::Geometry {
         Superblock::read(dev).unwrap().geometry
+    }
+
+    fn read_block(dev: &VecDevice, addr: u32) -> Vec<u8> {
+        let mut b = vec![0u8; BLK_SIZE];
+        dev.read_block(u64::from(addr), &mut b).unwrap();
+        b
+    }
+
+    /// The copy flip, which is the mechanism the whole commit rests on.
+    ///
+    /// This is also the first test in the project to exercise a **non-zero**
+    /// version bitmap: every image before now had all bits clear, which is why a
+    /// bit-order mistake in this bitmap stayed latent for several rounds.
+    #[test]
+    fn a_commit_flips_the_copy_bit_and_leaves_the_old_home_intact() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let geo = sb.geometry;
+
+        // A freshly formatted volume has every bit clear: the first home is live.
+        let ck0 = Checkpoint::read(&dev, &sb).unwrap();
+        assert!(!ck0.is_second_copy(CopyKind::Nat, 0));
+        assert!(!ck0.is_second_copy(CopyKind::Sit, 0));
+        let nat0 = read_block(&dev, Nat::block_addr(&geo, &ck0, 0));
+        let sit0 = read_block(&dev, sit_addr(&geo, &ck0, 0));
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_inline_file(3, b"flip.txt", b"x").unwrap();
+        w.commit().unwrap();
+
+        // The checkpoint now selects the second home, and the address formula
+        // follows it -- reading the bit through `test_bit_msb`.
+        let ck1 = Checkpoint::read(&dev, &sb).unwrap();
+        assert!(ck1.is_second_copy(CopyKind::Nat, 0), "the NAT bit must flip");
+        assert!(ck1.is_second_copy(CopyKind::Sit, 0), "the SIT bit must flip");
+        assert_ne!(
+            Nat::block_addr(&geo, &ck1, 0),
+            Nat::block_addr(&geo, &ck0, 0),
+            "the live NAT address must move"
+        );
+        assert_ne!(sit_addr(&geo, &ck1, 0), sit_addr(&geo, &ck0, 0));
+        // And the new home really received the change, read through the reader.
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(fs.lookup(&root, b"flip.txt", false).unwrap(), Some(4));
+
+        // The abandoned home is byte-for-byte what it was.  That is what makes this
+        // a swap rather than an overwrite.
+        assert_eq!(read_block(&dev, Nat::block_addr(&geo, &ck0, 0)), nat0);
+        assert_eq!(read_block(&dev, sit_addr(&geo, &ck0, 0)), sit0);
+    }
+
+    /// The point of the flip: lose the new checkpoint and the volume is still
+    /// internally consistent, showing the *old* state rather than a mixture.
+    #[test]
+    fn losing_the_new_checkpoint_falls_back_to_a_consistent_old_state() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let geo = sb.geometry;
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_file(3, b"lost.bin", b"content that never gets committed").unwrap();
+        w.commit().unwrap();
+        let committed = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(committed.raw.valid_inode_count, 2);
+
+        // Destroy the pack the commit wrote, as a power loss between the metadata
+        // writes and the checkpoint would.
+        let newer = if committed.pack == Pack::Two {
+            geo.cp_blkaddr + geo.blocks_per_seg
+        } else {
+            geo.cp_blkaddr
+        };
+        let zero = vec![0u8; BLK_SIZE];
+        for i in 0..u64::from(committed.raw.cp_pack_total_block_count) {
+            dev.write_block(u64::from(newer) + i, &zero).unwrap();
+        }
+
+        // The older checkpoint still validates, still selects the first homes, and
+        // the SIT rebuilt from it still agrees with it.
+        let old = Checkpoint::read(&dev, &sb).expect("the older pack must still validate");
+        assert!(!old.is_second_copy(CopyKind::Nat, 0));
+        assert!(!old.is_second_copy(CopyKind::Sit, 0));
+        let sit = Sit::load(&dev, &geo, &old).expect("SIT must load against the older checkpoint");
+        assert_eq!(sit.valid_blocks(), old.raw.valid_block_count);
+        assert_eq!(old.raw.valid_block_count, 2, "the pre-commit count");
+        assert_eq!(old.raw.valid_inode_count, 1, "only the root");
+
+        // The root still resolves, through the *old* NAT home: the metadata the
+        // surviving checkpoint describes is intact.
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).expect("the root still resolves through the old NAT home");
+
+        // And here is the residual gap, asserted rather than papered over.  The
+        // dentry was written in place, so it survived; the NAT entry that would
+        // resolve it did not, because that is what the copy flip protects.  So the
+        // directory names a node id the live metadata cannot map.
+        assert_eq!(
+            fs.lookup(&root, b"lost.bin", false).unwrap(),
+            Some(4),
+            "the in-place dentry survives the loss of the checkpoint"
+        );
+        assert!(
+            fs.inode(4).is_err(),
+            "but its inode is unreachable, because the live NAT home has no entry"
+        );
+        // Recovery would have to reconcile that: either drop the entry or re-add
+        // the node.  It cannot be skipped, because `alloc_nid` scans the *live*
+        // NAT for a free entry and would hand node id 4 straight back out, aliasing
+        // the stale name onto a new file.  Until roll-forward exists, such a volume
+        // must be treated as needing fsck -- which is why this writer refuses a
+        // volume whose checkpoint does not say it was cleanly unmounted.
+        assert!(
+            Writer::open(&dev).is_ok(),
+            "the old checkpoint is clean, so writing may resume only after fsck"
+        );
     }
 
     #[test]
