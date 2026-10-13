@@ -1535,19 +1535,37 @@ fn fsck_f2fs_accepts_a_volume_this_writer_unlinked_from() {
 /// block** (4096), and that block's SSA summary entry still names nid 3, so two
 /// blocks on the volume claim the same inode.
 ///
-/// FALSIFIED: clearing that stale summary entry inside `free_block` (zeroing the
-/// nid, version and ofs_in_node of the freed block's slot) does **not** fix this.
-/// It was tried and reverted, so it need not be tried again.
+/// FALSIFIED, twice, both tried and reverted:
 ///
-/// Next step: run fsck on `format + mkdir + commit` alone, with no second create,
-/// and read its **full** output rather than the filtered lines -- looking for a
-/// complaint that is not about inode 3, and for whether fsck mentions the freed
-/// block 4096 at all.  Two further candidates worth stating, since the inode bytes
-/// are excluded: the checkpoint's curseg state after a rewrite (`cur_node_blkoff`
-/// advanced past a block that was then freed, in the middle of the segment rather
-/// than at its tail), and the fact that the freed block is not at the end of the
-/// current segment, so the segment now has a hole that `fsck`'s "next block offset
-/// is free" reasoning may read differently.
+/// * clearing that stale summary entry inside `free_block` changes nothing;
+/// * not freeing the old block at all when it sits *below* the cursor of a current
+///   segment -- on the theory that a current segment's SIT cannot represent a hole
+///   before its cursor -- changes nothing either, and costs a leaked block.
+///
+/// AND THE FIRST COMPLAINT IS NOW KNOWN.  Running fsck on `format + mkdir +
+/// commit` alone (preserved here as `f2fs-mkdir-committed.img`) and reading its
+/// output **unfiltered** shows the very first line is not about the inode at all:
+///
+///     [ASSERT] (fsck_chk_data_blk:1869) --> summary data block is not valid. [0x3]
+///
+/// Every inode complaint -- i_addr[0] = 0, i_blocks 2 -> 1, i_links 3 -> 2, set
+/// inline_dots -- comes *after* that line and is downstream of it.  So the thing
+/// to fix is a **data block's summary**, not an inode field, and the earlier hunt
+/// through inode fields was aimed one step too late in the sequence.
+///
+/// `SIT valid block bitmap checking` also fails here and was `[Ok..]` in every
+/// round before mkdir, so two things are wrong at once.  `next block offset is
+/// free` passes, so the shape of the current segment is not it.
+///
+/// This is exactly the case I expected: filtering fsck's output to the lines that
+/// mention inode 3 hid the line that mattered.  Read it unfiltered first next time.
+///
+/// Next step: determine what `fsck_chk_data_blk` rejects for `[0x3]`.  Dump the
+/// segment-3 SSA block and the checkpoint pack's compacted data summary from
+/// `f2fs-mkdir-committed.img` and compare them against the same two structures in
+/// an image that passes (the create/unlink tests' images), looking for a
+/// difference in the *first two* entry slots -- mkdir is the first case with more
+/// than one live data block in the HOT_DATA segment.
 #[ignore = "fsck.f2fs reads the rewritten root inode as inline-dentry; see the comment above for the exact complaint and the next diagnostic step"]
 /// The write-direction oracle for `mkdir`, which is also the first test of
 /// **rewriting an inode**: a directory changes its parent's link count, and a node
@@ -1580,6 +1598,8 @@ fn fsck_f2fs_accepts_a_volume_this_writer_made_a_directory_in() {
         "the directory's node block and its own dentry block; the parent's rewrite nets zero"
     );
     w.commit().expect("commit");
+    // The minimal failing case, preserved so fsck's full output can be read on it.
+    std::fs::copy(&image, dir.join("f2fs-mkdir-committed.img")).expect("preserve");
 
     let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
     let inside = w.create_inline_file(sub, b"inside.txt", b"content\n").expect("create");
