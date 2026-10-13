@@ -378,6 +378,44 @@ pub const PIN_FILE: u8 = 0x40;
 pub const COMPRESS_RELEASED: u8 = 0x80;
 
 // ---------------------------------------------------------------------------
+// `i_flags` bits
+// ---------------------------------------------------------------------------
+//
+// F2FS reuses the uapi `FS_*_FL` values and maps its `F2FS_*_FL` names onto them
+// one-for-one in `f2fs_fileattr_get()` / `f2fs_fileattr_set()`
+// (`fs/f2fs/file.c`), so the numbers below are the stable
+// `include/uapi/linux/fs.h` ones rather than F2FS-private choices.
+
+/// `F2FS_COMPR_FL` (`FS_COMPR_FL`): the file is compressed.
+pub const F2FS_COMPR_FL: u32 = 0x0000_0004;
+/// `F2FS_SYNC_FL` (`FS_SYNC_FL`): synchronous writes.
+pub const F2FS_SYNC_FL: u32 = 0x0000_0008;
+/// `F2FS_IMMUTABLE_FL` (`FS_IMMUTABLE_FL`): the inode cannot be modified.
+pub const F2FS_IMMUTABLE_FL: u32 = 0x0000_0010;
+/// `F2FS_APPEND_FL` (`FS_APPEND_FL`): writes may only extend the file.
+pub const F2FS_APPEND_FL: u32 = 0x0000_0020;
+/// `F2FS_NODUMP_FL` (`FS_NODUMP_FL`): excluded from dumps.
+pub const F2FS_NODUMP_FL: u32 = 0x0000_0040;
+/// `F2FS_NOATIME_FL` (`FS_NOATIME_FL`): do not update `i_atime`.
+pub const F2FS_NOATIME_FL: u32 = 0x0000_0080;
+/// `F2FS_NOCOMP_FL` (`FS_NOCOMP_FL`): compression explicitly disabled.
+pub const F2FS_NOCOMP_FL: u32 = 0x0000_0400;
+/// `F2FS_ENCRYPT_FL` (`FS_ENCRYPT_FL`).
+pub const F2FS_ENCRYPT_FL: u32 = 0x0000_0800;
+/// `F2FS_INDEX_FL` (`FS_INDEX_FL`): hashed directory index.
+pub const F2FS_INDEX_FL: u32 = 0x0000_1000;
+/// `F2FS_DIRSYNC_FL` (`FS_DIRSYNC_FL`): synchronous directory updates.
+pub const F2FS_DIRSYNC_FL: u32 = 0x0001_0000;
+/// `F2FS_VERITY_FL` (`FS_VERITY_FL`).
+pub const F2FS_VERITY_FL: u32 = 0x0010_0000;
+/// `F2FS_INLINE_DATA_FL` (`FS_INLINE_DATA_FL`): content is in the inode.
+pub const F2FS_INLINE_DATA_FL: u32 = 0x1000_0000;
+/// `F2FS_PROJINHERIT_FL` (`FS_PROJINHERIT_FL`): project id is inherited.
+pub const F2FS_PROJINHERIT_FL: u32 = 0x2000_0000;
+/// `F2FS_CASEFOLD_FL` (`FS_CASEFOLD_FL`): the directory is casefolded.
+pub const F2FS_CASEFOLD_FL: u32 = 0x4000_0000;
+
+// ---------------------------------------------------------------------------
 // Directory geometry
 // ---------------------------------------------------------------------------
 

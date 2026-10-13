@@ -20,3 +20,10 @@ version = "0.1.0"
 dependencies = [
  "f2fs-core",
 ]
+
+[[package]]
+name = "f2fs-nt"
+version = "0.1.0"
+dependencies = [
+ "f2fs-core",
+]

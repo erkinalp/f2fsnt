@@ -53,6 +53,7 @@ pub mod pod;
 pub mod sit;
 pub mod ssa;
 pub mod superblock;
+pub mod vfs;
 pub mod xattr;
 
 pub use blockdev::BlockDevice;
@@ -69,6 +70,7 @@ pub use nt::{decode_name, encode_name, NameError, Purpose};
 pub use sit::Sit;
 pub use ssa::{SummaryBlock, summary_addr};
 pub use superblock::{Geometry, Superblock};
+pub use vfs::{nt_attributes, probe_volume, resolve_nt_path, volume_flags, ProbeOutcome};
 pub use xattr::{XattrEntry, XattrStream};
 
 /// The volume label F2FS stores, decoded from its UTF-16 storage.

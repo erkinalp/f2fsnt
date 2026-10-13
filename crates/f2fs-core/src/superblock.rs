@@ -184,7 +184,22 @@ impl Superblock {
             match Self::read_copy(dev, copy) {
                 Ok(sb) => return Ok(sb),
                 Err(Error::NoValidSuperblock) => {}
-                Err(e) => first_err = first_err.or(Some(e)),
+                Err(e) => {
+                    // A device too small to *hold* the second copy is not a
+                    // device fault, and reporting one would make a driver claim
+                    // hardware failure for a small partition.  A media error on
+                    // either copy is a real fault and is reported.
+                    let out_of_range = matches!(
+                        e,
+                        Error::Io(crate::error::IoError {
+                            kind: crate::error::IoErrorKind::OutOfRange,
+                            ..
+                        })
+                    );
+                    if !(out_of_range && copy > 0) {
+                        first_err = first_err.or(Some(e));
+                    }
+                }
             }
         }
         Err(first_err.unwrap_or(Error::NoValidSuperblock))

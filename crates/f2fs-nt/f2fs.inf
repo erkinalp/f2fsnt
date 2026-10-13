@@ -1,0 +1,41 @@
+; f2fs.inf -- installation for the F2FS filesystem driver (f2fs.sys).
+;
+; The service key mirrors ReactOS's own NTFS entry (boot/bootdata/hivesys.inf):
+;   Group = "File System", Type = 2 (SERVICE_FILE_SYSTEM_DRIVER), Start = 3.
+; ReactOS starts even NTFS on demand, because its bootloader reads the boot
+; volume itself; see docs/nt-integration.md.
+[Version]
+Signature   = "$Windows NT$"
+Class       = "FileSystem"
+ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2026,1.0.0.0
+CatalogFile = f2fs.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[DefaultInstall]
+CopyFiles = @f2fs.sys
+AddReg    = f2fs.AddReg
+
+[DefaultInstall.Services]
+AddService = f2fs,0x00000002,f2fs.Service
+
+[f2fs.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDesc%
+ServiceBinary  = %12%\f2fs.sys
+ServiceType    = 2                  ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START, as ReactOS uses for NTFS
+ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
+
+[f2fs.AddReg]
+; A volume is claimed by probing, not by boot-sector signature: F2FS puts its
+; magic at byte 1024, so fs_rec.sys cannot classify it.
+HKR,,FriendlyName,,%ServiceName%
+
+[Strings]
+ProviderName = "f2fsnt"
+ServiceName  = "F2FS Filesystem Driver"
+ServiceDesc  = "Provides access to F2FS volumes."

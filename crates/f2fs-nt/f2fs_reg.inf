@@ -1,0 +1,21 @@
+; f2fs_reg.inf -- default parameters for f2fs.sys.
+;
+; Configuration belongs in the registry rather than the mount path, because a
+; demand- or boot-start driver has no caller to pass options.  Every value here
+; is read by the driver at mount time; see docs/nt-integration.md for semantics.
+[Version]
+Signature = "$Windows NT$"
+
+[DefaultInstall]
+AddReg = f2fs.Parameters
+
+[f2fs.Parameters]
+HKR,"Parameters","CaseInsensitiveSearch",0x00010001,1
+HKR,"Parameters","DefaultSecurity",0x00000000,"D:P(A;OICI;GA;;;BA)(A;OICI;GR;;;WD)"
+HKR,"Parameters","SymlinkMode",0x00000000,"auto"
+HKR,"Parameters","MountReadOnly",0x00010001,0
+HKR,"Parameters","CheckpointSeconds",0x00010001,5
+HKR,"Parameters","Discard",0x00010001,0
+HKR,"Parameters","AclMapping",0x00000000,"posix"
+HKR,"Parameters","DosStreams",0x00000000,"xattr"
+HKR,"Parameters","DebugLevel",0x00010001,0

@@ -1,0 +1,33 @@
+[package]
+name = "f2fs-nt"
+description = "f2fs.sys — the F2FS filesystem driver for Windows NT and ReactOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "f2fs_nt"
+# A kernel driver is loaded as a PE image, which is the `cdylib` shape.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The whole point of `f2fs-core` being `no_std` + `alloc` with zero dependencies
+# is that a kernel driver can link it.  This crate is where that claim is tested.
+f2fs-core = { path = "../f2fs-core" }
+
+# Overrides the workspace lints on purpose: FFI to ntoskrnl cannot avoid
+# `unsafe`, and the workspace forbids it for the format parser, where it is
+# genuinely avoidable.  The exception is confined to this crate and every use
+# carries a SAFETY note.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+# Kernel entry points and NT structures are named after the specification.
+doc_markdown = "allow"
+module_name_repetitions = "allow"

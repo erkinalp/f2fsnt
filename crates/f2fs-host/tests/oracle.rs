@@ -1085,3 +1085,104 @@ fn every_name_survives_the_utf16_boundary() {
         "case-sensitive lookup must not find HELLO.TXT"
     );
 }
+
+/// Encodes a Rust string as NT UTF-16.
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// NT path resolution against a real tree.
+///
+/// Exercises the three things a driver's `IRP_MJ_CREATE` depends on: separator
+/// handling, `..` following the recorded parent (`i_pino`, which F2FS stores, so
+/// this also verifies that sload.f2fs populated it), and the case-insensitive
+/// search that NT callers assume.
+#[test]
+fn nt_paths_resolve_against_a_real_volume() {
+    let Some((image, _dump, fixture)) = ensure_image() else { return };
+    let dev = FileDevice::open_read_only(&image).expect("open image");
+    let fs = F2fs::mount(&dev).expect("mount");
+
+    // Every path in the fixture must resolve through its NT spelling.
+    let expected = walk_fixture(&fixture);
+    let mut checked = 0usize;
+    let mut dropped_by_oracle = Vec::new();
+    for path in expected.keys() {
+        // `sload.f2fs` does not carry special files, so the fixture's FIFO is on
+        // disk but absent from the volume.  Asserted rather than skipped
+        // silently, matching every_fixture_path_round_trips_byte_for_byte.
+        if path == "fifo" {
+            dropped_by_oracle.push(path.clone());
+            continue;
+        }
+        if path.contains(':') {
+            // Still reachable: the name border allows a literal colon, and the
+            // path splitter does not treat it as a stream separator.
+        }
+        let nt: Vec<u16> = format!("\\{}", path.replace('/', "\\"))
+            .encode_utf16()
+            .collect();
+        let resolved = f2fs_core::resolve_nt_path(&fs, &nt, false)
+            .unwrap_or_else(|e| panic!("resolving {path:?}: {e:?}"));
+        let direct = inode_at(&fs, path);
+        assert_eq!(resolved.ino, direct.ino, "path {path:?}");
+        checked += 1;
+    }
+    assert_eq!(dropped_by_oracle, vec!["fifo".to_string()]);
+    assert!(checked > 600, "only {checked} paths resolved");
+
+    // `..` follows the recorded parent, and repeated `..` at the root stays there.
+    let deep_mid = f2fs_core::resolve_nt_path(&fs, &utf16(r"\sub\deep\..\mid.txt"), false)
+        .expect("resolve through ..");
+    assert_eq!(deep_mid.ino, inode_at(&fs, "sub/mid.txt").ino);
+    let root = f2fs_core::resolve_nt_path(&fs, &utf16(r"\sub\..\..\..\.."), false).expect("resolve");
+    assert_eq!(root.ino, fs.root_ino());
+
+    // Mixed and doubled separators, and a trailing one.
+    for spelling in [r"\sub/deep\leaf.txt", r"\\sub\\deep\\leaf.txt", r"\sub\deep\leaf.txt\"] {
+        let got = f2fs_core::resolve_nt_path(&fs, &utf16(spelling), false)
+            .unwrap_or_else(|e| panic!("{spelling:?}: {e:?}"));
+        assert_eq!(got.ino, inode_at(&fs, "sub/deep/leaf.txt").ino, "{spelling:?}");
+    }
+
+    // Case-insensitive resolution of a whole path, which is the NT default.
+    let upper = utf16(r"\MANY\FILE0001");
+    let found = f2fs_core::resolve_nt_path(&fs, &upper, true).expect("ci resolve");
+    assert_eq!(found.ino, inode_at(&fs, "many/file0001").ino);
+    assert!(f2fs_core::resolve_nt_path(&fs, &upper, false).is_err(), "case-sensitive must miss");
+
+    // A directory that does not exist reports Missing, not a panic.
+    assert_eq!(
+        f2fs_core::resolve_nt_path(&fs, &utf16(r"\no\such\thing"), false).unwrap_err(),
+        f2fs_core::vfs::PathError::Missing
+    );
+}
+
+/// `probe_volume` against real images: ours, mkfs's, and the populated one.
+#[test]
+fn probing_real_images_gives_the_right_verdict() {
+    let Some((image, _dump, _fixture)) = ensure_image() else { return };
+    let dev = FileDevice::open_read_only(&image).expect("open image");
+    let outcome = f2fs_core::probe_volume(&dev);
+    assert!(outcome.is_mountable(), "{outcome:?}");
+    assert_eq!(outcome.nt_status_name(), "STATUS_SUCCESS");
+
+    // A volume this implementation formatted is mountable too.  Built in memory
+    // rather than as a file: sharing a path with the formatter test would race
+    // it, since `File::create` truncates before `set_len` sizes it.
+    {
+        let dev = f2fs_core::blockdev::VecDevice::zeroed(16384);
+        f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+        assert!(f2fs_core::probe_volume(&dev).is_mountable());
+    }
+
+    // A foreign volume of the same size is declined, not damaged.
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let foreign = dir.join("not-f2fs.img");
+    std::fs::write(&foreign, vec![0u8; 1 << 20]).expect("write");
+    let dev = FileDevice::open_read_only(&foreign).expect("open");
+    let outcome = f2fs_core::probe_volume(&dev);
+    assert_eq!(outcome, f2fs_core::ProbeOutcome::NotF2fs);
+    assert_eq!(outcome.nt_status_name(), "STATUS_UNRECOGNIZED_VOLUME");
+}
