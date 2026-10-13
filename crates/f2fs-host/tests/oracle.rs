@@ -1917,3 +1917,115 @@ fn fsck_f2fs_accepts_a_volume_this_writer_renamed_a_file_in() {
         assert!(line.contains(want), "{why}: {line}");
     }
 }
+
+/// The write-direction oracle for files that need a **direct node** and **more than
+/// one data segment**.
+///
+/// Both are new kinds of state for this writer, and both are things `fsck.f2fs`
+/// checks hard: opening a new current segment means stamping its `CURSEG_*` type
+/// (`check_sit_types`), moving the cursor, and decrementing `free_segment_count`
+/// (`free segment_count matched with CP`), while a direct node adds a node block
+/// whose NAT entry points at its *inode*, and whose nid every indirect block's
+/// summary must name.
+#[test]
+fn fsck_f2fs_accepts_a_volume_with_an_indirect_file_spanning_segments() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-indirect.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // 1200 blocks: the first 923 live in the inode's own addresses and the rest in a
+    // direct node, and 1200 blocks is more than two full 512-block segments.  Every
+    // block is tagged so a misplaced one cannot compare equal.
+    let mut content = Vec::new();
+    for b in 0..1200u64 {
+        let len = if b == 1199 { 900 } else { 4096 };
+        content.extend((0..len).map(|i| {
+            if i < 8 {
+                b as u8
+            } else {
+                ((b * 31 + i as u64 * 13) & 0xff) as u8
+            }
+        }));
+    }
+    assert_eq!(content.len(), 4096 * 1199 + 900);
+
+    let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+    let ino = w.create_file(3, b"spanning.bin", &content).expect("create");
+    w.commit().expect("commit");
+    dev.flush().expect("flush");
+    // Preserved *after* the commit: the SSA area is written as blocks land, but the
+    // SIT and the checkpoint only at commit, so a copy taken earlier is a different
+    // state and comparing against it measures nothing.
+    std::fs::copy(&image, dir.join("f2fs-indirect-fresh.img")).expect("preserve");
+    dev.flush().expect("flush");
+
+    let (blocks, nodes, inodes, free_segments) = {
+        let sb = f2fs_core::Superblock::read(&dev).expect("sb");
+        let ck = f2fs_core::checkpoint::Checkpoint::read(&dev, &sb).expect("cp");
+        (
+            ck.raw.valid_block_count,
+            ck.raw.valid_node_count,
+            ck.raw.valid_inode_count,
+            ck.raw.free_segment_count,
+        )
+    };
+    assert_eq!(blocks, 2 + 1 + 1200 + 1, "baseline, its node, 1200 data blocks, one direct node");
+    assert_eq!(nodes, 3, "the root's node, the file's node, the direct node");
+    assert_eq!(inodes, 2);
+    assert_eq!(free_segments, 16, "two data segments were closed and two opened");
+
+    // Our reader: every byte, through the inode's own addresses and the direct node.
+    let fs = F2fs::mount(&dev).expect("mount");
+    let inode = fs.inode(ino).expect("inode");
+    assert_eq!(inode.size(), content.len() as u64);
+    assert_ne!(inode.i.i_nid[0], 0, "the direct node is named in i_nid[0]");
+    assert_eq!(inode.i.i_addr[1199.min(922)], inode.i.i_addr[922]);
+    assert_eq!(fs.read_all(&inode).expect("read"), content);
+    // And the last block really is reached through the direct node, not a hole.
+    assert_ne!(fs.data_blkaddr(&inode, 1199).expect("addr"), 0);
+
+    // dump.f2fs, independently decoded.
+    if let Ok(out) = Command::new("dump.f2fs").arg("-i").arg(&ino.to_string()).arg(&image).output() {
+        let dtext = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(dtext.contains("i_nid[0]"), "dump should decode the inode:\n{dtext}");
+    }
+
+    // The oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after a 1200-block indirect file ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("[FIX]") || l.starts_with("Error:") || l.contains("[Not Ok"))
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+    for (needle, want, why) in [
+        ("valid_block_count matching with CP", "[0x4b4]", "1204 = 0x4b4 live blocks"),
+        ("valid_node_count matching with CP (nat lookup)", "[0x3]", "two inodes and a direct node"),
+        ("valid_inode_count matched with CP", "[0x2]", "root and the file"),
+        ("SIT valid block bitmap checking", "[Ok..]", "each opened segment's bitmap"),
+        ("free segment_count matched with CP", "[0x10]", "two segments taken"),
+        ("Unreachable nat entries", "[0x0]", "the direct node is reachable"),
+        ("next block offset is free", "[Ok..]", "the cursors moved to fresh segments"),
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("fsck.f2fs did not run its {needle} check:\n{text}"));
+        assert!(line.contains(want), "{why}: {line}");
+    }
+}

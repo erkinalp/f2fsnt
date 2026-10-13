@@ -50,3 +50,27 @@ comment.  The ones that matter:
   get_extra_isize, get_inline_xattr_addrs       fs/f2fs/f2fs.h
 
 Because those are GPL-2.0-only, this workspace is GPL-2.0-only.  See LICENSE.
+
+What that rules out, stated here so it is not rediscovered later
+---------------------------------------------------------------
+
+Because this is a port of GPL-2.0-only code it is GPL-2.0-only, and it therefore
+**cannot be combined with GPLv3 or LGPLv3 software**.  Concretely, the Greentea OS
+components (Tofita and Caramel) are LGPL-3.0, so this core must not be linked into
+them, and the direction does not matter: GPLv2-only and (L)GPLv3 are incompatible
+both ways.
+
+Nor is that fixable by editing the licence line.  A derivative work of GPL-2.0-only
+code cannot be relicensed to "GPL-2.0-or-later" or to GPLv3 without the permission
+of the original copyright holders, which this project does not have.  So an F2FS
+implementation intended for an LGPL-3.0 or GPLv3 host **cannot be a port of Linux's
+fs/f2fs**; it has to be written from the format's observable behaviour.
+
+What transfers regardless of licence is the *method and the measurements*.  The
+on-disk facts established here -- block layout, the two bit conventions, the SIT/NAT
+version bitmaps and the copy flip, the compacted-summary layout, the SSA version
+invariant, the dentry slot rules, the bucket-layout gaps that are legal, the inline
+placements -- were all verified against mkfs.f2fs, sload.f2fs, fsck.f2fs and
+dump.f2fs rather than read off an implementation, and `oracle/` regenerates that
+evidence from scratch.  Facts about a file format are not an implementation's
+expression; the code is.

@@ -152,6 +152,10 @@ pub struct Counters {
     pub valid_nodes: u32,
     /// `valid_inode_count`: live inodes.
     pub valid_inodes: u32,
+    /// `free_segment_count`: segments that are neither current nor hold a live
+    /// block.  A writer that opens a new current segment has to decrement it, or
+    /// `fsck.f2fs`'s `free segment_count matched with CP` disagrees.
+    pub free_segments: u32,
 }
 
 /// A writable volume.
@@ -175,6 +179,15 @@ pub struct Writer<'d> {
     /// NAT changes buffered until `commit`, so that each affected block is
     /// rewritten exactly once and its copy bit flipped exactly once.
     pending_nat: alloc::vec::Vec<(u32, F2fsNatEntry)>,
+    /// Node ids this session has handed out, whether or not their NAT entry has been
+    /// buffered yet.
+    ///
+    /// This is what stops a nid being issued twice.  The NAT scan alone is not
+    /// enough: a nid reserved for a *direct node* has no NAT entry until the node is
+    /// written, which happens after the data blocks, so scanning the NAT handed the
+    /// same id to the inode -- making the direct node's footer say `nid == ino`, i.e.
+    /// claim to be an inode, which the node-type check rejects.
+    allocated_nids: alloc::vec::Vec<u32>,
     /// Segments whose SIT entry changed, so only their blocks are rewritten.
     dirty_sit_segs: alloc::vec::Vec<u32>,
 }
@@ -238,6 +251,7 @@ impl<'d> Writer<'d> {
                 valid_blocks: ck.raw.valid_block_count,
                 valid_nodes: ck.raw.valid_node_count,
                 valid_inodes: ck.raw.valid_inode_count,
+                free_segments: ck.raw.free_segment_count,
             },
             next_free_nid: ck.raw.next_free_nid,
             cur_node_segno,
@@ -247,6 +261,7 @@ impl<'d> Writer<'d> {
             sit,
             ck,
             pending_nat: alloc::vec::Vec::new(),
+            allocated_nids: alloc::vec::Vec::new(),
             dirty_sit_segs: alloc::vec::Vec::new(),
         })
     }
@@ -304,6 +319,23 @@ impl<'d> Writer<'d> {
             return Err(Error::unsupported("block-backed content must be non-empty"));
         }
 
+        // How many addresses the inode itself can hold, and therefore where the
+        // indirect mapping starts.  Taken from a zeroed inode with the same inline
+        // flags as the one built below, so the boundary cannot drift away from it.
+        let mut probe = F2fsInode::read(&[0u8; NODE_BODY_SIZE]);
+        probe.i_inline = 0;
+        let direct = InodeLayout::new(&probe, self.geo.feature)?.addrs_per_inode() as u32;
+        let indirect = nblocks.saturating_sub(direct);
+        if indirect > DEF_ADDRS_PER_BLOCK as u32 {
+            return Err(Error::unsupported(
+                "file needs a second level of indirect nodes, which are not implemented",
+            ));
+        }
+        // The direct node's own id is reserved *before* the data blocks are written,
+        // because every indirect block's summary has to name it, and a summary
+        // cannot be rewritten after the fact without a second copy flip.
+        let dnode_nid = if indirect > 0 { Some(self.alloc_nid()?) } else { None };
+
         let nid = self.alloc_nid()?;
         let (node_addr, node_blkoff) = self.alloc_node_block()?;
 
@@ -316,12 +348,19 @@ impl<'d> Writer<'d> {
             let mut block = alloc::vec![0u8; BLK_SIZE];
             block[..end - start].copy_from_slice(&content[start..end]);
             self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)?;
-            // The summary names the node that holds the pointer *and* which of
-            // its addresses points here, which is what makes the block
-            // attributable to a file rather than merely occupied.
+            // The summary names the node that holds the pointer *and* which of its
+            // addresses points here, which is what makes the block attributable to a
+            // file rather than merely occupied.  For a block past the inode's own
+            // addresses that holder is the **direct node**, not the inode -- and the
+            // version `fsck.f2fs` compares against is that holder's NAT version, so
+            // getting the holder wrong invalidates the block.
             let segno = self.geo.segno_of(addr);
             self.mark_sit_live(segno, usize::from(blkoff))?;
-            self.write_ssa_entry(segno, usize::from(blkoff), nid, i as u16, SUM_TYPE_DATA)?;
+            let (holder, ofs) = match dnode_nid {
+                Some(d) if i >= direct => (d, (i - direct) as u16),
+                _ => (nid, i as u16),
+            };
+            self.write_ssa_entry(segno, usize::from(blkoff), holder, ofs, SUM_TYPE_DATA)?;
             addrs.push(addr);
         }
 
@@ -336,23 +375,23 @@ impl<'d> Writer<'d> {
         inode.i_gid = 0;
         inode.i_links = 1;
         inode.i_size = content.len() as u64;
-        // Its own node block plus one per data block, matching what the reference
-        // shows for a one-block directory.
-        inode.i_blocks = u64::from(nblocks) + 1;
+        // Its own node block plus one per data block, *plus the direct node* when the
+        // file reaches past the inode's own addresses: `fsck.f2fs` recomputes the
+        // count from the tree and reports "has i_blocks: N, but has M blocks".
+        inode.i_blocks =
+            u64::from(nblocks) + 1 + u64::from(dnode_nid.is_some());
         inode.i_atime = CREATE_TIMESTAMP;
         inode.i_ctime = CREATE_TIMESTAMP;
         inode.i_mtime = CREATE_TIMESTAMP;
         inode.i_pino = parent_ino;
         inode.i_namelen = name.len() as u32;
         inode.i_name[..name.len()].copy_from_slice(name);
-        let layout = InodeLayout::new(&inode, self.geo.feature)?;
-        let direct = layout.addrs_per_inode() as u32;
-        if nblocks > direct {
-            return Err(Error::unsupported(
-                "file needs an indirect node block, which is not implemented",
-            ));
+        // ---- the direct node, when the file reaches past those addresses -----
+        if let Some(dnode) = dnode_nid {
+            self.write_dnode(dnode, nid, &addrs[direct as usize..])?;
+            inode.i_nid[0] = dnode;
         }
-        for (i, addr) in addrs.iter().enumerate() {
+        for (i, addr) in addrs.iter().take(direct as usize).enumerate() {
             inode.i_addr[i] = *addr;
         }
         let mut body = alloc::vec![0u8; NODE_BODY_SIZE];
@@ -416,15 +455,82 @@ impl<'d> Writer<'d> {
             .map_err(Error::Io)
     }
 
-    /// Appends to the HOT_DATA current segment.
+    /// Appends to the HOT_DATA current segment, opening a new one when it is full.
     fn alloc_data_block(&mut self) -> Result<(u32, u16)> {
+        self.ensure_room(false)?;
         let blkoff = self.cur_data_blkoff[0];
-        if u32::from(blkoff) >= self.geo.blocks_per_seg {
-            return Err(Error::unsupported("the current data segment is full"));
-        }
         let addr = self.geo.main_block(self.cur_data_segno[0], u32::from(blkoff));
         self.cur_data_blkoff[0] = blkoff + 1;
         Ok((addr, blkoff))
+    }
+
+    /// Makes the HOT cursor have room, closing its segment and opening a fresh one
+    /// when it is full.
+    ///
+    /// A segment holds `blocks_per_seg` blocks, so without this a writer stops at
+    /// one segment's worth: 2 MiB of data, or 512 inodes' worth of node blocks.  The
+    /// old code returned `Unsupported` there, which made the limit look like an
+    /// unimplemented feature rather than an exhausted one.
+    ///
+    /// Opening a segment means finding one that is neither current nor holds a live
+    /// block, giving it the `CURSEG_*` type of the cursor taking it -- the type field
+    /// is what `fsck.f2fs` couples to the segment's summary -- moving the cursor, and
+    /// decrementing the free-segment count.
+    fn ensure_room(&mut self, node: bool) -> Result<()> {
+        let blkoff = if node {
+            self.cur_node_blkoff[0]
+        } else {
+            self.cur_data_blkoff[0]
+        };
+        if u32::from(blkoff) < self.geo.blocks_per_seg {
+            return Ok(());
+        }
+        let busy: alloc::vec::Vec<u32> = self
+            .cur_node_segno
+            .iter()
+            .chain(self.cur_data_segno.iter())
+            .copied()
+            .collect();
+        let mut found = None;
+        for candidate in 0..self.geo.segment_count_main {
+            if busy.contains(&candidate) {
+                continue;
+            }
+            let entry = self
+                .sit
+                .get(candidate)
+                .copied()
+                .ok_or(Error::Corrupt(FsError::InconsistentSit))?;
+            if entry.valid_blocks() == 0 {
+                found = Some((candidate, entry));
+                break;
+            }
+        }
+        let (next, entry) = found.ok_or(Error::NoSpace)?;
+        // `CURSEG_HOT_DATA` is 0 and `CURSEG_HOT_NODE` is `NR_CURSEG_DATA_TYPE`.
+        let kind = if node { NR_CURSEG_DATA_TYPE as u16 } else { 0 };
+        self.sit.replace(
+            next,
+            F2fsSitEntry {
+                vblocks: (kind << SIT_VBLOCKS_SHIFT) | entry.valid_blocks(),
+                valid_map: entry.valid_map,
+                mtime: entry.mtime,
+            },
+        )?;
+        if !self.dirty_sit_segs.contains(&next) {
+            self.dirty_sit_segs.push(next);
+        }
+        // The closed segment is not free (it holds what was just written) and the one
+        // taken stops being free, so the count drops by one.
+        self.counters.free_segments = self.counters.free_segments.saturating_sub(1);
+        if node {
+            self.cur_node_segno[0] = next;
+            self.cur_node_blkoff[0] = 0;
+        } else {
+            self.cur_data_segno[0] = next;
+            self.cur_data_blkoff[0] = 0;
+        }
+        Ok(())
     }
 
     /// Creates a regular file holding `content` inline in `parent_ino`.
@@ -590,6 +696,51 @@ impl<'d> Writer<'d> {
         Ok(nid)
     }
 
+    /// Writes a direct node block, and returns its block address.
+    ///
+    /// A direct node is a `f2fs_node` whose entire body is little-endian block
+    /// addresses -- `DEF_ADDRS_PER_BLOCK` of them, which is exactly `NODE_BODY_SIZE
+    /// / 4`.  Its NAT entry names the *inode it belongs to* rather than itself,
+    /// which is how a direct node is tied to its file.
+    ///
+    /// The caller passes the nid in because it has to be known *before* the data
+    /// blocks are written: their summaries name this node as their holder.
+    fn write_dnode(&mut self, nid: u32, owner_ino: u32, addrs: &[u32]) -> Result<u32> {
+        if addrs.len() > DEF_ADDRS_PER_BLOCK {
+            return Err(Error::unsupported(
+                "a direct node block cannot hold that many addresses",
+            ));
+        }
+        let (addr, blkoff) = self.alloc_node_block()?;
+        let mut body = alloc::vec![0u8; NODE_BODY_SIZE];
+        for (i, a) in addrs.iter().enumerate() {
+            body[i * 4..i * 4 + 4].copy_from_slice(&a.to_le_bytes());
+        }
+        self.write_node_block(addr, &body, nid, owner_ino)?;
+        self.counters.valid_blocks += 1;
+        self.counters.valid_nodes += 1;
+        let segno = self.geo.segno_of(addr);
+        self.mark_sit_live(segno, usize::from(blkoff))?;
+        self.write_ssa_entry(segno, usize::from(blkoff), nid, 0, SUM_TYPE_NODE)?;
+        self.set_nat_entry(
+            nid,
+            F2fsNatEntry { version: 0, ino: owner_ino, block_addr: addr },
+        )?;
+        Ok(addr)
+    }
+
+    /// The block addresses a direct node holds.
+    fn read_dnode_blocks(&self, addr: u32) -> Result<alloc::vec::Vec<u32>> {
+        let block = self.read_block(addr)?;
+        let mut out = alloc::vec::Vec::with_capacity(DEF_ADDRS_PER_BLOCK);
+        for i in 0..DEF_ADDRS_PER_BLOCK {
+            let mut raw = [0u8; 4];
+            raw.copy_from_slice(&block[i * 4..i * 4 + 4]);
+            out.push(u32::from_le_bytes(raw));
+        }
+        Ok(out)
+    }
+
     /// Rewrites an inode's node block.
     ///
     /// A node block cannot be modified where it lies.  The new content goes to a
@@ -626,12 +777,12 @@ impl<'d> Writer<'d> {
         if !inode.has_inline_data() {
             let blocks = inode.i_size.div_ceil(BLK_SIZE as u64);
             let direct = InodeLayout::new(inode, self.geo.feature)?.addrs_per_inode() as u64;
-            if blocks > direct {
-                return Err(Error::unsupported(
-                    "cannot version the data summaries of an inode with an indirect node",
-                ));
-            }
-            for i in 0..blocks {
+            // Only the blocks the *inode itself* points at carry the inode's NAT
+            // version.  A block reached through a direct node carries that node's
+            // version instead, so rewriting the inode must leave those alone -- and
+            // must not refuse either, which it did while indirect nodes were
+            // unimplemented.
+            for i in 0..blocks.min(direct) {
                 let daddr = inode.i_addr[i as usize];
                 if daddr != NULL_ADDR && daddr != 0 {
                     self.set_ssa_version(daddr, new_version)?;
@@ -709,7 +860,8 @@ impl<'d> Writer<'d> {
         let direct = InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
         if old_blocks > direct {
             return Err(Error::unsupported(
-                "truncating a file that needs an indirect node block",
+                "truncating across a direct node: shrinking into one has to rewrite \
+                 the node and carry the version of every block it still holds",
             ));
         }
 
@@ -934,20 +1086,45 @@ impl<'d> Writer<'d> {
     fn free_inode(&mut self, ino: u32, inode: &crate::fs::Inode) -> Result<()> {
         // An inline file has no data blocks: its content lives in the node block,
         // which is freed below.
+        // Deeper indirect nodes would have to be walked level by level, and
+        // misreading a node id as a block address would free the wrong thing, so
+        // refuse rather than guess.
+        if inode.i.i_nid[1..].iter().any(|n| *n != 0) {
+            return Err(Error::unsupported(
+                "cannot release a file whose indirect nodes go deeper than one level",
+            ));
+        }
         if !inode.i.has_inline_data() {
             let nblocks = inode.size().div_ceil(BLK_SIZE as u64);
             let direct =
                 InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
-            if nblocks > direct {
-                return Err(Error::unsupported(
-                    "cannot release a file that needs an indirect node block",
-                ));
-            }
-            for i in 0..nblocks {
+            for i in 0..nblocks.min(direct) {
                 let addr = inode.i.i_addr[i as usize];
                 if addr != NULL_ADDR && addr != 0 {
                     self.free_block(addr)?;
                 }
+            }
+            // Blocks past the inode's own addresses live in a direct node; without
+            // this, unlinking a large file leaks its entire tail -- and leaves the
+            // node itself allocated.
+            let dnode_nid = inode.i.i_nid[0];
+            if dnode_nid != 0 && dnode_nid != NULL_ADDR {
+                let nat = Nat::empty();
+                let de = nat.entry(self.dev, &self.geo, &self.ck, dnode_nid)?;
+                if de.block_addr != NULL_ADDR && de.block_addr != 0 {
+                    let held = self.read_dnode_blocks(de.block_addr)?;
+                    for b in held {
+                        if b != NULL_ADDR && b != 0 {
+                            self.free_block(b)?;
+                        }
+                    }
+                    self.free_block(de.block_addr)?;
+                }
+                self.set_nat_entry(
+                    dnode_nid,
+                    F2fsNatEntry { version: de.version.wrapping_add(1), ino: 0, block_addr: 0 },
+                )?;
+                self.counters.valid_nodes = self.counters.valid_nodes.saturating_sub(1);
             }
         }
         let nat = Nat::empty();
@@ -969,9 +1146,23 @@ impl<'d> Writer<'d> {
     /// Frees one block: clears its SIT bit and decrements the checkpoint count.
     fn free_block(&mut self, addr: u32) -> Result<()> {
         let segno = self.geo.segno_of(addr);
-        let blkoff = bpos_of(self.geo.blocks_per_seg, addr) as usize;
+        let blkoff = self.geo.blkoff_of(addr) as usize;
         if self.mark_sit_dead(segno, blkoff)? {
             self.counters.valid_blocks = self.counters.valid_blocks.saturating_sub(1);
+            // Emptying a segment that is not current makes it free, and the checkpoint
+            // has to say so: `fsck.f2fs` recomputes the count as "not current and
+            // holds no live block", so a writer that freed a whole segment without
+            // counting it fails `free segment_count matched with CP`.
+            let empty = self
+                .sit
+                .get(segno)
+                .map(|e| e.valid_blocks() == 0)
+                .unwrap_or(false);
+            let current = self.cur_node_segno.contains(&segno)
+                || self.cur_data_segno.contains(&segno);
+            if empty && !current {
+                self.counters.free_segments = self.counters.free_segments.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -1091,7 +1282,14 @@ impl<'d> Writer<'d> {
         ck.valid_block_count = self.counters.valid_blocks;
         ck.valid_node_count = self.counters.valid_nodes;
         ck.valid_inode_count = self.counters.valid_inodes;
+        ck.free_segment_count = self.counters.free_segments;
         ck.next_free_nid = self.next_free_nid;
+        // The *segments* as well as the offsets.  A cursor that has moved to a new
+        // segment left the checkpoint naming the old one, and fsck.f2fs then treated
+        // that old segment as current, compared its summaries against the pack's
+        // entries for the new one, and reported `Next block offset is not free`.
+        ck.cur_node_segno[..3].copy_from_slice(&self.cur_node_segno);
+        ck.cur_data_segno[..3].copy_from_slice(&self.cur_data_segno);
         ck.cur_node_blkoff[..3].copy_from_slice(&self.cur_node_blkoff);
         ck.cur_data_blkoff[..3].copy_from_slice(&self.cur_data_blkoff);
 
@@ -1155,16 +1353,17 @@ impl<'d> Writer<'d> {
         // which turns every unlink into a permanent leak of the id space.
         let start = F2FS_RESERVED_NODE_NUM + 1;
         for nid in start..self.geo.max_nid {
-            // A nid buffered for this commit is already taken: its NAT entry is
-            // only written at commit, so the on-disk entry still reads as free and
-            // two creates in one session would otherwise be handed the same id,
-            // aliasing both names onto a single inode.
-            if self.pending_nat.iter().any(|(buffered, _)| *buffered == nid) {
+            // A nid this session has already issued is taken, whether or not its
+            // NAT entry has been written yet: the on-disk entry still reads as free
+            // until `commit`, so two allocations in one session would otherwise be
+            // handed the same id and alias onto one inode.
+            if self.allocated_nids.contains(&nid) {
                 continue;
             }
             let e = fs_nat.entry(self.dev, &self.geo, &self.ck, nid)?;
             if e.block_addr == NULL_ADDR {
                 self.next_free_nid = nid + 1;
+                self.allocated_nids.push(nid);
                 return Ok(nid);
             }
         }
@@ -1173,10 +1372,8 @@ impl<'d> Writer<'d> {
 
     /// Appends to the HOT_NODE current segment.
     fn alloc_node_block(&mut self) -> Result<(u32, u16)> {
+        self.ensure_room(true)?;
         let blkoff = self.cur_node_blkoff[0];
-        if u32::from(blkoff) >= self.geo.blocks_per_seg {
-            return Err(Error::unsupported("the current node segment is full"));
-        }
         let addr = self.geo.main_block(self.cur_node_segno[0], u32::from(blkoff));
         self.cur_node_blkoff[0] = blkoff + 1;
         Ok((addr, blkoff))
@@ -1259,14 +1456,6 @@ impl<'d> Writer<'d> {
         SummaryFooter { entry_type: kind, check_sum: 0 }.write(&mut block[SUM_FOOTER_OFF..]);
         self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
     }
-}
-
-/// The block offset of `addr` inside its segment.
-///
-/// `Geometry` has no accessor for this, and the value is needed wherever a block
-/// address has to be turned back into a SIT bit position.
-fn bpos_of(blocks_per_seg: u32, addr: u32) -> u32 {
-    addr % blocks_per_seg
 }
 
 /// The first index where `slots` consecutive dentry slots are free.
@@ -1589,25 +1778,152 @@ mod tests {
         assert_eq!(fs.read_all(&o).unwrap(), vec![0xCD; cap + 1]);
     }
 
+    /// The writer used to stop at one data segment -- 2 MiB -- and that limit hid the
+    /// indirect-node one behind it, because a file large enough to need a direct node
+    /// is also too large for a single segment.  This is the first test that gets past
+    /// both.
     #[test]
-    fn a_file_needing_an_indirect_node_is_refused() {
+    fn a_file_larger_than_one_data_segment_spans_segments() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let baseline = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        // More than one segment (512 blocks), still inside the inode's own addresses.
+        let content = distinguishable(600, 123);
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"big600.bin", &content).unwrap();
+        w.commit().unwrap();
+
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_block_count, baseline + 1 + 600);
+        assert_eq!(
+            after.raw.free_segment_count,
+            18 - 1,
+            "one segment was closed and another opened"
+        );
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), after.raw.valid_block_count);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(fs.read_all(&inode).unwrap(), content, "content across two segments");
+        assert_eq!(inode.i.i_nid[0], 0, "no direct node was needed");
+    }
+
+    /// Past `addrs_per_inode` the addresses move into a direct node, whose NAT entry
+    /// names the *inode* -- and whose nid every indirect block's summary must name,
+    /// because that is the node holding the pointer.
+    #[test]
+    fn a_file_past_the_inodes_own_addresses_uses_a_direct_node() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let geo = sb.geometry;
+        let baseline = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        let content = distinguishable(1200, 77);
+
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"big1200.bin", &content).unwrap();
+        w.commit().unwrap();
+
+        let ck = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(
+            ck.raw.valid_block_count,
+            baseline + 1 + 1200 + 1,
+            "its node block, 1200 data blocks and one direct node"
+        );
+        let sit = Sit::load(&dev, &geo, &ck).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), ck.raw.valid_block_count);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(fs.read_all(&inode).unwrap(), content);
+        let dnode_nid = inode.i.i_nid[0];
+        assert_ne!(dnode_nid, 0, "a direct node is named in i_nid[0]");
+
+        let nat = Nat::empty();
+        let de = nat.entry(&dev, &geo, &ck, dnode_nid).unwrap();
+        assert_eq!(de.ino, ino, "a direct node belongs to its inode, not to itself");
+
+        // The holder rule, checked on both sides of the boundary: a block in the
+        // inode's own addresses names the inode, and one in the direct node names the
+        // direct node with the index *within it*.
+        let direct = inode.addrs_per_inode() as u32;
+        for i in [0u32, direct - 1, direct, direct + 1, 1199] {
+            let addr = fs.data_blkaddr(&inode, u64::from(i)).unwrap();
+            let saddr = crate::ssa::summary_addr(&geo, geo.segno_of(addr)).unwrap();
+            let mut b = vec![0u8; BLK_SIZE];
+            dev.read_block(u64::from(saddr), &mut b).unwrap();
+            let e = SummaryBlock::new(&b)
+                .unwrap()
+                .entry((addr % geo.blocks_per_seg) as usize)
+                .unwrap();
+            if i < direct {
+                assert_eq!(e.nid, ino, "block {i} is held by the inode");
+                assert_eq!(e.ofs_in_node, i as u16);
+            } else {
+                assert_eq!(e.nid, dnode_nid, "block {i} is held by the direct node");
+                assert_eq!(e.ofs_in_node, (i - direct) as u16);
+            }
+        }
+    }
+
+    /// Unlinking such a file has to release the direct node and everything it holds,
+    /// or the whole tail leaks -- and the accounting must unwind exactly.
+    #[test]
+    fn unlinking_a_file_with_a_direct_node_gives_everything_back() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let before = Checkpoint::read(&dev, &sb).unwrap().raw;
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_file(3, b"gone.bin", &distinguishable(1200, 9)).unwrap();
+        w.commit().unwrap();
+        let grown = Checkpoint::read(&dev, &sb).unwrap().raw;
+        assert_eq!(grown.valid_block_count, before.valid_block_count + 1 + 1200 + 1);
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.unlink(3, b"gone.bin").unwrap();
+        w.commit().unwrap();
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(
+            after.raw.valid_block_count, before.valid_block_count,
+            "every block came back"
+        );
+        assert_eq!(after.raw.valid_inode_count, before.valid_inode_count);
+        assert_eq!(after.raw.valid_node_count, before.valid_node_count);
+        assert_eq!(
+            after.raw.free_segment_count, before.free_segment_count,
+            "the closed segments became free again"
+        );
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), after.raw.valid_block_count);
+        let fs = F2fs::mount(&dev).unwrap();
+        assert!(fs.lookup(&fs.inode(3).unwrap(), b"gone.bin", false).unwrap().is_none());
+    }
+
+    /// A second level of indirect nodes is the boundary this writer still refuses --
+    /// and it refuses rather than truncating the file silently.
+    #[test]
+    fn a_file_needing_a_second_level_of_indirect_nodes_is_refused() {
         let dev = VecDevice::zeroed(16384);
         format(&dev, &FormatOptions::default()).unwrap();
         let mut w = Writer::open(&dev).unwrap();
         let direct = InodeLayout::new(&F2fsInode::read(&[0u8; NODE_BODY_SIZE]), 0)
             .unwrap()
             .addrs_per_inode() as usize;
-        // One byte past what the direct addresses can hold.
-        let content = vec![0u8; (direct + 1) * BLK_SIZE];
+        // `addrs_per_inode + DEF_ADDRS_PER_BLOCK` is the last block a single direct
+        // node can reach; one more needs a node of node ids.
+        let most = direct + DEF_ADDRS_PER_BLOCK;
+        let content = vec![0u8; (most + 1) * BLK_SIZE];
         assert!(matches!(
-            w.create_file(3, b"huge.bin", &content),
+            w.create_file(3, b"too-big.bin", &content),
             Err(Error::Unsupported { .. })
         ));
-    }
-
-    /// The geometry of a volume this test formatted, without restating it.
-    fn dev_block_geometry(dev: &VecDevice) -> crate::superblock::Geometry {
-        Superblock::read(dev).unwrap().geometry
+        // And the last reachable size is accepted, so the boundary is exactly there.
+        let ok = vec![0u8; most * BLK_SIZE];
+        assert!(w.create_file(3, b"at-limit.bin", &ok).is_ok());
     }
 
     fn read_block(dev: &VecDevice, addr: u32) -> Vec<u8> {
@@ -2408,6 +2724,11 @@ mod tests {
         assert!(w.rename(3, b"one.txt", b"one.txt").is_ok());
         // And the dot entries are not renamable into existence.
         assert!(w.rename(3, b"absent", b"..").is_err());
+    }
+
+    /// The geometry of a volume this test formatted, without restating it.
+    fn dev_block_geometry(dev: &VecDevice) -> crate::superblock::Geometry {
+        Superblock::read(dev).unwrap().geometry
     }
 
     #[test]
