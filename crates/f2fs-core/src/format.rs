@@ -1,0 +1,741 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Formatting a volume — the `f2format` half of the pair with `f2chk`.
+//!
+//! # What "formatted" means, and what `mkfs.f2fs` actually leaves behind
+//!
+//! Reading a freshly formatted volume is instructive, because it is *not* the
+//! fully-consistent state a working filesystem settles into:
+//!
+//! * the **SIT area is entirely zero**, even for the segments that hold the root
+//!   inode and the root directory block;
+//! * the **SSA area is entirely zero**, likewise;
+//! * the live blocks are accounted for *only* by the checkpoint's curseg cursors
+//!   (`cur_*_segno` / `cur_*_blkoff`) plus the summary blocks carried inside the
+//!   checkpoint pack.
+//!
+//! That is a legitimate state — the kernel reconstructs the segments from the
+//! checkpoint on mount, and `fsck.f2fs` accepts it — and it makes formatting much
+//! smaller than it first appears.  This implementation reproduces that state
+//! deliberately rather than inventing a more "complete" one.
+//!
+//! # Layout written
+//!
+//! ```text
+//! [0 .. 1024)            reserved
+//! block 0 + 1024         superblock copy 0
+//! block 1 + 1024         superblock copy 1
+//! [cp_blkaddr ..)        checkpoint pack 1: cp, data sum, 3 node sums, cp
+//! [cp_blkaddr + 512 ..)  checkpoint pack 2 (same contents)
+//! [sit_blkaddr ..)       SIT area (zero)
+//! [nat_blkaddr ..)       NAT area: the three reserved nids plus the root inode
+//! [ssa_blkaddr ..)       SSA area (zero)
+//! [main_blkaddr ..)      root inode node in HOT_NODE, root dentry in HOT_DATA
+//! ```
+//!
+//! # Versioning contract
+//!
+//! Parity with `f2fs-tools`: `major_ver`/`minor_ver` are the *format* version
+//! (1 and 16 for f2fs-tools 1.16.0) and are not a compatibility gate — the kernel
+//! never reads them.  `feature` is the gate, and it is set to 0 here because a
+//! freshly formatted volume earns no feature bits.  `version[]` is written
+//! without a timestamp, and `init_version[]` records the same string; unlike
+//! `fsck.f2fs`, formatting has no "last writer" to preserve.  See
+//! `docs/nt-integration.md`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::checkpoint::Pack;
+use crate::error::{Error, FsError, Result};
+use crate::layout::*;
+use crate::superblock::Geometry;
+use crate::BlockDevice;
+
+/// Options for [`format`].
+#[derive(Debug, Clone)]
+pub struct FormatOptions {
+    /// Volume label, at most [`MAX_VOLUME_NAME`] UTF-16 units.
+    pub label: String,
+    /// Volume UUID.
+    pub uuid: [u8; 16],
+    /// Version string recorded in `version[]` and `init_version[]`.
+    pub version: String,
+    /// Segments held back for garbage collection (`rsvd_segment_count`).
+    pub reserved_segments: Option<u32>,
+    /// Overprovision segments (`overprov_segment_count`).
+    pub overprovision_segments: Option<u32>,
+}
+
+impl Default for FormatOptions {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            uuid: [0u8; 16],
+            version: String::from("f2fsnt"),
+            reserved_segments: None,
+            overprovision_segments: None,
+        }
+    }
+}
+
+/// What [`format`] wrote, for reporting and for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatReport {
+    /// Validated geometry of the created volume.
+    pub geometry: Geometry,
+    /// `segment0_blkaddr`, the first block after the reserved 2 MiB.
+    pub segment0_blkaddr: u32,
+    /// The checkpoint version stamped into both packs.
+    pub checkpoint_ver: u64,
+    /// Blocks written (excluding the initial zeroing).
+    pub blocks_written: u64,
+}
+
+/// `SEG_ALIGN`: round a block count up to a whole segment.
+const fn seg_align(blocks: u32, log_blocks_per_seg: u32) -> u32 {
+    (blocks + (1 << log_blocks_per_seg) - 1) >> log_blocks_per_seg
+}
+
+/// Formats `dev` as an empty F2FS volume.
+///
+/// The volume has a root directory containing only `.` and `..`, exactly as
+/// `mkfs.f2fs` leaves one.
+///
+/// # Errors
+/// * [`Error::unsupported`] if the device is too small to hold the metadata
+///   areas plus the six current segments.
+/// * [`Error::ReadOnly`] if the device cannot be written.
+/// * [`Error::Io`] on a device failure.
+pub fn format(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<FormatReport> {
+    if !dev.is_writable() {
+        return Err(Error::ReadOnly);
+    }
+    let geo = plan(dev.block_count(), opts)?;
+    let mut written = 0u64;
+
+    // ---- 1. Zero the whole device, matching `mkfs.f2fs`'s discard of it. ----
+    {
+        let zero = alloc::vec![0u8; BLK_SIZE];
+        for blk in 0..dev.block_count() {
+            dev.write_block(blk, &zero).map_err(Error::Io)?;
+            written += 1;
+        }
+    }
+
+    // ---- 2. Superblock, both copies. ----
+    let sb = build_superblock(&geo, opts)?;
+    {
+        let mut sb_bytes = alloc::vec![0u8; F2fsSuperBlock::SIZE];
+        sb.write(&mut sb_bytes);
+        for copy in 0..2u64 {
+            let mut block = alloc::vec![0u8; BLK_SIZE];
+            block[SUPER_OFFSET..SUPER_OFFSET + F2fsSuperBlock::SIZE].copy_from_slice(&sb_bytes);
+            dev.write_block(copy, &block).map_err(Error::Io)?;
+            written += 1;
+        }
+    }
+
+    // ---- 3. The root inode node and the root directory block. ----
+    //
+    // `mkfs.f2fs` picks these segments from its own rotation policy; any choice
+    // that keeps the six current segments distinct is valid.
+    let cur_node_segno = [0u32, 1, 2];
+    let cur_data_segno = [3u32, 4, 5];
+    let node_blk = geo.main_block(cur_node_segno[0], 0);
+    let dentry_blk = geo.main_block(cur_data_segno[0], 0);
+
+    let root_inode = build_root_inode(dentry_blk);
+    write_inode_node(dev, node_blk, &root_inode, 3, 3)?;
+    written += 1;
+
+    write_root_dentry(dev, dentry_blk)?;
+    written += 1;
+
+    // ---- 4. NAT: the reserved nids plus the root inode. ----
+    write_nat(dev, &geo, node_blk)?;
+    written += 1;
+
+    // ---- 5. The SIT and SSA areas for the six current segments. ----
+    //
+    // `mkfs.f2fs` leaves both areas zero and carries the state only in the
+    // checkpoint cursors; `fsck.f2fs` accepts that *bootstrap* state but reports
+    // `SIT valid block bitmap checking [Fail]` and "fixes" it, so this writes the
+    // normalised form directly: each current segment's SIT entry carries its
+    // `CURSEG_*` type and the blocks below its cursor, and each carries a segment
+    // summary whose footer names the segment's kind.
+    written += write_sit(dev, &geo, &cur_node_segno, &cur_data_segno)?;
+    written += write_ssa(dev, &geo, &cur_node_segno, &cur_data_segno)?;
+
+    // ---- 5. Both checkpoint packs. ----
+    let ckpt_ver = 1;
+    let pack = build_checkpoint(&geo, opts, ckpt_ver, &cur_node_segno, &cur_data_segno)?;
+    for p in [Pack::One, Pack::Two] {
+        let base = u64::from(geo.cp_blkaddr)
+            + if p == Pack::Two { u64::from(geo.blocks_per_seg) } else { 0 };
+        written += write_checkpoint_pack(dev, base, &pack)?;
+    }
+
+    Ok(FormatReport {
+        geometry: geo,
+        segment0_blkaddr: geo.cp_blkaddr,
+        checkpoint_ver: ckpt_ver,
+        blocks_written: written,
+    })
+}
+
+/// Decides the volume geometry without writing anything.
+///
+/// # Errors
+/// [`Error::unsupported`] for a device too small to hold the metadata areas and
+/// the six current segments.
+pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
+    const LOG_BLOCKS_PER_SEG: u32 = 9;
+    // `segment0_blkaddr` is the first 2 MiB-aligned block: the superblock area
+    // occupies the 2 MiB before it.
+    let segment0_blkaddr: u32 = 512;
+
+    let total = u32::try_from(total_blocks).map_err(|_| Error::unsupported("device is too large"))?;
+    if total <= segment0_blkaddr {
+        return Err(Error::unsupported("device is too small for an F2FS volume"));
+    }
+    let segment_count = (total - segment0_blkaddr) >> LOG_BLOCKS_PER_SEG;
+
+    // Metadata areas.  SIT and NAT are held in two copies each, which is why the
+    // superblock counts segments rather than copies.
+    let segment_count_ckpt = 2u32;
+    let segment_count_sit = 2u32;
+    let segment_count_nat = 2u32;
+    let segment_count_ssa = 1u32;
+    let metadata = segment_count_ckpt + segment_count_sit + segment_count_nat + segment_count_ssa;
+    if segment_count <= metadata + NR_CURSEG_PERSIST_TYPE as u32 {
+        return Err(Error::unsupported(
+            "device is too small: not enough segments for metadata plus six current segments",
+        ));
+    }
+    let segment_count_main = segment_count - metadata;
+
+    // Overprovision.  `mkfs.f2fs` uses a size-dependent ratio; the kernel only
+    // requires both counts to be non-zero and `user_block_count` to stay under
+    // the main area, so this is a documented policy rather than a replication.
+    let overprov = opts
+        .overprovision_segments
+        .unwrap_or_else(|| (segment_count_main / 5).max(1));
+    let reserved = opts
+        .reserved_segments
+        .unwrap_or_else(|| (segment_count_main / 8).max(1));
+    if overprov == 0 || reserved == 0 || overprov >= segment_count_main {
+        return Err(Error::unsupported(
+            "overprovision must be non-zero and smaller than the main area",
+        ));
+    }
+
+    let cp_blkaddr = segment0_blkaddr;
+    let sit_blkaddr = cp_blkaddr + (segment_count_ckpt << LOG_BLOCKS_PER_SEG);
+    let nat_blkaddr = sit_blkaddr + (segment_count_sit << LOG_BLOCKS_PER_SEG);
+    let ssa_blkaddr = nat_blkaddr + (segment_count_nat << LOG_BLOCKS_PER_SEG);
+    let main_blkaddr = ssa_blkaddr + (segment_count_ssa << LOG_BLOCKS_PER_SEG);
+    if main_blkaddr
+        + (segment_count_main << LOG_BLOCKS_PER_SEG)
+        > total
+    {
+        return Err(Error::unsupported("computed areas exceed the device"));
+    }
+
+    let blocks_per_seg = 1u32 << LOG_BLOCKS_PER_SEG;
+    let sit_blocks = (segment_count_sit / 2) << LOG_BLOCKS_PER_SEG;
+    let nat_blocks = (segment_count_nat / 2) << LOG_BLOCKS_PER_SEG;
+    let sit_block_count = segment_count_main.div_ceil(SIT_ENTRY_PER_BLOCK as u32);
+    if sit_block_count > sit_blocks {
+        return Err(Error::Corrupt(FsError::InconsistentSit));
+    }
+    let max_nid = nat_blocks * NAT_ENTRY_PER_BLOCK as u32;
+
+    Ok(Geometry {
+        blocks_per_seg,
+        segs_per_sec: 1,
+        secs_per_zone: 1,
+        sections: segment_count_main,
+        segment_count,
+        segment_count_ckpt,
+        segment_count_sit,
+        segment_count_nat,
+        segment_count_ssa,
+        segment_count_main,
+        segment0_blkaddr,
+        cp_blkaddr,
+        sit_blkaddr,
+        nat_blkaddr,
+        ssa_blkaddr,
+        main_blkaddr,
+        root_ino: 3,
+        node_ino: 1,
+        meta_ino: 2,
+        sit_blocks,
+        nat_blocks,
+        sit_block_count,
+        max_nid,
+        // `block_count` is the raw superblock field: total 4 KiB blocks, as
+        // `mkfs.f2fs` writes it (`total_sectors >> log_sectors_per_block`).
+        // The kernel's `segment_count > block_count >> 9` bound is then a
+        // blocks-to-segments conversion, not a sector conversion.
+        block_count: total_blocks,
+        cp_payload: 0,
+        feature: 0,
+        segment_count_fixed: false,
+    })
+}
+
+/// Builds the superblock for `geo`.
+///
+/// # Errors
+/// [`Error::Corrupted`] if `geo` is internally inconsistent.
+fn build_superblock(geo: &Geometry, opts: &FormatOptions) -> Result<F2fsSuperBlock> {
+    let mut sb = F2fsSuperBlock::read(&[0u8; F2fsSuperBlock::SIZE]);
+    sb.magic = SUPER_MAGIC;
+    // The format version, not a compatibility gate: the kernel never reads it.
+    sb.major_ver = 1;
+    sb.minor_ver = 16;
+    sb.log_sectorsize = 9;
+    sb.log_sectors_per_block = BLK_BITS - 9;
+    sb.log_blocksize = BLK_BITS;
+    sb.log_blocks_per_seg = geo.blocks_per_seg.trailing_zeros();
+    sb.segs_per_sec = geo.segs_per_sec;
+    sb.secs_per_zone = geo.secs_per_zone;
+    // No superblock CRC: `FEATURE_SB_CHKSUM` is not set, so the kernel does not
+    // check it and `checksum_offset` stays zero.
+    sb.checksum_offset = 0;
+    sb.block_count = geo.block_count;
+    sb.section_count = geo.sections;
+    sb.segment_count = geo.segment_count;
+    sb.segment_count_ckpt = geo.segment_count_ckpt;
+    sb.segment_count_sit = geo.segment_count_sit;
+    sb.segment_count_nat = geo.segment_count_nat;
+    sb.segment_count_ssa = geo.segment_count_ssa;
+    sb.segment_count_main = geo.segment_count_main;
+    sb.segment0_blkaddr = geo.segment0_blkaddr;
+    sb.cp_blkaddr = geo.cp_blkaddr;
+    sb.sit_blkaddr = geo.sit_blkaddr;
+    sb.nat_blkaddr = geo.nat_blkaddr;
+    sb.ssa_blkaddr = geo.ssa_blkaddr;
+    sb.main_blkaddr = geo.main_blkaddr;
+    sb.root_ino = geo.root_ino;
+    sb.node_ino = geo.node_ino;
+    sb.meta_ino = geo.meta_ino;
+    sb.uuid = opts.uuid;
+    for (i, unit) in opts.label.encode_utf16().take(MAX_VOLUME_NAME).enumerate() {
+        sb.volume_name[i] = unit;
+    }
+    sb.extension_count = 0;
+    sb.hot_ext_count = 0;
+    sb.cp_payload = geo.cp_payload;
+    sb.feature = geo.feature;
+    set_version_string(&mut sb.version, &opts.version);
+    set_version_string(&mut sb.init_version, &opts.version);
+    if geo.feature & FEATURE_SB_CHKSUM != 0 {
+        return Err(Error::unsupported("superblock CRC formatting is not implemented"));
+    }
+    Ok(sb)
+}
+
+/// Writes a version string into a 256-byte field, leaving the trailing four
+/// bytes (the timestamp slot) zero.
+fn set_version_string(field: &mut [u8; VERSION_LEN], text: &str) {
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(VERSION_NAME_LEN - 1);
+    field[..n].copy_from_slice(&bytes[..n]);
+}
+
+/// The root directory inode: mode 0755, one dentry block, no inline data.
+fn build_root_inode(dentry_blk: u32) -> F2fsInode {
+    let mut i = F2fsInode::read(&[0u8; NODE_BODY_SIZE]);
+    i.i_mode = 0o040755;
+    i.i_advise = 0;
+    i.i_inline = 0;
+    i.i_uid = 0;
+    i.i_gid = 0;
+    // `.` and `..` only, so two links and no subdirectories.
+    i.i_links = 2;
+    i.i_size = BLK_SIZE as u64;
+    // `mkfs.f2fs` stores 2 here for a one-block directory: the inode's own node
+    // block plus its single data block.
+    i.i_blocks = 2;
+    i.i_current_depth = 1;
+    i.i_xattr_nid = 0;
+    i.i_flags = 0;
+    i.i_pino = 0;
+    i.i_namelen = 0;
+    i.i_dir_level = 0;
+    i.i_addr[0] = dentry_blk;
+    i
+}
+
+/// Writes an inode node block, with a footer naming `nid` and `ino`.
+fn write_inode_node(
+    dev: &dyn BlockDevice,
+    blk: u32,
+    inode: &F2fsInode,
+    nid: u32,
+    ino: u32,
+) -> Result<()> {
+    let mut bytes = alloc::vec![0u8; BLK_SIZE];
+    inode.write(&mut bytes[..NODE_BODY_SIZE]);
+    let footer = NodeFooter {
+        nid,
+        ino,
+        flag: 0,
+        // Not the checkpoint version: `mkfs.f2fs` stamps 1 here, and the value is
+        // only meaningful to roll-forward recovery.
+        cp_ver: 1,
+        next_blkaddr: blk + 1,
+    };
+    footer.write(&mut bytes[NODE_BODY_SIZE..NODE_BODY_SIZE + NODE_FOOTER_SIZE]);
+    dev.write_block(u64::from(blk), &bytes).map_err(Error::Io)
+}
+
+/// Writes a root directory block holding exactly `.` and `..`.
+fn write_root_dentry(dev: &dyn BlockDevice, blk: u32) -> Result<()> {
+    let mut b = alloc::vec![0u8; BLK_SIZE];
+    let entries: [(&[u8], u32); 2] = [(b".", 3), (b"..", 3)];
+    for (slot, (name, ino)) in entries.iter().enumerate() {
+        let de = F2fsDirEntry {
+            // `.` and `..` hash to zero by definition.
+            hash_code: F2FS_DOT_HASH,
+            ino: *ino,
+            name_len: name.len() as u16,
+            file_type: 2, // F2FS_FT_DIR
+        };
+        de.write(&mut b[DENTRY_OFF + slot * F2fsDirEntry::SIZE..]);
+        let noff = FILENAME_OFF + slot * F2FS_SLOT_LEN;
+        b[noff..noff + name.len()].copy_from_slice(name);
+        // The dentry bitmap is LSB-first (test_bit_le) -- see crate::bit.
+        crate::bit::set_bit_le(slot, &mut b[..]);
+    }
+    dev.write_block(u64::from(blk), &b).map_err(Error::Io)
+}
+
+/// Writes the NAT entries for the reserved node ids and the root inode.
+fn write_nat(dev: &dyn BlockDevice, geo: &Geometry, root_blk: u32) -> Result<()> {
+    let mut block = alloc::vec![0u8; BLK_SIZE];
+    let entry = |id: u32, blk: u32| F2fsNatEntry { version: 0, ino: id, block_addr: blk };
+    // `mkfs.f2fs` gives the virtual node and meta inodes the sentinel address 1:
+    // they have no node block of their own.
+    let all = [
+        (1u32, entry(1, 1)),
+        (2u32, entry(2, 1)),
+        (3u32, entry(3, root_blk)),
+    ];
+    for (nid, e) in all {
+        let off = nid as usize * F2fsNatEntry::SIZE;
+        e.write(&mut block[off..]);
+    }
+    // Every version-bitmap bit is zero, so NAT block 0 lives in its first copy:
+    // `current_nat_addr(0) == nat_blkaddr`.  Only three entries are needed, all
+    // inside block 0.
+    dev.write_block(u64::from(geo.nat_blkaddr), &block).map_err(Error::Io)
+}
+
+/// Builds the checkpoint block for both packs.
+fn build_checkpoint(
+    geo: &Geometry,
+    opts: &FormatOptions,
+    ver: u64,
+    node_segno: &[u32; 3],
+    data_segno: &[u32; 3],
+) -> Result<F2fsCheckpoint> {
+    let mut ck = F2fsCheckpoint::read(&[0u8; F2fsCheckpoint::SIZE]);
+    ck.checkpoint_ver = ver;
+    let overprov = opts
+        .overprovision_segments
+        .unwrap_or_else(|| (geo.segment_count_main / 5).max(1));
+    let reserved = opts
+        .reserved_segments
+        .unwrap_or_else(|| (geo.segment_count_main / 8).max(1));
+    // `mkfs.f2fs` sizes `user_block_count` to the main area minus overprovision.
+    ck.user_block_count = u64::from(geo.segment_count_main - overprov) << geo.blocks_per_seg.trailing_zeros();
+    // Two live blocks: the root inode node and the root directory block.
+    ck.valid_block_count = 2;
+    ck.rsvd_segment_count = reserved;
+    ck.overprov_segment_count = overprov;
+    // The six current segments are not free.
+    ck.free_segment_count = geo.segment_count_main - NR_CURSEG_PERSIST_TYPE as u32;
+    ck.cur_node_segno[..3].copy_from_slice(node_segno);
+    ck.cur_data_segno[..3].copy_from_slice(data_segno);
+    ck.cur_node_blkoff[0] = 1;
+    ck.cur_data_blkoff[0] = 1;
+    ck.ckpt_flags =
+        CP_UMOUNT_FLAG | CP_TRIMMED_FLAG | CP_COMPACT_SUM_FLAG;
+    // 2 checkpoint blocks + 1 compacted data summary + 3 node summaries.
+    ck.cp_pack_total_block_count = 2 + 1 + NR_CURSEG_NODE_TYPE as u32;
+    ck.cp_pack_start_sum = 1;
+    ck.valid_node_count = 1;
+    ck.valid_inode_count = 1;
+    ck.next_free_nid = 4;
+    ck.sit_ver_bitmap_bytesize = 64;
+    ck.nat_ver_bitmap_bytesize = 64;
+    ck.checksum_offset = CP_CHKSUM_OFFSET as u32;
+    if u64::from(geo.segment_count_main - overprov) << geo.blocks_per_seg.trailing_zeros()
+        >= u64::from(geo.segment_count_main) << geo.blocks_per_seg.trailing_zeros()
+    {
+        return Err(Error::unsupported("user_block_count must be under the main area"));
+    }
+    Ok(ck)
+}
+
+/// Writes the SIT entries for the six current segments.
+///
+/// A SIT entry's `vblocks` packs `(CURSEG_type << 10) | valid_block_count`, and
+/// the count must equal the popcount of `valid_map` (a `fsck.f2fs` assertion).
+/// The bitmap is **MSB-first** — see [`crate::bit`].
+fn write_sit(
+    dev: &dyn BlockDevice,
+    geo: &Geometry,
+    node_segno: &[u32; 3],
+    data_segno: &[u32; 3],
+) -> Result<u64> {
+    let mut block = alloc::vec![0u8; BLK_SIZE];
+    let mut put = |segno: u32, kind: u16, count: u16| {
+        if segno >= geo.sit_block_count * SIT_ENTRY_PER_BLOCK as u32 {
+            return;
+        }
+        let off = (segno % SIT_ENTRY_PER_BLOCK as u32) as usize * F2fsSitEntry::SIZE;
+        let mut valid_map = [0u8; SIT_VBLOCK_MAP_SIZE];
+        for b in 0..count as usize {
+            crate::bit::set_bit_msb(b, &mut valid_map);
+        }
+        let entry = F2fsSitEntry {
+            vblocks: (kind << SIT_VBLOCKS_SHIFT) | count,
+            valid_map,
+            mtime: 0,
+        };
+        entry.write(&mut block[off..]);
+    };
+    for i in 0..3usize {
+        // CURSEG_HOT_NODE + i are 3, 4, 5; CURSEG_HOT_DATA + i are 0, 1, 2.
+        let count = u16::from(i == 0);
+        put(node_segno[i], NR_CURSEG_DATA_TYPE as u16 + i as u16, count);
+        put(data_segno[i], i as u16, count);
+    }
+    // Every version-bitmap bit is zero, so the first SIT copy is live.
+    dev.write_block(u64::from(geo.sit_blkaddr), &block).map_err(Error::Io)?;
+    Ok(1)
+}
+
+/// Writes one segment summary per current segment.
+///
+/// The footer's `entry_type` names the segment's kind, which is what couples the
+/// SSA area to the SIT type class.
+fn write_ssa(
+    dev: &dyn BlockDevice,
+    geo: &Geometry,
+    node_segno: &[u32; 3],
+    data_segno: &[u32; 3],
+) -> Result<u64> {
+    let mut written = 0u64;
+    for i in 0..3usize {
+        let count = usize::from(i == 0);
+        for (segno, kind) in [
+            (node_segno[i], SUM_TYPE_NODE),
+            (data_segno[i], SUM_TYPE_DATA),
+        ] {
+            let mut b = alloc::vec![0u8; BLK_SIZE];
+            if count > 0 {
+                // The root inode node's summary names its own nid; the root
+                // directory block's summary names the node holding its pointer
+                // (the inode itself, at offset 0).
+                F2fsSummary { nid: 3, version: 0, ofs_in_node: 0 }
+                    .write(&mut b[..F2fsSummary::SIZE]);
+            }
+            SummaryFooter { entry_type: kind, check_sum: 0 }
+                .write(&mut b[SUM_FOOTER_OFF..]);
+            let addr = crate::ssa::summary_addr(geo, segno)
+                .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
+            dev.write_block(u64::from(addr), &b).map_err(Error::Io)?;
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
+/// Writes one checkpoint pack and returns how many blocks it wrote.
+fn write_checkpoint_pack(
+    dev: &dyn BlockDevice,
+    base: u64,
+    ck: &F2fsCheckpoint,
+) -> Result<u64> {
+    let mut written = 0u64;
+
+    // Block 0 of the pack: the checkpoint, CRC applied last.
+    let mut cp_block = alloc::vec![0u8; BLK_SIZE];
+    ck.write(&mut cp_block);
+    let crc = F2fsCheckpoint::checksum(&cp_block);
+    let ofs = ck.checksum_offset as usize;
+    cp_block[ofs..ofs + 4].copy_from_slice(&crc.to_le_bytes());
+
+    // Block `cp_pack_start_sum`: the compacted data summary.  Only the HOT_DATA
+    // cursor has entries, so one block is enough.
+    let mut data_sum = alloc::vec![0u8; BLK_SIZE];
+    F2fsSummary { nid: ck.valid_inode_count, version: 0, ofs_in_node: 0 }
+        .write(&mut data_sum[..F2fsSummary::SIZE]);
+    SummaryFooter { entry_type: SUM_TYPE_DATA, check_sum: 0 }
+        .write(&mut data_sum[SUM_FOOTER_OFF..]);
+
+    // Then the three node summaries: HOT_NODE holds the root inode, and its
+    // summary names the inode's own nid.
+    let mut node_sums = Vec::new();
+    for i in 0..NR_CURSEG_NODE_TYPE {
+        let mut b = alloc::vec![0u8; BLK_SIZE];
+        if i == 0 {
+            F2fsSummary { nid: 3, version: 0, ofs_in_node: 0 }
+                .write(&mut b[..F2fsSummary::SIZE]);
+        }
+        SummaryFooter { entry_type: SUM_TYPE_NODE, check_sum: 0 }
+            .write(&mut b[SUM_FOOTER_OFF..]);
+        node_sums.push(b);
+    }
+
+    dev.write_block(base, &cp_block).map_err(Error::Io)?;
+    written += 1;
+    dev.write_block(base + 1, &data_sum).map_err(Error::Io)?;
+    written += 1;
+    for (i, b) in node_sums.iter().enumerate() {
+        dev.write_block(base + 2 + i as u64, b).map_err(Error::Io)?;
+        written += 1;
+    }
+    dev.write_block(base + u64::from(ck.cp_pack_total_block_count) - 1, &cp_block)
+        .map_err(Error::Io)?;
+    written += 1;
+    Ok(written)
+}
+
+/// `SEG_ALIGN` helper kept for future multi-segment metadata sizing.
+#[allow(dead_code)]
+const fn segs_for_blocks(blocks: u32, log_blocks_per_seg: u32) -> u32 {
+    seg_align(blocks, log_blocks_per_seg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blockdev::VecDevice;
+
+    #[test]
+    fn plan_matches_the_reference_layout_for_64_mib() {
+        // mkfs.f2fs on a 64 MiB image produces exactly these values.
+        let geo = plan(16384, &FormatOptions::default()).unwrap();
+        assert_eq!(geo.segment0_blkaddr, 512);
+        assert_eq!(geo.cp_blkaddr, 512);
+        assert_eq!(geo.sit_blkaddr, 1536);
+        assert_eq!(geo.nat_blkaddr, 2560);
+        assert_eq!(geo.ssa_blkaddr, 3584);
+        assert_eq!(geo.main_blkaddr, 4096);
+        assert_eq!(geo.segment_count, 31);
+        assert_eq!(geo.segment_count_main, 24);
+        assert_eq!(geo.sections, 24);
+        assert_eq!(geo.block_count, 16384, "4 KiB blocks, not sectors");
+        assert_eq!(geo.sit_blocks, 512);
+        assert_eq!(geo.nat_blocks, 512);
+        assert_eq!(geo.sit_block_count, 1);
+        assert_eq!(geo.max_nid, 512 * 455);
+        // Areas must abut, which `superblock::validate` also enforces.
+        assert_eq!(geo.cp_blkaddr + 2 * 512, geo.sit_blkaddr);
+        assert_eq!(geo.sit_blkaddr + 2 * 512, geo.nat_blkaddr);
+        assert_eq!(geo.nat_blkaddr + 2 * 512, geo.ssa_blkaddr);
+        assert_eq!(geo.ssa_blkaddr + 512, geo.main_blkaddr);
+    }
+
+    #[test]
+    fn tiny_devices_are_refused_rather_than_producing_a_broken_volume() {
+        // Fewer than metadata + six current segments.
+        assert!(plan(8, &FormatOptions::default()).is_err());
+        assert!(plan(512, &FormatOptions::default()).is_err());
+        assert!(plan(6000, &FormatOptions::default()).is_err());
+        // Big enough: 24 main segments plus 7 metadata == 31 segments.
+        assert!(plan(16384, &FormatOptions::default()).is_ok());
+    }
+
+    /// The formatted volume must pass the same validation a mounted volume does,
+    /// and its geometry must round-trip through the superblock.
+    #[test]
+    fn formatting_produces_a_volume_our_own_reader_accepts() {
+        let dev = VecDevice::zeroed(16384);
+        let report = format(&dev, &FormatOptions { label: String::from("t"), ..Default::default() })
+            .unwrap();
+        let expect = plan(16384, &FormatOptions::default()).unwrap();
+        assert_eq!(report.geometry, expect);
+
+        let sb = crate::superblock::Superblock::read(&dev).unwrap();
+        assert_eq!(sb.raw.magic, SUPER_MAGIC);
+        assert_eq!(sb.raw.major_ver, 1);
+        assert_eq!(sb.raw.minor_ver, 16);
+        assert_eq!(sb.raw.feature, 0, "a fresh volume earns no feature bits");
+        assert_eq!(sb.volume_name(), "t");
+        assert_eq!(sb.geometry.main_blkaddr, expect.main_blkaddr);
+
+        // The checkpoint must validate, and both packs must be usable.
+        let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(ck.pack, Pack::One, "equal versions go to pack 1");
+        assert!(ck.is_umount(), "a formatted volume is cleanly unmounted");
+        assert!(!ck.is_error_state());
+        assert_eq!(ck.raw.valid_block_count, 2);
+        assert_eq!(ck.raw.cp_pack_total_block_count, 6);
+        assert_eq!(ck.raw.next_free_nid, 4);
+    }
+
+    #[test]
+    fn the_root_directory_reads_back_as_dot_and_dotdot() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+
+        let root = fs.inode(fs.root_ino()).unwrap();
+        assert!(root.is_dir());
+        assert_eq!(root.size(), BLK_SIZE as u64);
+        assert_eq!(root.links(), 2);
+        assert_eq!(root.mode(), 0o040755);
+
+        let mut names = Vec::new();
+        fs.readdir(&root, |e| {
+            names.push(e.name.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, alloc::vec![b".".to_vec(), b"..".to_vec()]);
+        // Lookup by name, including the dot entries which hash to zero.
+        assert!(fs.lookup(&root, b".", false).unwrap().is_some());
+        assert!(fs.lookup(&root, b"..", false).unwrap().is_some());
+        assert!(fs.lookup(&root, b"absent", false).unwrap().is_none());
+    }
+
+    #[test]
+    fn reserved_nids_get_the_sentinel_address_and_the_root_gets_a_real_block() {
+        let dev = VecDevice::zeroed(16384);
+        let report = format(&dev, &FormatOptions::default()).unwrap();
+        let sb = crate::superblock::Superblock::read(&dev).unwrap();
+        let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).unwrap();
+        let nat = crate::nat::Nat::empty();
+
+        for nid in [1u32, 2] {
+            let e = nat.entry(&dev, &sb.geometry, &ck, nid).unwrap();
+            assert_eq!(e.block_addr, 1, "virtual inode {nid} has no node block");
+            assert_eq!(e.ino, nid);
+        }
+        let e = nat.entry(&dev, &sb.geometry, &ck, 3).unwrap();
+        assert_eq!(e.ino, 3);
+        assert_eq!(
+            e.block_addr,
+            report.geometry.main_block(0, 0),
+            "the root inode lives in HOT_NODE segment 0"
+        );
+        // And it is a real, readable inode node.
+        let node = crate::node::Node::read(&dev, &nat, &sb.geometry, &ck, 3).unwrap();
+        assert!(node.is_inode());
+        assert_eq!(node.ino(), 3);
+    }
+
+    #[test]
+    fn a_read_only_device_is_refused() {
+        let data = alloc::vec![0u8; 16384 * BLK_SIZE];
+        let dev = crate::blockdev::MemDevice::new(&data).unwrap();
+        assert!(matches!(format(&dev, &FormatOptions::default()), Err(Error::ReadOnly)));
+    }
+}

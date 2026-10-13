@@ -81,7 +81,8 @@ pub struct Geometry {
     pub sit_block_count: u32,
     /// Highest addressable node id, `nat_blocks * NAT_ENTRY_PER_BLOCK`.
     pub max_nid: u32,
-    /// Blocks the superblock claims, in 512-byte units from `block_count >> 9`.
+    /// `block_count` as stored: total 4 KiB blocks.  The kernel's
+    /// `segment_count > block_count >> 9` bound converts blocks to segments.
     pub block_count: u64,
     /// Reserved checkpoint payload blocks.
     pub cp_payload: u32,

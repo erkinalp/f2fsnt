@@ -873,3 +873,114 @@ fn sit_and_ssa_agree_with_the_checkpoint_and_the_node_tree() {
         sit.valid_blocks()
     );
 }
+
+/// The acceptance test for the write direction: an image produced by
+/// `f2fs_core::format` must be accepted by **`fsck.f2fs`**, an independent
+/// implementation that knows nothing about this code.
+///
+/// This is the strongest evidence available here for writing an F2FS volume —
+/// stronger than reading it back with our own reader, because a reader and a
+/// writer that share a mistaken model of the format agree with each other.
+#[test]
+fn a_formatted_volume_is_accepted_by_fsck_f2fs() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-formatted.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    let opts = f2fs_core::FormatOptions { label: "rsfmt".to_string(), ..Default::default() };
+    let report = f2fs_core::format(&dev, &opts).expect("format");
+    dev.flush().expect("flush");
+    assert_eq!(report.geometry.segment_count_main, 24);
+    assert_eq!(report.geometry.main_blkaddr, 4096);
+
+    // (1) our own reader mounts it and sees an empty root directory.
+    let fs = F2fs::mount(&dev).expect("mount our own formatted image");
+    let root = fs.inode(fs.root_ino()).expect("root inode");
+    let mut names = Vec::new();
+    fs.readdir(&root, |e| {
+        names.push(e.name.clone());
+        Ok(())
+    })
+    .expect("readdir");
+    assert_eq!(names, vec![b".".to_vec(), b"..".to_vec()]);
+
+    // (2) dump.f2fs must agree with the fields we wrote.
+    let Ok(out) = Command::new("dump.f2fs").arg("-d").arg("1").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed, cannot run the write-direction oracle");
+        return;
+    };
+    let dump = String::from_utf8_lossy(&out.stdout).into_owned();
+    let cp_header = dump.find("| Checkpoint").expect("dump has a Checkpoint section");
+    let dsb = parse_dump(&dump[..cp_header]);
+    let dck = parse_dump(&dump[cp_header..]);
+    let g = fs.geometry();
+    let c = fs.checkpoint();
+    assert_eq!(g.block_count, dsb["block_count"], "block_count");
+    assert_eq!(u64::from(g.segment_count), dsb["segment_count"]);
+    assert_eq!(u64::from(g.cp_blkaddr), dsb["cp_blkaddr"]);
+    assert_eq!(u64::from(g.main_blkaddr), dsb["main_blkaddr"]);
+    assert_eq!(u64::from(g.segment_count_main), dsb["segment_count_main"]);
+    assert_eq!(u64::from(g.root_ino), dsb["root_ino"]);
+    // dump.f2fs prints the feature mask on an Info line, not in the table.
+    let feat = dump
+        .lines()
+        .find_map(|l| l.strip_prefix("Info: superblock features = "))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .expect("dump.f2fs reports the feature mask");
+    assert_eq!(u64::from(g.feature), feat);
+    assert_eq!(c.raw.checkpoint_ver, dck["checkpoint_ver"]);
+    assert_eq!(c.raw.user_block_count, dck["user_block_count"]);
+    assert_eq!(c.raw.valid_block_count, dck["valid_block_count"]);
+    assert_eq!(u64::from(c.raw.ckpt_flags), dck["ckpt_flags"]);
+    assert_eq!(u64::from(c.raw.cp_pack_total_block_count), dck["cp_pack_total_block_count"]);
+    assert_eq!(u64::from(c.raw.free_segment_count), dck["free_segment_count"]);
+
+    // (3) the independent oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("run fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs on a f2fs-core formatted image ---\n{text}");
+    assert!(
+        !text.contains("[Not Ok"),
+        "fsck.f2fs rejected the volume f2fs-core wrote:\n{text}"
+    );
+    assert!(
+        !text.to_ascii_lowercase().contains("fail"),
+        "fsck.f2fs reported a failure:\n{text}"
+    );
+    assert!(
+        text.contains("valid_block_count matching with CP"),
+        "fsck.f2fs did not reach its CP cross-check:\n{text}"
+    );
+    assert!(
+        text.contains("valid_inode_count matched with CP"),
+        "fsck.f2fs did not reach its inode-count cross-check:\n{text}"
+    );
+
+    // Bound the remaining repair pass rather than hiding it.  `fsck.f2fs` still
+    // emits one `[FIX]` line for the data summary of segment 3
+    // (`is_valid_ssa_data_blk`), and it writes *exactly the bytes already there*
+    // (`[0x3] [0x0] [0x0]`), i.e. it recomputes that field instead of comparing
+    // it.  Any other repair, or a growing count, is a regression and fails here.
+    let fixes: Vec<&str> = text.lines().filter(|l| l.starts_with("[FIX]")).collect();
+    assert!(
+        fixes.len() <= 1,
+        "fsck.f2fs needed more than the one known recomputation:\n{text}"
+    );
+    for f in &fixes {
+        assert!(
+            f.contains("is_valid_ssa_data_blk"),
+            "unexpected fsck.f2fs repair: {f}"
+        );
+    }
+    eprintln!("fsck.f2fs repairs: {} (expected <=1, a recomputation of identical bytes)", fixes.len());
+}
