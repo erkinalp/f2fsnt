@@ -565,6 +565,41 @@ The same reasoning applies to `DEVICE_TYPE`: `FILE_DEVICE_DISK` is not in the he
 here, so `VolumeFacts::device_type` is the driver's value to supply and no test asserts what it
 is.  A constant I cannot ground does not go into the code.
 
+
+## Closing audit
+
+The objective, clause by clause, with the evidence for each.  "Verified" means a test in this
+file's register runs it against `mkfs.f2fs`, `sload.f2fs`, `dump.f2fs` or `fsck.f2fs`; a boundary
+means exactly what it says.
+
+| the objective says | evidence | status |
+| --- | --- | --- |
+| a platform-independent core: superblock, checkpoint, NAT, SIT, SSA, node, inode, dentry, data | 24 modules in `f2fs-core`, `no_std` + `alloc`, zero dependencies, `forbid(unsafe_code)` | **done** |
+| ... its read path | every superblock and checkpoint field, and every path, type, size, symlink target and byte of the fixture tree, agree with `dump.f2fs` | **done** |
+| ... its write path | format, create, mkdir, unlink, rmdir, rename across directories, truncate, xattrs, ACLs -- each one leaves a volume `fsck.f2fs` accepts without repair, and `dump.f2fs` decodes the result | **done** |
+| ... file data | the single- and double-indirect trees, to about 3.96 GiB, checked by `dump.f2fs` reading the same `i_nid` shape the reference uses | **done** |
+| NT integration: a WinFsp user-mode or NT kernel driver | a kernel driver crate with an INF, a dispatch table, the volume probe, an IRP-based device, and the information-class, query, directory and volume layers | **partial: no major-function handler is implemented** |
+| verified against real `mkfs.f2fs`/`sload.f2fs` images with `dump.f2fs` + `fsck.f2fs` as ground truth | `oracle/build-image.sh` runs all four; 29 oracle tests compare against them; they SKIP rather than pass when the images are absent | **done** |
+
+What is not done, in one place:
+
+* **every `IRP_MJ_*` handler.**  `majors.rs` reports zero `Implemented`, and its test keeps that
+  table from drifting ahead of the code -- so the table, not this prose, is the check.  Reading a
+  request out of an `IRP` needs the `IRP` and `IO_STACK_LOCATION` layouts; the DDK headers are
+  unreachable here, and writing them from memory is refused because a wrong offset is memory
+  corruption in a kernel driver rather than a wrong answer;
+* **`IRP_MN_VERIFY_VOLUME`**, for the same reason;
+* **roll-forward recovery**: an in-place dentry whose node id the surviving checkpoint no longer
+  maps is not reconciled;
+* **a third level of indirect nodes**, refused with a clear error rather than approximated, which
+  puts the ceiling at 4 GiB.  It is not verified here for a reason worth stating: reaching it
+  requires a file larger than the whole test image, so the test would not be able to exercise it
+  either;
+* **nothing has run on Windows.**  The NT crate is compile-verified against
+  `x86_64-pc-windows-msvc` in release only, which is the only meaningful profile for a driver --
+  abort-on-panic, as kernel code must be.
+
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run
