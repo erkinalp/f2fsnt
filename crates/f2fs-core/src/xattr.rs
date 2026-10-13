@@ -85,6 +85,15 @@ pub const INDEX_ENCRYPTION: u8 = 9;
 /// `F2FS_XATTR_INDEX_VERITY`.
 pub const INDEX_VERITY: u8 = 11;
 
+/// Whether an index's prefix is its whole name, so `e_name` must be empty.
+///
+/// `system.posix_acl_access`, `system.posix_acl_default` and `system.advise` are the three
+/// in F2FS's index space; for every other index the suffix is part of the name.
+#[must_use]
+pub const fn prefix_only(index: u8) -> bool {
+    index == INDEX_POSIX_ACL_ACCESS || index == INDEX_POSIX_ACL_DEFAULT || index == INDEX_ADVISE
+}
+
 /// `XATTR_ALIGN`: entry stride rounding.
 #[must_use]
 pub const fn align4(size: usize) -> usize {
@@ -571,9 +580,15 @@ mod tests {
 /// not fit one node body.
 pub fn build(entries: &[(u8, &[u8], &[u8])]) -> Result<Vec<u8>> {
     let mut needed = XATTR_HDR_SIZE + XATTR_ENTRY_HDR;
-    for (_, name, value) in entries {
-        if name.is_empty() || name.len() > u8::MAX as usize {
-            return Err(Error::unsupported("an xattr name of 1..=255 bytes"));
+    for (index, name, value) in entries {
+        // An empty `e_name` is legal, and required, for the indices whose prefix *is* the
+        // whole name: `system.posix_acl_access`, `system.posix_acl_default` and
+        // `system.advise`.  Rejecting it made ACLs unwritable, which is how this was found.
+        if name.len() > u8::MAX as usize {
+            return Err(Error::unsupported("an xattr name of at most 255 bytes"));
+        }
+        if name.is_empty() && !crate::xattr::prefix_only(*index) {
+            return Err(Error::unsupported("an xattr whose name is its prefix only"));
         }
         if value.len() > u16::MAX as usize {
             return Err(Error::unsupported("an xattr value of at most 65535 bytes"));

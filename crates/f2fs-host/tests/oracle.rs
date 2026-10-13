@@ -2353,3 +2353,84 @@ fn fsck_problems(text: &str) -> Vec<&str> {
         })
         .collect()
 }
+
+/// An ACL is an xattr blob, so writing one is verified the same way: `dump.f2fs` decodes it
+/// and `fsck.f2fs` accepts the volume.
+///
+/// The blob is the kernel's, not F2FS's (`include/uapi/linux/posix_acl_xattr.h`): a version
+/// word then eight bytes per entry, and the name it lives under is index-only -- `e_name` is
+/// empty because the prefix *is* the whole name.  Rejecting an empty `e_name` is what blocked
+/// ACLs until it was found.
+#[test]
+fn dump_f2fs_decodes_the_acl_this_writer_sets() {
+    let base = workspace_root().join("oracle/img/f2fs-xattr.img");
+    if !base.is_file() {
+        eprintln!("SKIP: build the oracle first (oracle/build-image.sh)");
+        return;
+    }
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-acl.img");
+    std::fs::copy(&base, &image).expect("copy the fixture");
+
+    // An extended ACL: owner rw, a named user r, group r, a named group r, mask rw, other r.
+    let acl = f2fs_core::acl::PosixAcl {
+        entries: std::vec![
+            f2fs_core::acl::AclEntry::named(
+                f2fs_core::acl::ACL_USER_OBJ,
+                f2fs_core::acl::ACL_READ | f2fs_core::acl::ACL_WRITE,
+                f2fs_core::acl::ACL_UNDEFINED_ID,
+            ),
+            f2fs_core::acl::AclEntry::named(f2fs_core::acl::ACL_USER, f2fs_core::acl::ACL_READ, 1000),
+            f2fs_core::acl::AclEntry::named(
+                f2fs_core::acl::ACL_GROUP_OBJ,
+                f2fs_core::acl::ACL_READ,
+                f2fs_core::acl::ACL_UNDEFINED_ID,
+            ),
+            f2fs_core::acl::AclEntry::named(f2fs_core::acl::ACL_GROUP, f2fs_core::acl::ACL_READ, 100),
+            f2fs_core::acl::AclEntry::named(
+                f2fs_core::acl::ACL_MASK,
+                f2fs_core::acl::ACL_READ | f2fs_core::acl::ACL_WRITE,
+                f2fs_core::acl::ACL_UNDEFINED_ID,
+            ),
+            f2fs_core::acl::AclEntry::named(
+                f2fs_core::acl::ACL_OTHER,
+                f2fs_core::acl::ACL_READ,
+                f2fs_core::acl::ACL_UNDEFINED_ID,
+            ),
+        ],
+    };
+    let blob = acl.encode();
+    assert_eq!(blob.len(), 4 + 6 * 8, "the size the reference will report");
+
+    {
+        let dev = FileDevice::open(&image, true).expect("open writable");
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        // Index 2 is `system.posix_acl_access`, and its `e_name` is empty by definition.
+        w.set_xattr(3, f2fs_core::xattr::INDEX_POSIX_ACL_ACCESS, b"", &blob)
+            .expect("set_xattr");
+        w.commit().expect("commit");
+        dev.flush().expect("flush");
+    }
+
+    let out = Command::new("dump.f2fs")
+        .arg("-i")
+        .arg("3")
+        .arg(&image)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("dump.f2fs");
+    let dtext = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- dump.f2fs -i 3 after an ACL ---\n{dtext}");
+    for needle in ["e_name_index:2", "e_value_size:52", "e_name:selinux"] {
+        assert!(dtext.contains(needle), "dump.f2fs should show {needle}:\n{dtext}");
+    }
+
+    let text = fsck_text(&image);
+    eprintln!("--- fsck.f2fs after an ACL ---\n{text}");
+    assert!(fsck_problems(&text).is_empty(), "fsck had to act:\n{text}");
+}

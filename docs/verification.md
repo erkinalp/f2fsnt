@@ -195,6 +195,35 @@ before running fsck, or measure a fresh one.  The same applies to the *bisect* t
 node path working: removing the write and re-running regenerates the image, which is why that
 run was trustworthy and the earlier ones were not.
 
+## Access control lists
+
+An F2FS ACL is an **xattr blob**: `system.posix_acl_access` (index 2) or
+`system.posix_acl_default` (index 3), whose content is the kernel's
+`posix_acl_xattr` format -- a version word and eight bytes per entry
+(`struct posix_acl_xattr_entry`), with no padding and no terminator, so the entry count is
+the length divided by eight.  Both the layout and the tag and permission values come from
+`include/uapi/linux/posix_acl_xattr.h` and `posix_acl.h` rather than from memory.
+
+`dump_f2fs_decodes_the_acl_this_writer_sets` writes a six-entry extended ACL through
+`set_xattr` and requires `dump.f2fs` to decode it -- `e_name_index:2`, `e_value_size:52` --
+with `fsck.f2fs` repair-free.  `f2fs-core::acl` is the codec: `parse`/`encode`, the tag and
+permission constants, `PosixAcl::from_mode`, and the kernel's `posix_acl_equiv_mode` test as
+`to_mode_if_equivalent` (a mode's ACL is exactly owner/group/other; anything with a named
+entry or a mask is extended and the mode alone cannot express it).
+
+Two things this needed, and one that is still missing:
+
+* **an empty `e_name` is legal and required** for the three indices whose prefix *is* the
+  whole name -- `system.posix_acl_access`, `system.posix_acl_default` and `system.advise`.
+  `xattr::build` rejected it, which made ACLs unwritable; that was the blocker;
+* writing one needs an inode that takes the **node** path, so this is verified on a fixture
+  inode with `i_inline == 0` (see the xattr section above for why an inline inode cannot be
+  used yet);
+* **NT security descriptors are not implemented.**  The mapping between a POXIS ACL and a
+  Windows SD -- the design in `nt-integration.md` §6.3 -- is what "round trip both ways"
+  still needs, and it is the reason the ACL *blob* is verified here rather than the
+  cross-platform pair.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run
