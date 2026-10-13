@@ -489,6 +489,40 @@ right: the last filename, the number of numbered files, and the total count.  Th
 count against the source that produced the records rather than against a remembered number.
 **A fixture is the oracle; a recollection about it is not.**
 
+
+## The query buffer protocol
+
+`f2fs-nt::serve` turns the structures of [`crate::info`] into the two things a completed
+`IRP_MJ_QUERY_INFORMATION` carries: an `NTSTATUS` and an `IO_STATUS_BLOCK::Information`.  The
+facts arrive as a value rather than being fetched from `f2fs-core`, which is the same division
+as the device layer's -- what can be tested on this host is separated from what cannot.
+
+**The protocol is not uniform, and that is the module's whole point.**  For every fixed-size
+class a short buffer is *all or nothing*: nothing is written, the completion is
+`STATUS_BUFFER_OVERFLOW`, and `Information` carries the size the caller needs so it can retry
+with one exactly big enough.  `FILE_NAME_INFORMATION` is the exception -- it is variable-length,
+so a short buffer gets as much of the name as fits, **truncated on a character boundary**, with
+the same warning status and `Information` counting only what was written.  Applying either rule
+to the other case is unrecoverable for a caller: it either refuses a listing it could have partly
+served, or hands back a name whose length word describes more bytes than were written.
+
+The boundary is a character, not a byte: a 31-byte buffer holds thirteen characters and leaves
+its last byte alone, because a UTF-16 unit needs two.
+
+**What is verified, and what is asserted.**  The structure layouts and the status *values* are
+pinned to `winternl.h` and `ntstatus.h` and tested.  The *conventions* above -- which class
+truncates, what `Information` means in each case -- are this driver's reading of NT's protocol
+and are documented rather than measured; there is no reference implementation of it in this
+environment to check against.  The unit tests cover every branch of the implementation, which is
+not the same as covering every branch of NT.
+
+Five times while writing those tests my expectation was wrong and the implementation was right:
+a five-byte buffer "holding one character" when a character needs two, a byte indexed one past a
+buffer sized exactly to its answer, a ten-character expectation kept after the buffer was
+enlarged to hold thirteen, and two more of the same in the fixture cross-check beside it.  Every
+one was arithmetic I had done in my head rather than in the test.  The tests now compute what
+they assert.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run
