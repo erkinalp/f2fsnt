@@ -13,8 +13,14 @@ use crate::checkpoint::Checkpoint;
 use crate::data::{inode_addr_index, node_path};
 use crate::dir::{bucket_blocks, dir_block_index, dir_blocks, DentryView, FileType};
 use crate::error::{Error, FsError, Result};
+// A `pub` field whose type is not reachable from the module that names it is unusable
+// outside the crate -- `Inode::layout` could be read but never named, so an outside crate
+// could not construct an `Inode` at all.  Re-exporting the type beside the structure that
+// uses it is what makes the field's visibility mean what it says.
+pub use crate::layout::InodeLayout;
+
 use crate::layout::{
-    F2fsInode, InodeLayout, BLK_SIZE, COMPRESS_ADDR, F2FS_NAME_LEN, MAX_DIR_HASH_DEPTH,
+    F2fsInode, BLK_SIZE, COMPRESS_ADDR, F2FS_NAME_LEN, MAX_DIR_HASH_DEPTH,
     NEW_ADDR, NULL_ADDR,
 };
 use crate::nat::Nat;

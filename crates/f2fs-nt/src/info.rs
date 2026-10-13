@@ -224,6 +224,66 @@ pub struct BothDirInformation {
     pub file_name: Vec<u16>,
 }
 
+/// `FILE_NETWORK_OPEN_INFORMATION`: the six quadwords and the attributes.  **56 bytes**, not
+/// 52, for the same alignment reason as [`BasicInformation`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkOpenInformation {
+    /// `CreationTime`.
+    pub creation_time: LargeInteger,
+    /// `LastAccessTime`.
+    pub last_access_time: LargeInteger,
+    /// `LastWriteTime`.
+    pub last_write_time: LargeInteger,
+    /// `ChangeTime`.
+    pub change_time: LargeInteger,
+    /// `AllocationSize`.
+    pub allocation_size: LargeInteger,
+    /// `EndOfFile`.
+    pub end_of_file: LargeInteger,
+    /// `FileAttributes`.
+    pub file_attributes: u32,
+}
+
+impl NetworkOpenInformation {
+    /// Encodes the structure, including its four trailing padding bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(56);
+        for t in [
+            self.creation_time,
+            self.last_access_time,
+            self.last_write_time,
+            self.change_time,
+            self.allocation_size,
+            self.end_of_file,
+        ] {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out.extend_from_slice(&self.file_attributes.to_le_bytes());
+        out.resize(56, 0);
+        out
+    }
+}
+
+/// `FILE_ATTRIBUTE_*` values, from `winnt.h`.
+pub mod attribute {
+    /// `FILE_ATTRIBUTE_READONLY`.
+    pub const READONLY: u32 = 0x0000_0001;
+    /// `FILE_ATTRIBUTE_HIDDEN`.
+    pub const HIDDEN: u32 = 0x0000_0002;
+    /// `FILE_ATTRIBUTE_SYSTEM`.
+    pub const SYSTEM: u32 = 0x0000_0004;
+    /// `FILE_ATTRIBUTE_DIRECTORY`.
+    pub const DIRECTORY: u32 = 0x0000_0010;
+    /// `FILE_ATTRIBUTE_ARCHIVE`.
+    pub const ARCHIVE: u32 = 0x0000_0020;
+    /// `FILE_ATTRIBUTE_NORMAL`.
+    pub const NORMAL: u32 = 0x0000_0080;
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`.
+    pub const REPARSE_POINT: u32 = 0x0000_0400;
+}
+
 /// Encodes a UTF-16 sequence in little-endian bytes.
 #[must_use]
 pub fn utf16_bytes(units: &[u16]) -> Vec<u8> {
@@ -446,6 +506,7 @@ mod tests {
                 assert_eq!(size_of::<$t>(), $want, "{}", stringify!($t));
             }};
         }
+        same!(NetworkOpenInformation, 56);
         same!(BasicInformation, 40);
         same!(StandardInformation, 24);
         same!(InternalInformation, 8);

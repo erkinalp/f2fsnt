@@ -2547,3 +2547,82 @@ fn fsck_f2fs_and_dump_f2fs_accept_a_double_indirect_file() {
         .unwrap_or_else(|| panic!("fsck did not report the block count:\n{text}"));
     assert!(line.contains("[Ok..]"), "{line}");
 }
+
+/// The information classes the driver derives agree with what `dump.f2fs` decodes.
+///
+/// This is the cross-check that matters for `IRP_MJ_QUERY_INFORMATION`: the numbers a driver
+/// reports to a caller come from the inode, and the reference decoder prints its own reading of
+/// the same inode.  A derivation with the wrong unit -- `i_blocks` counted in sectors rather
+/// than blocks, which is what several filesystems do -- differs by a factor of eight here and
+/// is invisible anywhere else.
+#[test]
+fn the_information_classes_agree_with_dump_f2fs() {
+    let image = workspace_root().join("oracle/img/f2fs-base.img");
+    if !image.is_file() {
+        eprintln!("SKIP: build the oracle first (oracle/build-image.sh)");
+        return;
+    }
+    let dev = FileDevice::open_read_only(&image).expect("open read-only");
+    let fs = F2fs::mount(&dev).expect("mount");
+
+    // inode, name, size in bytes, is a directory, and its link count -- which for a directory
+    // is two, because `.` counts and so does the name it is reached by.
+    let cases: [(u32, &str, u64, bool, u32); 3] = [
+        (8, "hello.txt", 11, false, 1),
+        (16, "lvl2_first.bin", 12_124_160, false, 1),
+        (17, "many", 20480, true, 2),
+    ];
+    for (ino, name, size, is_dir, links) in cases {
+        let inode = fs.inode(ino).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let std_info = f2fs_nt::query::standard(&inode);
+        assert_eq!(std_info.end_of_file, size as i64, "{name}: EndOfFile");
+        assert_eq!(std_info.number_of_links, links, "{name}: links");
+        assert_eq!(std_info.directory, u8::from(is_dir), "{name}: Directory");
+        assert_eq!(
+            f2fs_nt::query::internal(&inode).index_number,
+            i64::from(ino),
+            "{name}: the file id is the inode number"
+        );
+        // The attributes say what the inode is.
+        let attributes = f2fs_nt::query::attributes_of(&inode);
+        let want = if is_dir {
+            f2fs_nt::info::attribute::DIRECTORY
+        } else {
+            f2fs_nt::info::attribute::ARCHIVE
+        };
+        assert_eq!(attributes & want, want, "{name}: attributes");
+
+        // The allocation size is `i_blocks` in bytes, which is the unit question a driver can
+        // get wrong by a factor; the relation is checked here rather than the number.
+        assert_eq!(
+            std_info.allocation_size,
+            (inode.i.i_blocks as i64) * 4096,
+            "{name}: AllocationSize is i_blocks in bytes"
+        );
+        let network = f2fs_nt::query::network_open(&inode);
+        assert_eq!(network.end_of_file, size as i64, "{name}: network EndOfFile");
+        assert_eq!(network.allocation_size, std_info.allocation_size, "{name}: the two agree");
+        assert_eq!(
+            network.file_attributes,
+            f2fs_nt::query::basic(&inode).file_attributes,
+            "{name}: and so do the attributes"
+        );
+
+        // And `dump.f2fs` prints its own reading of the same two numbers.
+        let out = Command::new("dump.f2fs")
+            .arg("-i")
+            .arg(ino.to_string())
+            .arg(&image)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("dump.f2fs");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for needle in [size.to_string(), inode.i.i_blocks.to_string()] {
+            assert!(text.contains(&needle), "{name}: dump.f2fs should report {needle}:\n{text}");
+        }
+    }
+}

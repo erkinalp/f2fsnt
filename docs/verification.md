@@ -437,6 +437,23 @@ arithmetic was not -- which is the same failure as an earlier round's mis-counte
 What is **not** done: nothing yet fills these from a real inode.  The classes are the buffers;
 the dispatch that populates them is still `Scaffold`, as `majors.rs` reports.
 
+## Running the suite
+
+Two environment facts cost real time and are written down here because they are not guessable
+from a failure message:
+
+* **`CARGO_INCREMENTAL=0` is required.**  Without it, `cargo test -p f2fs-core` intermittently
+  aborts in rustc -- *the compiler unexpectedly panicked. This is a bug*, with
+  `-C incremental=` in the flags -- and the abort is reported as a compile failure, not as the
+  flaky ICE it is.  It cost three tool calls to notice that the only difference from a passing
+  run was the variable;
+* **`-j 2`**, because the linker has segfaulted on this box under memory pressure with the
+  default job count.
+
+The Windows check is `cargo check --release --target x86_64-pc-windows-msvc`; without
+`--release` it fails on a crate that cannot unwind, which is correct (see its own section).
+
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run

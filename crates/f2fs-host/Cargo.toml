@@ -19,3 +19,6 @@ raw-volume = []
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+f2fs-nt = { path = "../f2fs-nt" }
