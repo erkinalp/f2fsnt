@@ -1,0 +1,144 @@
+# What is verified, and what is not
+
+This file exists for one reason: a claim in this repository should be checkable by
+someone who does not trust me. Everything below is either backed by a test that
+adjudicates against the reference tools, or listed as a boundary. Nothing is claimed
+on the strength of having read the Linux implementation.
+
+## The rule
+
+The reference tools are the authority, not this code:
+
+| tool | role |
+| --- | --- |
+| `mkfs.f2fs` | formats the ground-truth images |
+| `sload.f2fs` | writes a fixture tree into one |
+| `fsck.f2fs -f` | **the adjudicator**: a volume is accepted when `fsck` reports no `[FIX]`, no `[ASSERT]`, no `Error:` and no `[Not Ok`/`[Fail]` line |
+| `dump.f2fs -d 1` and `-i N` | the independent decoder, used to corroborate field-by-field |
+
+`oracle/build-image.sh` regenerates `oracle/img/f2fs-base.img` (256 MiB, `-l f2fsnt`)
+plus the fixture via `sload.f2fs`, checks it with `fsck.f2fs`, and captures
+`oracle/logs/dump-base.txt`. `oracle/img/f2fs-xattr.img` (64 MiB, `-C file_contexts`)
+covers the xattr index.
+
+Two habits the tooling forces, both learned the hard way: `dump.f2fs`'s `-s`, `-a`,
+`-n` and `-b` print *nothing* in this version (only `-d 1` and `-i N` work, the latter
+run with `< /dev/null`), and `fsck.f2fs` must be run with `-f` to reach its repairing
+path rather than stopping early.
+
+## Reading a real image
+
+`crates/f2fs-host/tests/oracle.rs` is the external suite; it is skipped with a printed
+`SKIP` when the reference tools or images are absent, so it never silently passes.
+
+| what it proves | test |
+| --- | --- |
+| geometry, areas and checkpoint fields agree with `dump.f2fs` | `structure_agrees_with_dump_f2fs` |
+| every path in the fixture reads back byte for byte — 624 inodes, 620 files, 27,701,042 bytes of content | `every_fixture_path_round_trips_byte_for_byte` |
+| the inline-data flag and the size agree | `inline_data_flag_implies_the_size_fits` |
+| the fixture's 601-entry directory really is hashed across dentry blocks | `large_directories_use_multiple_dentry_blocks` |
+| a literal colon in a name survives | `literal_colon_names_round_trip` |
+| a read-only device is reported read-only rather than failing | `a_read_only_device_is_reported_read_only` |
+| the extended attributes on the `-C file_contexts` image agree with `dump.f2fs`, `i_xattr_nid` included | `xattrs_agree_with_dump_f2fs` |
+| SIT, SSA and the node tree agree with the checkpoint | `sit_and_ssa_agree_with_the_checkpoint_and_the_node_tree` |
+| names at the UTF-16 boundary re-encode without loss | `every_name_survives_the_utf16_boundary` |
+| NT paths resolve against a real volume | `nt_paths_resolve_against_a_real_volume` |
+| the probe says mountable/unmountable for the right images | `probing_real_images_gives_the_right_verdict` |
+| a formatted volume is accepted | `a_formatted_volume_is_accepted_by_fsck_f2fs` |
+
+## Writing to one
+
+Every write-path test ends by running `fsck.f2fs` and requiring *repair-free* output
+with exact counters — `valid_block_count`, `valid_node_count`, `valid_inode_count`,
+`free segment_count matched with CP`, `SIT valid block bitmap checking`, `next block
+offset is free` and `other corrupted bugs` all `[Ok..]`. A test that only compared
+bytes would not notice a volume that fsck has to rescue.
+
+| operation | test |
+| --- | --- |
+| create a file | `fsck_f2fs_accepts_a_volume_this_writer_created_a_file_in` |
+| store a multi-block file | `fsck_f2fs_accepts_a_volume_this_writer_stored_a_data_file_in` |
+| unlink | `fsck_f2fs_accepts_a_volume_this_writer_unlinked_from` |
+| mkdir | `fsck_f2fs_accepts_a_volume_this_writer_made_a_directory_in` |
+| truncate (shrink) | `fsck_f2fs_accepts_a_volume_this_writer_truncated_a_file_in` |
+| rename | `fsck_f2fs_accepts_a_volume_this_writer_renamed_a_file_in` |
+| create and remove a whole lifecycle, ending at the exact formatted baseline | `fsck_f2fs_accepts_a_volume_after_a_full_create_and_remove_lifecycle` |
+| segment switching *and* a level-1 direct node: a 1200-block file spanning three data segments | `fsck_f2fs_accepts_a_volume_with_an_indirect_file_spanning_segments` |
+
+That last one exercises three things at once and is the strongest claim here: the
+volume is `0x4b4` blocks, `0x3` nodes, `0x2` inodes and `0x10` free segments, fsck
+repairs nothing, and every byte reads back through the inode's own addresses and
+through the direct node.
+
+## The tools built on that core
+
+* `f2fsnt ls -R` lists 620 files and `cat` reproduces 27,668,274 bytes byte for byte
+  against the fixture tree, and `f2fsnt check` reports `no problems found` on the real
+  `mkfs`+`sload` image (exit 0). The audit is a *check*, so the test that matters is
+  that it passes on a healthy volume — which is how its first version was falsified:
+  it demanded one block address per block the size implies, and a real hashed
+  directory legitimately has `i_addr[3] == 0`.
+* `f2format`'s output is accepted by `fsck.f2fs` repair-free and the feature it set is
+  visible to `dump.f2fs`; `--dry-run` is proven to write nothing by hashing the image
+  before and after (identical).
+
+## The format's rules, established by measurement
+
+These are the non-obvious facts this repository depends on. Each was found by
+measuring the reference tools, and each is enforced somewhere: a reader that ignored
+any of them would misread a real volume.
+
+| fact | where it matters |
+| --- | --- |
+| a data block's summary names its **holder**: the inode for a block in `i_addr`, the direct node for one past it, with the index *within that node* | `ssa.rs`, `fs.rs::data_block_ref`, `mutate.rs` |
+| that summary's `version` mirrors the **holder's** NAT version, so moving a node obliges carrying its data blocks' versions | `mutate.rs::rewrite_inode`, `set_ssa_version` |
+| the compacted data summary is `[HOT_DATA's NAT journal][COLD_DATA's SIT journal][the three cursors' entries]`, not a copy of a summary block | `format.rs::compact_data_summary` |
+| F2FS mixes two bit orders: MSB-first for SIT `valid_map` and the SIT/NAT version bitmaps, LSB-first for the dentry bitmap | `bit.rs` |
+| SIT and NAT have two homes selected by one bit per block in the checkpoint's tail, written before the CRC covers it | `checkpoint.rs`, `format.rs::write_pack` |
+| `i_addr` is not always an address array — a symlink stores its target there, an inline file its content, an inline-dentry directory its entries | `f2fsnt check` |
+| a missing address is legal twice over: a sparse hole, and a hashed directory's unused bucket slot | `f2fsnt check` |
+| `i_blocks` counts the direct node as well as the inode's own node | `mutate.rs::create_block_file` |
+| an emptied segment that is not a *current* segment becomes free, because fsck recomputes that count | `mutate.rs::free_block` |
+
+## Boundaries — what is *not* verified
+
+Stated plainly, because a boundary that is not written down looks like coverage.
+
+* **No Windows host.** `f2fs-nt` is compile-verified (`cargo check --release -p
+  f2fs-nt --target x86_64-pc-windows-msvc`) and nothing more: no IRP is ever
+  dispatched, and the dispatch table deliberately implements zero majors, which
+  `nothing_claims_to_be_implemented_that_is_not` asserts. There is no IRP-based
+  `BlockDevice`, so the driver cannot yet read a volume it claims.
+* **No live mount.** `/dev/fuse`, `/dev/loop*` and root are all absent on the build
+  host, so no kernel ever mounts one of these volumes. All access is through the
+  crate's own `BlockDevice` and the reference tools.
+* **Indirect nodes are one level deep.** A file past `923 + 1018` blocks is refused
+  (`a_file_needing_a_second_level_of_indirect_nodes_is_refused`), not truncated.
+* **`truncate` refuses across a direct node**, because shrinking into one has to
+  rewrite it and carry the version of every block it still holds.
+* **Refused, by design, rather than attempted:** multi-device volumes; superblock
+  checksum formatting; `rmdir` of a non-empty or inline-dentry directory; creating in
+  an inline-dentry directory; cross-directory `rename`; truncating a directory;
+  growth via `truncate`; a second level of indirect nodes.
+* **No roll-forward recovery.** A dentry is written in place, so a crash between
+  metadata writes can leave an entry naming a nid the surviving checkpoint does not
+  map. The copy flip makes the *metadata* atomic; the dentry is not.
+* **One dentry block per directory chain** — the bucket layout is read correctly, but
+  no additional index level is ever built by the writer.
+* **ACLs are not implemented.** The representation is specified in
+  `nt-integration.md` §6.3 (POSIX ACL blob ↔ NT security descriptor), but no code
+  decodes or synthesises one.
+* **xattr *writing* is unverified.** `setfattr`/`getfattr` are not installed, so only
+  the read path agrees with `dump.f2fs`.
+* **Sparse files cannot be created**; holes are only read tolerantly.
+* **The initial free-nid scan is not reproduced** (`nat.rs`), which bounds how
+  quickly the writer finds a free node id after a volume is heavily used.
+* **`f2format --features`** can write `extra_attr` and nothing else; every other
+  feature is refused by name, because claiming a feature the writer does not honour
+  produces a volume that is wrong from birth.
+
+## Adding a claim
+
+State the test, name the tool that adjudicates it, and — if that tool cannot run
+here — say which host could run it. A capability with no test belongs in the boundary
+list above, not in a commit message.
