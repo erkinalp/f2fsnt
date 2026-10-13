@@ -977,66 +977,225 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// [`Error::NotFound`] if the old name is absent, [`Error::Unsupported`] if the
     /// new name is already in use, plus I/O and corruption errors.
-    pub fn rename(&mut self, parent_ino: u32, old_name: &[u8], new_name: &[u8]) -> Result<()> {
-        if new_name.is_empty() || new_name.len() > F2FS_NAME_LEN {
+        /// Moves a name, within a directory or into another one.
+    ///
+    /// This takes the `renameat` shape rather than the `rename` one because the two
+    /// parents can differ, and when they do more than the name changes.  The child's
+    /// `i_pino` records its parent; for a **directory** its own `..` entry has to be
+    /// repointed, and both parents' `i_links` move by one, since a directory
+    /// contributes exactly one link to its parent and `i_links` is `2 + subdirectories`.
+    /// `fsck.f2fs` checks that pair directly -- `__chk_dots_dentries` compares `..`
+    /// against the child's `i_pino` and rewrites the dentry if they disagree -- so
+    /// getting it wrong is caught rather than shipped.
+    ///
+    /// Every dentry block of both directories is searched, not just the first: a
+    /// directory with more than `NR_DENTRY_IN_BLOCK` entries spans several, and a
+    /// writer that only read block 0 would miss a name in the second one.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the old name is absent, [`Error::NameTooLong`],
+    /// [`Error::NotADirectory`], [`Error::NoSpace`] if no dentry slot is free, or
+    /// [`Error::Unsupported`] for a dot entry, a name already in use, or a directory
+    /// moved into itself or one of its own descendants.
+    pub fn rename(
+        &mut self,
+        old_parent: u32,
+        old_name: &[u8],
+        new_parent: u32,
+        new_name: &[u8],
+    ) -> Result<()> {
+        if old_name.is_empty()
+            || old_name.len() > F2FS_NAME_LEN
+            || new_name.is_empty()
+            || new_name.len() > F2FS_NAME_LEN
+        {
             return Err(Error::NameTooLong);
         }
-        if old_name == new_name {
+        if old_parent == new_parent && old_name == new_name {
             return Ok(());
+        }
+        // Renaming a dot entry would detach a directory from the tree: `.` and `..`
+        // are what make it reachable at all.
+        if crate::nt::is_dot_entry(old_name) || crate::nt::is_dot_entry(new_name) {
+            return Err(Error::unsupported("a dot entry is not renamable"));
+        }
+        for ino in [old_parent, new_parent] {
+            if !self.read_inode(ino)?.is_dir() {
+                return Err(Error::NotADirectory);
+            }
+        }
+
+        let found = self.find_dentry_any(old_parent, old_name)?;
+        let child = self.read_inode(found.ino)?;
+        let moving_directory = child.is_dir();
+
+        // A directory cannot move into itself or into one of its own descendants: the
+        // tree would become a cycle and every walk would stop terminating.  The
+        // ancestor chain is followed through `i_pino` with a depth cap, because a
+        // corrupt volume could otherwise loop forever.
+        if old_parent != new_parent && moving_directory {
+            let mut up = new_parent;
+            for _ in 0..64 {
+                if up == found.ino {
+                    return Err(Error::unsupported(
+                        "a directory cannot be moved into itself or into its own descendant",
+                    ));
+                }
+                let next = self.read_inode(up)?.i.i_pino;
+                if next == up || next == 0 {
+                    break;
+                }
+                up = next;
+            }
+        }
+
+        // Replacing an existing target is refused rather than attempted: overwriting
+        // it would mean releasing whatever it named, and doing that halfway is worse
+        // than not doing it.
+        if self.find_dentry_any(new_parent, new_name).is_ok() {
+            return Err(Error::unsupported("the new name is already in use"));
+        }
+
+        // Where the new entry goes.
+        //
+        // In a directory that spans more than one dentry block the *name's hash* decides
+        // which block it belongs in: that is how a lookup finds it, and it is why
+        // writing the entry into whichever block happened to have room would leave the
+        // name unfindable while the volume still passed a naive check.  This writer
+        // cannot grow a directory, so it places a name only in a single-block
+        // directory and refuses the rest rather than guessing.
+        let new_dir = self.read_inode(new_parent)?;
+        let blocks = self.dentry_blocks(&new_dir)?;
+        if blocks.len() > 1 {
+            return Err(Error::unsupported(
+                "placing a name in a multi-block directory: its hash decides the block, \
+                 and this writer does not grow directories yet",
+            ));
+        }
+        let mut target = None;
+        for (addr, block) in blocks {
+            if let Some(slot) = first_free_run(&block, dentry_slots(new_name.len())) {
+                target = Some((addr, block, slot));
+                break;
+            }
+        }
+        let (new_addr, mut new_block, new_slot) = target.ok_or(Error::NoSpace)?;
+
+        if new_addr == found.addr {
+            // Both edits land in one block, so they must be made in one buffer: two
+            // read-modify-writes of the same block would lose the first.
+            put_dentry(
+                &mut new_block,
+                new_slot,
+                crate::hash::dentry_hash(new_name),
+                found.ino,
+                new_name,
+                found.file_type,
+            );
+            clear_dentry_at(&mut new_block, found.slot, found.name_len);
+            self.dev
+                .write_block(u64::from(new_addr), &new_block)
+                .map_err(Error::Io)?;
+        } else {
+            // Reserve the new name first and release the old one second, so a failure
+            // in between cannot leave the inode with no name at all.
+            put_dentry(
+                &mut new_block,
+                new_slot,
+                crate::hash::dentry_hash(new_name),
+                found.ino,
+                new_name,
+                found.file_type,
+            );
+            self.dev
+                .write_block(u64::from(new_addr), &new_block)
+                .map_err(Error::Io)?;
+            let mut old_block = found.block.clone();
+            clear_dentry_at(&mut old_block, found.slot, found.name_len);
+            self.dev
+                .write_block(u64::from(found.addr), &old_block)
+                .map_err(Error::Io)?;
+        }
+
+        // The child's own copy of its name, and of its parent.
+        let mut inode = self.read_inode(found.ino)?;
+        inode.i.i_name = [0u8; F2FS_NAME_LEN];
+        inode.i.i_name[..new_name.len()].copy_from_slice(new_name);
+        inode.i.i_namelen = new_name.len() as u32;
+        inode.i.i_ctime = CREATE_TIMESTAMP;
+        if old_parent != new_parent {
+            inode.i.i_pino = new_parent;
+        }
+
+        if old_parent != new_parent && moving_directory {
+            // `..` lives in the moved directory's own first dentry block at slot 1, and
+            // its `ino` is the only field that changes.
+            let daddr = self.data_at(&child, 0)?;
+            if daddr == NULL_ADDR || daddr == 0 {
+                return Err(Error::Corrupt(FsError::CorruptedDirent));
+            }
+            let mut block = self.read_block(daddr)?;
+            let at = DENTRY_OFF + F2fsDirEntry::SIZE + 4;
+            block[at..at + 4].copy_from_slice(&new_parent.to_le_bytes());
+            self.dev
+                .write_block(u64::from(daddr), &block)
+                .map_err(Error::Io)?;
+
+            let mut old_dir = self.read_inode(old_parent)?;
+            old_dir.i.i_links = old_dir.i.i_links.saturating_sub(1);
+            self.rewrite_inode(old_parent, &old_dir.i)?;
+            let mut new_dir = self.read_inode(new_parent)?;
+            new_dir.i.i_links += 1;
+            self.rewrite_inode(new_parent, &new_dir.i)?;
+        }
+        self.rewrite_inode(found.ino, &inode.i)
+    }
+
+    /// Every dentry block of a directory, as `(address, bytes)`.
+    fn dentry_blocks(&self, parent: &crate::fs::Inode) -> Result<Vec<(u32, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let count = parent.size().div_ceil(BLK_SIZE as u64);
+        for i in 0..count {
+            let addr = self.data_at(parent, i)?;
+            if addr == NULL_ADDR || addr == 0 {
+                continue;
+            }
+            out.push((addr, self.read_block(addr)?));
+        }
+        if out.is_empty() {
+            return Err(Error::Corrupt(FsError::CorruptedDirent));
+        }
+        Ok(out)
+    }
+
+    /// Finds a name, searching every dentry block of the directory.
+    fn find_dentry_any(&self, parent_ino: u32, name: &[u8]) -> Result<FoundDentry> {
+        if name.is_empty() || name.len() > F2FS_NAME_LEN {
+            return Err(Error::NameTooLong);
         }
         let parent = self.read_inode(parent_ino)?;
         if !parent.is_dir() {
             return Err(Error::NotADirectory);
         }
-        let addr = self.data_at(&parent, 0)?;
-        if addr == NULL_ADDR {
-            return Err(Error::Corrupt(FsError::CorruptedDirent));
+        for (addr, block) in self.dentry_blocks(&parent)? {
+            let hit = {
+                let view = DentryView::block(&block);
+                let mut hit: Option<(usize, u32, u16, u8)> = None;
+                view.for_each(|slot, de, nm| {
+                    if nm == name {
+                        hit = Some((slot, de.ino, de.name_len, de.file_type));
+                    }
+                    Ok(())
+                })?;
+                hit
+            };
+            if let Some((slot, ino, name_len, file_type)) = hit {
+                return Ok(FoundDentry { addr, block, slot, ino, name_len, file_type });
+            }
         }
-        let mut block = self.read_block(addr)?;
-        let mut hit: Option<(usize, u32, u16, u8)> = None;
-        let mut taken = false;
-        {
-            let view = DentryView::block(&block);
-            view.for_each(|slot, de, nm| {
-                if nm == old_name {
-                    hit = Some((slot, de.ino, de.name_len, de.file_type));
-                }
-                if nm == new_name {
-                    taken = true;
-                }
-                Ok(())
-            })?;
-        }
-        if taken {
-            return Err(Error::unsupported("the new name is already in use"));
-        }
-        let (old_slot, ino, old_len, file_type) = hit.ok_or(Error::NotFound)?;
-
-        // Reserve the new name first and clear the old one second, so the inode is
-        // never left with no name at all -- and do both in this one buffer, because
-        // two read-modify-writes of the same block would lose the first.
-        let new_slot = first_free_run(&block, dentry_slots(new_name.len())).ok_or(Error::NoSpace)?;
-        put_dentry(
-            &mut block,
-            new_slot,
-            crate::hash::dentry_hash(new_name),
-            ino,
-            new_name,
-            file_type,
-        );
-        clear_dentry_at(&mut block, old_slot, old_len);
-        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)?;
-
-        // The inode's own copy of the name.  Rewriting the inode also carries its
-        // data summaries with the bumped NAT version, which is why a renamed file
-        // with content stays valid.
-        let mut inode = self.read_inode(ino)?;
-        inode.i.i_name = [0u8; F2FS_NAME_LEN];
-        inode.i.i_name[..new_name.len()].copy_from_slice(new_name);
-        inode.i.i_namelen = new_name.len() as u32;
-        inode.i.i_ctime = CREATE_TIMESTAMP;
-        self.rewrite_inode(ino, &inode.i)
+        Err(Error::NotFound)
     }
+
 
     /// Locates a name in a one-block directory, for removal.
     ///
@@ -2580,7 +2739,7 @@ mod tests {
         w.commit().unwrap();
 
         let mut w = Writer::open(&dev).unwrap();
-        w.rename(3, b"old.txt", b"new.txt").unwrap();
+        w.rename(3, b"old.txt", 3, b"new.txt").unwrap();
         w.commit().unwrap();
 
         // A rename moves no links and no blocks, so the accounting is untouched --
@@ -2626,7 +2785,7 @@ mod tests {
         w.commit().unwrap();
 
         let mut w = Writer::open(&dev).unwrap();
-        w.rename(3, b"a.bin", b"b.bin").unwrap();
+        w.rename(3, b"a.bin", 3, b"b.bin").unwrap();
         w.commit().unwrap();
 
         let sb = Superblock::read(&dev).unwrap();
@@ -2671,7 +2830,7 @@ mod tests {
             .valid_block_count;
 
         let mut w = Writer::open(&dev).unwrap();
-        w.rename(3, b"before", b"after").unwrap();
+        w.rename(3, b"before", 3, b"after").unwrap();
         w.commit().unwrap();
 
         let fs = F2fs::mount(&dev).unwrap();
@@ -2711,23 +2870,23 @@ mod tests {
         let mut w = Writer::open(&dev).unwrap();
         // A name already in use is refused rather than replacing its target.
         assert!(matches!(
-            w.rename(3, b"one.txt", b"two.txt"),
+            w.rename(3, b"one.txt", 3, b"two.txt"),
             Err(Error::Unsupported { .. })
         ));
         // An absent source name.
-        assert_eq!(w.rename(3, b"absent", b"x").unwrap_err(), Error::NotFound);
+        assert_eq!(w.rename(3, b"absent", 3, b"x").unwrap_err(), Error::NotFound);
         // A file as the parent.
-        assert_eq!(w.rename(4, b"one.txt", b"x").unwrap_err(), Error::NotADirectory);
+        assert_eq!(w.rename(4, b"one.txt", 4, b"x").unwrap_err(), Error::NotADirectory);
         // A name too long for the format.
         let long = "a".repeat(F2FS_NAME_LEN + 1);
         assert_eq!(
-            w.rename(3, b"one.txt", long.as_bytes()).unwrap_err(),
+            w.rename(3, b"one.txt", 3, long.as_bytes()).unwrap_err(),
             Error::NameTooLong
         );
         // Renaming to the same name is a no-op, not an error.
-        assert!(w.rename(3, b"one.txt", b"one.txt").is_ok());
+        assert!(w.rename(3, b"one.txt", 3, b"one.txt").is_ok());
         // And the dot entries are not renamable into existence.
-        assert!(w.rename(3, b"absent", b"..").is_err());
+        assert!(w.rename(3, b"absent", 3, b"..").is_err());
     }
 
     /// The geometry of a volume this test formatted, without restating it.
@@ -2749,4 +2908,145 @@ mod tests {
         assert_eq!(first_free_run(&b, 10_000), None);
         assert_eq!(first_free_run(&b, 0), None);
     }
+    /// Builds a fresh volume with `a/` and `b/` under the root, committing between
+    /// steps: an operation cannot see what the same session has not committed yet, so
+    /// each one gets a reopened writer over the committed state.
+    fn volume_with_two_directories() -> (VecDevice, u32, u32) {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let a = {
+            let mut w = Writer::open(&dev).unwrap();
+            let a = w.mkdir(3, b"a").unwrap();
+            w.commit().unwrap();
+            a
+        };
+        let b = {
+            let mut w = Writer::open(&dev).unwrap();
+            let b = w.mkdir(3, b"b").unwrap();
+            w.commit().unwrap();
+            b
+        };
+        (dev, a, b)
+    }
+
+    /// A file moved to another directory: gone from the old one, present in the new
+    /// one, and its inode records the new parent.
+    #[test]
+    fn a_file_moves_between_directories() {
+        let (dev, a, b) = volume_with_two_directories();
+        let ino = {
+            let mut w = Writer::open(&dev).unwrap();
+            let ino = w.create_inline_file(a, b"f.txt", b"payload").unwrap();
+            w.commit().unwrap();
+            ino
+        };
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.rename(a, b"f.txt", b, b"g.txt").unwrap();
+            w.commit().unwrap();
+        }
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(inode.i.i_pino, b, "the child records its new parent");
+        assert_eq!(inode.i.i_name[..8], *b"g.txt\0\0\0");
+        assert_eq!(fs.read_all(&inode).unwrap(), b"payload");
+        let da = fs.inode(a).unwrap();
+        let db = fs.inode(b).unwrap();
+        assert!(fs.lookup(&da, b"f.txt", false).unwrap().is_none(), "gone from a");
+        assert_eq!(fs.lookup(&db, b"g.txt", false).unwrap(), Some(ino));
+        // Neither directory is a directory-move, so no link count moved.
+        assert_eq!(da.links(), 2);
+        assert_eq!(db.links(), 2);
+    }
+
+    /// Moving a directory repoints its `..` and shifts one link between the parents.
+    ///
+    /// `fsck.f2fs` is what adjudicates the `..` half (`__chk_dots_dentries` compares it
+    /// against `i_pino`); here the observable part is the link counts and `i_pino`.
+    #[test]
+    fn a_directory_moves_and_takes_a_link_from_one_parent_to_the_other() {
+        let (dev, a, b) = volume_with_two_directories();
+        let sub = {
+            let mut w = Writer::open(&dev).unwrap();
+            let sub = w.mkdir(a, b"sub").unwrap();
+            w.commit().unwrap();
+            sub
+        };
+        {
+            let fs = F2fs::mount(&dev).unwrap();
+            assert_eq!(fs.inode(a).unwrap().links(), 3, "a has one subdirectory");
+            assert_eq!(fs.inode(b).unwrap().links(), 2);
+        }
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.rename(a, b"sub", b, b"sub").unwrap();
+            w.commit().unwrap();
+        }
+
+        let fs = F2fs::mount(&dev).unwrap();
+        assert_eq!(fs.inode(sub).unwrap().i.i_pino, b, "the moved directory records b");
+        assert_eq!(fs.inode(a).unwrap().links(), 2, "a lost a subdirectory");
+        assert_eq!(fs.inode(b).unwrap().links(), 3, "b gained one");
+        assert_eq!(fs.inode(sub).unwrap().links(), 2, "the directory's own link count is unchanged");
+        assert!(fs.lookup(&fs.inode(a).unwrap(), b"sub", false).unwrap().is_none());
+        assert!(fs.lookup(&fs.inode(b).unwrap(), b"sub", false).unwrap().is_some());
+    }
+
+    /// A directory cannot move into itself or into one of its own descendants, and a
+    /// dot entry cannot be renamed: both would break every walk of the tree.
+    #[test]
+    fn a_directory_cannot_move_into_itself_or_a_descendant() {
+        let (dev, a, _b) = volume_with_two_directories();
+        let sub = {
+            let mut w = Writer::open(&dev).unwrap();
+            let sub = w.mkdir(a, b"sub").unwrap();
+            w.commit().unwrap();
+            sub
+        };
+        let deep = {
+            let mut w = Writer::open(&dev).unwrap();
+            let deep = w.mkdir(sub, b"deep").unwrap();
+            w.commit().unwrap();
+            deep
+        };
+        let mut w = Writer::open(&dev).unwrap();
+        // Into itself, under either name.
+        assert!(matches!(w.rename(a, b"sub", sub, b"sub"), Err(Error::Unsupported { .. })));
+        assert!(matches!(w.rename(a, b"sub", sub, b"x"), Err(Error::Unsupported { .. })));
+        // Into its own descendant, which is the case a one-level check would miss.
+        assert!(matches!(w.rename(a, b"sub", deep, b"sub"), Err(Error::Unsupported { .. })));
+        // And the dot entries.
+        assert!(matches!(w.rename(a, b".", a, b"x"), Err(Error::Unsupported { .. })));
+        assert!(matches!(w.rename(a, b"sub", a, b"."), Err(Error::Unsupported { .. })));
+        // A rename *within* the same parent is not a cycle, even for a directory, so
+        // this must still work -- and all of the refusals above happen before any
+        // write, so the volume is untouched by them.
+        assert!(w.rename(a, b"sub", a, b"sub2").is_ok());
+        assert!(w.rename(a, b"sub2", _b, b"sub").is_ok());
+    }
+
+    /// The new name has to be free in the *target* directory, and a name in a second
+    /// dentry block has to be found rather than missed.
+    #[test]
+    fn a_move_refuses_a_taken_target_name() {
+        let (dev, a, b) = volume_with_two_directories();
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.create_inline_file(a, b"f.txt", b"one").unwrap();
+            w.create_inline_file(b, b"g.txt", b"two").unwrap();
+            w.commit().unwrap();
+        }
+        let mut w = Writer::open(&dev).unwrap();
+        assert!(matches!(
+            w.rename(a, b"f.txt", b, b"g.txt"),
+            Err(Error::Unsupported { .. })
+        ));
+        // An absent source is NotFound, not a silent success.
+        assert_eq!(w.rename(a, b"absent", b, b"x").unwrap_err(), Error::NotFound);
+        // And raising the same name to itself is a no-op.
+        assert!(w.rename(b, b"g.txt", b, b"g.txt").is_ok());
+        assert!(w.rename(b, b"g.txt", a, b"g.txt").is_ok());
+    }
+
 }

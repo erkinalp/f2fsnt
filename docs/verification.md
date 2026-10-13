@@ -112,6 +112,10 @@ Stated plainly, because a boundary that is not written down looks like coverage.
 * **No live mount.** `/dev/fuse`, `/dev/loop*` and root are all absent on the build
   host, so no kernel ever mounts one of these volumes. All access is through the
   crate's own `BlockDevice` and the reference tools.
+* **A name can only be placed in a single-block directory.**  In a directory that
+  spans several dentry blocks the name's *hash* decides which block it belongs in, and
+  the writer cannot yet grow a directory or choose a block by hash, so it refuses
+  rather than writing an entry a lookup would never find.
 * **Indirect nodes are one level deep.** A file past `923 + 1018` blocks is refused
   (`a_file_needing_a_second_level_of_indirect_nodes_is_refused`), not truncated.
 * **`truncate` refuses across a direct node**, because shrinking into one has to

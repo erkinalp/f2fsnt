@@ -1301,7 +1301,7 @@ fn fsck_f2fs_accepts_a_volume_this_writer_stored_a_data_file_in() {
         let len = if b == 2 { 500 } else { 4096 };
         let mut blk = vec![0u8; len];
         for (i, x) in blk.iter_mut().enumerate() {
-            *x = if i < 8 { (b as u8) } else { ((b * 31 + i as u64 * 17) & 0xff) as u8 };
+            *x = if i < 8 { b as u8 } else { ((b * 31 + i as u64 * 17) & 0xff) as u8 };
         }
         content.extend_from_slice(&blk);
     }
@@ -1858,7 +1858,7 @@ fn fsck_f2fs_accepts_a_volume_this_writer_renamed_a_file_in() {
     };
 
     let mut w = f2fs_core::Writer::open(&dev).expect("reopen");
-    w.rename(3, b"before.bin", b"after.bin").expect("rename");
+    w.rename(3, b"before.bin", 3, b"after.bin").expect("rename");
     w.commit().expect("commit");
     dev.flush().expect("flush");
 
@@ -2028,4 +2028,194 @@ fn fsck_f2fs_accepts_a_volume_with_an_indirect_file_spanning_segments() {
             .unwrap_or_else(|| panic!("fsck.f2fs did not run its {needle} check:\n{text}"));
         assert!(line.contains(want), "{why}: {line}");
     }
+}
+
+/// A cross-directory move changes more than a name: the child's `i_pino`, and for a
+/// **directory** its own `..` entry plus one link between the two parents.  `fsck.f2fs`
+/// checks that pair directly (`__chk_dots_dentries` compares `..` against `i_pino` and
+/// rewrites the dentry when they disagree), so this is the test that adjudicates it.
+#[test]
+fn fsck_f2fs_accepts_a_volume_this_writer_moved_a_directory_across() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-move.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // One operation per commit, because an operation cannot see what the same session
+    // has not committed yet.
+    let a = one_op(&dev, |w| w.mkdir(3, b"a").unwrap());
+    let b = one_op(&dev, |w| w.mkdir(3, b"b").unwrap());
+    let sub = one_op(&dev, |w| w.mkdir(a, b"sub").unwrap());
+    let leaf = one_op(&dev, |w| w.create_inline_file(sub, b"leaf.txt", b"under sub").unwrap());
+    // a has one subdirectory, so `i_links` is 2 + 1; b has none.
+    {
+        let fs = F2fs::mount(&dev).expect("mount");
+        assert_eq!(fs.inode(a).expect("a").links(), 3);
+        assert_eq!(fs.inode(b).expect("b").links(), 2);
+    }
+
+    one_op(&dev, |w| {
+        w.rename(a, b"sub", b, b"sub").expect("move the directory");
+        0
+    });
+
+    let fs = F2fs::mount(&dev).expect("mount");
+    let sub_inode = fs.inode(sub).expect("sub");
+    assert_eq!(sub_inode.i.i_pino, b, "the moved directory records its new parent");
+    assert_eq!(sub_inode.links(), 2, "its own link count does not change");
+    assert_eq!(fs.inode(a).expect("a").links(), 2, "a lost a subdirectory");
+    assert_eq!(fs.inode(b).expect("b").links(), 3, "b gained one");
+    assert!(fs.lookup(&fs.inode(a).expect("a"), b"sub", false).unwrap().is_none());
+    assert_eq!(fs.lookup(&fs.inode(b).expect("b"), b"sub", false).unwrap(), Some(sub));
+    // The child is still reachable *through* its new parent, at the same inode.
+    let found = fs.lookup_path("b/sub/leaf.txt").expect("lookup through the new parent");
+    assert_eq!(found.ino, leaf);
+    assert_eq!(fs.read_all(&found).expect("read"), b"under sub");
+
+    // And `..` itself, decoded here rather than trusted to fsck: fsck *fixes* a wrong
+    // `..` rather than failing, so the repair-free run below would hide the mistake
+    // this assertion catches.
+    let dot_block = fs.data_blkaddr(&sub_inode, 0).expect("sub's dentry block");
+    let mut raw = vec![0u8; f2fs_core::layout::BLK_SIZE];
+    dev.read_block(u64::from(dot_block), &mut raw).expect("read");
+    let at = f2fs_core::layout::DENTRY_OFF + f2fs_core::layout::F2fsDirEntry::SIZE + 4;
+    let dotdot = u32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
+    assert_eq!(dotdot, b, "`..` must name the new parent, not the old one");
+
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after a cross-directory directory move ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.starts_with("[FIX]")
+                || l.starts_with("[ASSERT]")
+                || l.starts_with("Error:")
+                || l.contains("[Not Ok")
+                || l.contains("[Fail]")
+        })
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+}
+
+/// A name in a directory's *later* dentry block has to be found, not just one in the
+/// first block.
+///
+/// This is the one place the case can be built: the writer cannot yet grow a directory
+/// past its first dentry block, so a name in a later one can only come from a real
+/// image -- and the fixture's `many` holds 601 entries across five blocks.  `readdir`
+/// walks those blocks in order, so the tail of the listing is in the last block, and a
+/// block-0-only search would have returned `NotFound` for every name renamed here.
+#[test]
+fn a_multi_block_directory_refuses_a_rename_and_leaves_the_volume_byte_identical() {
+    let root = workspace_root();
+    let base = root.join("oracle/img/f2fs-base.img");
+    if !base.is_file() {
+        eprintln!("SKIP: build the oracle first (oracle/build-image.sh)");
+        return;
+    }
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-many-rename.img");
+    std::fs::copy(&base, &image).expect("copy the fixture");
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    let many = {
+        let fs = F2fs::mount(&dev).expect("mount");
+        let root_ino = fs.inode(3).expect("root");
+        let many = fs.lookup(&root_ino, b"many", false).expect("lookup").expect("many");
+        let inode = fs.inode(many).expect("many inode");
+        assert!(
+            inode.size() > (f2fs_core::layout::BLK_SIZE as u64),
+            "this test is only meaningful if the directory spans blocks, size {}",
+            inode.size()
+        );
+        let mut names = Vec::new();
+        fs.readdir(&inode, |e| {
+            names.push(e.name.clone());
+            Ok(())
+        })
+        .expect("readdir");
+        assert!(names.len() > 400, "expected hundreds of entries, found {}", names.len());
+        let tail: Vec<Vec<u8>> = names[names.len() - 25..].to_vec();
+        assert_eq!(tail.len(), 25);
+        (many, tail)
+    };
+    let (many, tail) = many;
+
+    // Placing a name in a *hashed multi-block* directory is refused rather than
+    // guessed: the block a name belongs in is decided by its hash, so an entry written
+    // into whichever block had room would be unfindable -- and the volume would still
+    // pass fsck, which makes that the worst possible failure.  Nothing may be written.
+    let before = file_hash(&image);
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        for name in tail.iter() {
+            let outcome = w.rename(many, name, many, b"renamed-000");
+            assert!(
+                matches!(outcome, Err(f2fs_core::error::Error::Unsupported { .. })),
+                "renaming {name:?} in a multi-block directory must be refused, got {outcome:?}"
+            );
+        }
+    }
+    assert_eq!(file_hash(&image), before, "a refused rename must write nothing");
+
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after renaming inside a multi-block directory ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.starts_with("[FIX]")
+                || l.starts_with("[ASSERT]")
+                || l.starts_with("Error:")
+                || l.contains("[Not Ok")
+                || l.contains("[Fail]")
+        })
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+}
+
+/// A cheap whole-file hash, for asserting that a refused operation changed nothing.
+fn file_hash(path: &std::path::Path) -> u64 {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).expect("open for hashing");
+    let mut buf = vec![0u8; 1 << 20];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    loop {
+        let n = f.read(&mut buf).expect("read");
+        if n == 0 {
+            break;
+        }
+        for b in &buf[..n] {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Runs one operation in its own session and commits it, so the next operation sees
+/// the result: an operation cannot see what the same session has not committed yet.
+fn one_op(
+    dev: &dyn f2fs_core::blockdev::BlockDevice,
+    f: impl Fn(&mut f2fs_core::Writer) -> u32,
+) -> u32 {
+    let mut w = f2fs_core::Writer::open(dev).expect("open writer");
+    let out = f(&mut w);
+    w.commit().expect("commit");
+    out
 }
