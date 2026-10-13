@@ -468,6 +468,130 @@ impl<'d> Writer<'d> {
         Ok(nid)
     }
 
+    /// Creates a subdirectory.
+    ///
+    /// A directory is not free: it needs a block of its own holding `.` and `..`,
+    /// and its creation changes its parent's link count.  Because a node block
+    /// cannot be modified where it lies (see [`Writer::rewrite_inode`]), that one
+    /// field costs the parent an entire block: one allocated and one released.
+    ///
+    /// # Errors
+    /// As [`Writer::create_inline_file`], plus I/O and corruption errors.
+    pub fn mkdir(&mut self, parent_ino: u32, name: &[u8]) -> Result<u32> {
+        if name.is_empty() || name.len() > F2FS_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
+        let mut parent = self.read_inode(parent_ino)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        let mut target = self.prepare_dentry(parent_ino, name)?;
+
+        let nid = self.alloc_nid()?;
+        let (node_addr, node_blkoff) = self.alloc_node_block()?;
+        let (dir_addr, dir_blkoff) = self.alloc_data_block()?;
+
+        // The new directory's own block: `.` and `..` are real on-disk entries, not
+        // synthesised by the reader, which is why they must be written here.
+        self.write_dir_block(dir_addr, nid, parent_ino)?;
+
+        let mut inode = F2fsInode::read(&[0u8; NODE_BODY_SIZE]);
+        inode.i_mode = 0o040755;
+        inode.i_inline = 0;
+        inode.i_links = 2; // `.` and `..`
+        inode.i_size = BLK_SIZE as u64;
+        inode.i_blocks = 2; // its own node block and its dentry block
+        inode.i_atime = CREATE_TIMESTAMP;
+        inode.i_ctime = CREATE_TIMESTAMP;
+        inode.i_mtime = CREATE_TIMESTAMP;
+        inode.i_current_depth = 1;
+        inode.i_pino = parent_ino;
+        inode.i_namelen = name.len() as u32;
+        inode.i_name[..name.len()].copy_from_slice(name);
+        inode.i_addr[0] = dir_addr;
+        let mut body = alloc::vec![0u8; NODE_BODY_SIZE];
+        inode.write(&mut body);
+        self.write_node_block(node_addr, &body, nid, nid)?;
+        self.set_nat_entry(
+            nid,
+            F2fsNatEntry { version: 0, ino: nid, block_addr: node_addr },
+        )?;
+
+        let node_segno = self.geo.segno_of(node_addr);
+        self.mark_sit_live(node_segno, usize::from(node_blkoff))?;
+        self.write_ssa_entry(node_segno, usize::from(node_blkoff), nid, 0, SUM_TYPE_NODE)?;
+        let data_segno = self.geo.segno_of(dir_addr);
+        self.mark_sit_live(data_segno, usize::from(dir_blkoff))?;
+        self.write_ssa_entry(data_segno, usize::from(dir_blkoff), nid, 0, SUM_TYPE_DATA)?;
+
+        // The parent gains a link, which means rewriting the parent's inode.
+        parent.i.i_links += 1;
+        parent.i.i_mtime = CREATE_TIMESTAMP;
+        parent.i.i_ctime = CREATE_TIMESTAMP;
+        self.rewrite_inode(parent_ino, &parent.i)?;
+
+        self.commit_dentry(&mut target, name, nid, 2)?;
+        self.counters.valid_blocks += 2;
+        self.counters.valid_nodes += 1;
+        self.counters.valid_inodes += 1;
+        Ok(nid)
+    }
+
+    /// Rewrites an inode's node block.
+    ///
+    /// A node block cannot be modified where it lies.  The new content goes to a
+    /// freshly allocated block, the NAT entry is repointed at it with its version
+    /// bumped — so that a replay can tell a moved node from an in-place edit — and
+    /// the old block is released.  The two balance, since the inode is still one
+    /// live block before and after; the cost of changing a single field is a block
+    /// written and a block freed.
+    fn rewrite_inode(&mut self, ino: u32, inode: &F2fsInode) -> Result<()> {
+        let nat = Nat::empty();
+        let previous = nat.entry(self.dev, &self.geo, &self.ck, ino)?;
+        let (addr, blkoff) = self.alloc_node_block()?;
+        let mut body = alloc::vec![0u8; NODE_BODY_SIZE];
+        inode.write(&mut body);
+        self.write_node_block(addr, &body, ino, ino)?;
+        // The new block is live...
+        self.counters.valid_blocks += 1;
+        let segno = self.geo.segno_of(addr);
+        self.mark_sit_live(segno, usize::from(blkoff))?;
+        self.write_ssa_entry(segno, usize::from(blkoff), ino, 0, SUM_TYPE_NODE)?;
+        self.set_nat_entry(
+            ino,
+            F2fsNatEntry {
+                version: previous.version.wrapping_add(1),
+                ino,
+                block_addr: addr,
+            },
+        )?;
+        // ...and the old one is released, which is what keeps the two balanced.
+        if previous.block_addr != NULL_ADDR && previous.block_addr != 0 {
+            self.free_block(previous.block_addr)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a directory's own block, holding exactly `.` and `..`.
+    fn write_dir_block(&self, addr: u32, self_ino: u32, parent_ino: u32) -> Result<()> {
+        let mut block = alloc::vec![0u8; BLK_SIZE];
+        let entries: [(&[u8], u32); 2] = [(b".", self_ino), (b"..", parent_ino)];
+        for (slot, (name, ino)) in entries.iter().enumerate() {
+            let de = F2fsDirEntry {
+                // The dot entries hash to zero by definition.
+                hash_code: F2FS_DOT_HASH,
+                ino: *ino,
+                name_len: name.len() as u16,
+                file_type: 2, // F2FS_FT_DIR
+            };
+            de.write(&mut block[DENTRY_OFF + slot * F2fsDirEntry::SIZE..]);
+            let noff = FILENAME_OFF + slot * F2FS_SLOT_LEN;
+            block[noff..noff + name.len()].copy_from_slice(name);
+            crate::bit::set_bit_le(slot, &mut block[..]);
+        }
+        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
+    }
+
     /// Removes a name from a directory and releases what it referred to.
     ///
     /// This is the first operation that gives storage *back*, so it is the mirror
@@ -1426,6 +1550,116 @@ mod tests {
         w.commit().unwrap();
         let mut w = Writer::open(&dev).unwrap();
         assert_eq!(w.unlink(4, b"file.txt").unwrap_err(), Error::NotADirectory);
+    }
+
+    /// `mkdir` needs its own dentry block and changes its parent's link count, so
+    /// it is the first operation to exercise [`Writer::rewrite_inode`].
+    #[test]
+    fn mkdir_creates_a_directory_with_its_own_dot_entries() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let baseline = Checkpoint::read(&dev, &sb).unwrap().raw.valid_block_count;
+        assert_eq!(baseline, 2);
+
+        let mut w = Writer::open(&dev).unwrap();
+        let dir = w.mkdir(3, b"sub").unwrap();
+        assert_eq!(dir, 4);
+        // Exactly two blocks: the directory's node block and its dentry block.  The
+        // parent's rewrite is net zero, because it allocates one block and releases
+        // one -- which is the whole reason a single changed field costs a block.
+        assert_eq!(
+            w.counters().valid_blocks,
+            baseline + 2,
+            "a rewrite must be a move, not an extra block"
+        );
+        w.commit().unwrap();
+
+        let after = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(after.raw.valid_inode_count, 2);
+        assert_eq!(after.raw.valid_node_count, 2);
+        assert_eq!(after.raw.valid_block_count, baseline + 2);
+        // The reader refuses a SIT that disagrees with the checkpoint, so this is
+        // the real invariant behind the counters above.
+        let sit = Sit::load(&dev, &sb.geometry, &after).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), baseline + 2);
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(root.links(), 3, "a subdirectory adds a link to its parent");
+        // A rewrite must preserve every field it did not intend to change.  fsck's
+        // complaints about the rewritten root were all ones that follow from it
+        // believing the directory used *inline dentries*, so pin those fields.
+        assert_eq!(root.i.i_inline, 0, "the root must not claim inline dentries");
+        assert_eq!(root.i.i_blocks, 2, "a one-block directory");
+        assert_eq!(
+            root.i.i_addr[0], 5632,
+            "the root's dentry block must survive the rewrite"
+        );
+        assert_eq!(fs.lookup(&root, b"sub", false).unwrap(), Some(4));
+        let sub = fs.inode(4).unwrap();
+        assert!(sub.is_dir());
+        assert_eq!(sub.i.i_links, 2, "'.' and '..'");
+        assert_eq!(sub.i.i_pino, 3);
+        assert_eq!(sub.size(), BLK_SIZE as u64);
+        assert_eq!(sub.i.i_blocks, 2);
+        assert_eq!(&sub.i.i_name[..sub.i.i_namelen as usize], b"sub");
+        // `.` and `..` are real on-disk entries, so they must point where they say.
+        let mut names = Vec::new();
+        fs.readdir(&sub, |e| {
+            names.push((e.name.clone(), e.ino));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, vec![(b".".to_vec(), 4), (b"..".to_vec(), 3)]);
+
+        // A directory is refused by unlink, which needs rmdir.
+        let mut w = Writer::open(&dev).unwrap();
+        assert!(matches!(w.unlink(3, b"sub"), Err(Error::Unsupported { .. })));
+    }
+
+    #[test]
+    fn directories_nest_and_a_file_below_them_is_reachable() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        // A commit between each step: `read_inode` reads through the device, and a
+        // node created in the same session is not visible to it until it commits.
+        let mut w = Writer::open(&dev).unwrap();
+        let sub = w.mkdir(3, b"sub").unwrap();
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let deep = w.mkdir(sub, b"deep").unwrap();
+        w.commit().unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let leaf = w.create_inline_file(deep, b"leaf.txt", b"hello").unwrap();
+        w.commit().unwrap();
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert_eq!(root.links(), 3, "root gained one subdirectory");
+        assert_eq!(fs.inode(sub).unwrap().links(), 3, "sub gained one");
+        assert_eq!(fs.inode(deep).unwrap().links(), 2, "deep is a leaf directory");
+        assert_eq!(fs.inode(sub).unwrap().i.i_pino, 3);
+        assert_eq!(fs.inode(deep).unwrap().i.i_pino, sub);
+        assert_eq!(fs.inode(leaf).unwrap().i.i_pino, deep);
+        assert_eq!(fs.read_all(&fs.inode(leaf).unwrap()).unwrap(), b"hello");
+
+        // Reachable by walking the tree, and through the NT path resolver, which is
+        // the real consumer of all of this.
+        let path: Vec<u16> = "\\sub\\deep\\leaf.txt".encode_utf16().collect();
+        let by_path = crate::vfs::resolve_nt_path(&fs, &path, false).unwrap();
+        assert_eq!(by_path.ino, leaf);
+        // `..` follows the recorded parent, so the walk back up works too.
+        let back: Vec<u16> = "\\sub\\deep\\..\\..".encode_utf16().collect();
+        assert_eq!(crate::vfs::resolve_nt_path(&fs, &back, false).unwrap().ino, 3);
+
+        // And the whole tree is internally consistent according to the reader.
+        let sb = Superblock::read(&dev).unwrap();
+        let ck = Checkpoint::read(&dev, &sb).unwrap();
+        let sit = Sit::load(&dev, &sb.geometry, &ck).expect("SIT must load");
+        assert_eq!(sit.valid_blocks(), ck.raw.valid_block_count);
+        assert_eq!(ck.raw.valid_inode_count, 4, "root, sub, deep and the file");
+        assert_eq!(ck.raw.valid_node_count, 4, "one node block each");
     }
 
     #[test]
