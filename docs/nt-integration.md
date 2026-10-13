@@ -383,6 +383,45 @@ must be written down rather than improvised:
 
 with `r`→`FILE_GENERIC_READ`, `w`→`FILE_GENERIC_WRITE`, `x`→`FILE_GENERIC_EXECUTE`.
 
+### The other direction: NT SD → POSIX ACL
+
+This direction is a **synthesis**, not a translation, and it is strictly harder
+than deriving a DACL from an ACL.  There are no original POSIX bytes to fall back
+on — a freshly set security descriptor has never existed as a POSIX ACL — so it
+must be fully specified and then *checked*, not assumed.
+
+| POSIX requirement | Consequence for the synthesis |
+| --- | --- |
+| POSIX ACLs are **grant-only**: there is no deny entry | A DENY ACE has no representation.  Fold it into the permission bits of the entry it shadows (`ACL_USER`, `ACL_GROUP`, `ACL_USER_OBJ`, `ACL_GROUP_OBJ`, `ACL_OTHER`); if it shadows no entry, targets `Everyone`, or is `INHERIT_ONLY`, **fail the write** with `STATUS_INVALID_ACL`.  Silently ignoring a deny is a privilege escalation. |
+| `ACL_USER_OBJ`, `ACL_GROUP_OBJ`, `ACL_OTHER` are mandatory | An SD always yields at least a mode-equivalent triple.  `Owner` must be written consistently to **both** `i_uid` and `ACL_USER_OBJ` (and `Group` to `i_gid` and `ACL_GROUP_OBJ`) — writing one without the other yields an ACL that contradicts the inode. |
+| `ACL_MASK` becomes mandatory as soon as any named entry exists | It must be **synthesised**, and it must cover the union of the named entries and the group class.  Omitting it, or writing one that does not, produces an ACL Linux rejects as invalid. |
+| one access ACL, plus an optional default ACL | `OBJECT_INHERIT_ACE` / `CONTAINER_INHERIT_ACE` on a directory map to `system.posix_acl_default`; `INHERIT_ONLY_ACE`s belong there and *not* in the access ACL. |
+| a NULL DACL means "everyone full control" | That is **not** "no ACL": write mode `0777` and document it, because the reading is security-relevant in both directions. |
+| rights are only `r`/`w`/`x` | NT access masks must be *projected*: `DELETE` \| `FILE_WRITE_DATA` \| `FILE_APPEND_DATA` \| `FILE_WRITE_ATTRIBUTES` \| `FILE_WRITE_EA` → `w`; `FILE_READ_DATA` \| `FILE_READ_ATTRIBUTES` \| `FILE_READ_EA` \| `SYNCHRONIZE` → `r`; `FILE_EXECUTE` → `x`.  `WRITE_DAC` and `WRITE_OWNER` are **not** folded into `w` — in POSIX those are owner-only concepts, not grants to the group or other classes. |
+| a trivial ACL is stored by *absence* | If the synthesised ACL is exactly equivalent to `i_mode`, **omit** `system.posix_acl_access` instead of writing a redundant one.  `setfacl` behaves this way, and proliferating ACLs onto a volume where Linux had none is itself a round-trip defect. |
+
+### Close the synthesis with a fixed point
+
+Because SD → POSIX ACL is a synthesis, it should be validated rather than
+trusted: after computing the ACL, re-derive the security descriptor from it and
+compare **effective rights**, not bytes.  If they differ, the write fails instead
+of persisting an ACL that grants something other than what the caller asked for.
+The same check runs offline in `f2chk.exe` across a whole volume — the ACL
+analogue of the fast/slow symlink invariants — reporting every file where the
+stored ACL and its derived SD disagree.
+
+The two directions are therefore deliberately asymmetric:
+
+* **ACL → SD** is *derivation*: cheap, total, and reversible only through the
+  documented inverse.
+* **SD → ACL** is *synthesis*: partial by nature, must be allowed to fail, and is
+  only accepted once the fixed-point check passes.
+
+`Parameters\AclMapping=posix` (the default) exposes ACLs and routes SD writes
+through the synthesis above; `off` refuses ACL writes outright so the on-disk ACL
+is never touched; `ntfs` lets the SD win and regenerates the ACL, which is lossy
+by construction and therefore opt-in only.
+
 Three rules keep this round-trippable instead of merely plausible:
 
 1. **`system.posix_acl_default` has no NT equivalent and must be preserved
