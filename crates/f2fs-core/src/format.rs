@@ -556,11 +556,39 @@ fn write_ssa(
     Ok(written)
 }
 
-/// Writes one checkpoint pack and returns how many blocks it wrote.
-fn write_checkpoint_pack(
+/// Writes one checkpoint pack, deriving the summary blocks from the bootstrap
+/// state, and returns how many blocks it wrote.
+fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) -> Result<u64> {
+    // The bootstrap state has one live data block and one live node block, both
+    // belonging to the root inode.
+    let mut data_sum = alloc::vec![0u8; BLK_SIZE];
+    F2fsSummary { nid: ck.valid_inode_count, version: 0, ofs_in_node: 0 }
+        .write(&mut data_sum[..F2fsSummary::SIZE]);
+    SummaryFooter { entry_type: SUM_TYPE_DATA, check_sum: 0 }.write(&mut data_sum[SUM_FOOTER_OFF..]);
+
+    let mut node_sums = Vec::new();
+    for i in 0..NR_CURSEG_NODE_TYPE {
+        let mut b = alloc::vec![0u8; BLK_SIZE];
+        if i == 0 {
+            F2fsSummary { nid: 3, version: 0, ofs_in_node: 0 }.write(&mut b[..F2fsSummary::SIZE]);
+        }
+        SummaryFooter { entry_type: SUM_TYPE_NODE, check_sum: 0 }.write(&mut b[SUM_FOOTER_OFF..]);
+        node_sums.push(b);
+    }
+    write_pack(dev, base, ck, &[data_sum], &node_sums)
+}
+
+/// Writes one pack from caller-supplied summary blocks.
+///
+/// The pack layout is stated once, here, because getting it wrong is silent:
+/// `cp_pack_total_block_count` is checked against the tail block's version, but
+/// the *order* of the summaries is not recorded anywhere.
+pub(crate) fn write_pack(
     dev: &dyn BlockDevice,
     base: u64,
     ck: &F2fsCheckpoint,
+    data_summaries: &[Vec<u8>],
+    node_summaries: &[Vec<u8>],
 ) -> Result<u64> {
     let mut written = 0u64;
 
@@ -571,34 +599,18 @@ fn write_checkpoint_pack(
     let ofs = ck.checksum_offset as usize;
     cp_block[ofs..ofs + 4].copy_from_slice(&crc.to_le_bytes());
 
-    // Block `cp_pack_start_sum`: the compacted data summary.  Only the HOT_DATA
-    // cursor has entries, so one block is enough.
-    let mut data_sum = alloc::vec![0u8; BLK_SIZE];
-    F2fsSummary { nid: ck.valid_inode_count, version: 0, ofs_in_node: 0 }
-        .write(&mut data_sum[..F2fsSummary::SIZE]);
-    SummaryFooter { entry_type: SUM_TYPE_DATA, check_sum: 0 }
-        .write(&mut data_sum[SUM_FOOTER_OFF..]);
-
-    // Then the three node summaries: HOT_NODE holds the root inode, and its
-    // summary names the inode's own nid.
-    let mut node_sums = Vec::new();
-    for i in 0..NR_CURSEG_NODE_TYPE {
-        let mut b = alloc::vec![0u8; BLK_SIZE];
-        if i == 0 {
-            F2fsSummary { nid: 3, version: 0, ofs_in_node: 0 }
-                .write(&mut b[..F2fsSummary::SIZE]);
-        }
-        SummaryFooter { entry_type: SUM_TYPE_NODE, check_sum: 0 }
-            .write(&mut b[SUM_FOOTER_OFF..]);
-        node_sums.push(b);
-    }
-
     dev.write_block(base, &cp_block).map_err(Error::Io)?;
     written += 1;
-    dev.write_block(base + 1, &data_sum).map_err(Error::Io)?;
-    written += 1;
-    for (i, b) in node_sums.iter().enumerate() {
-        dev.write_block(base + 2 + i as u64, b).map_err(Error::Io)?;
+    // `cp_pack_start_sum` is the first summary block, and the data summaries come
+    // before the node summaries.
+    for (i, b) in data_summaries.iter().enumerate() {
+        dev.write_block(base + u64::from(ck.cp_pack_start_sum) + i as u64, b)
+            .map_err(Error::Io)?;
+        written += 1;
+    }
+    for (i, b) in node_summaries.iter().enumerate() {
+        dev.write_block(base + u64::from(ck.cp_pack_start_sum) + data_summaries.len() as u64 + i as u64, b)
+            .map_err(Error::Io)?;
         written += 1;
     }
     dev.write_block(base + u64::from(ck.cp_pack_total_block_count) - 1, &cp_block)

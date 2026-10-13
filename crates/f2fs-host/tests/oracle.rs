@@ -1186,3 +1186,87 @@ fn probing_real_images_gives_the_right_verdict() {
     assert_eq!(outcome, f2fs_core::ProbeOutcome::NotF2fs);
     assert_eq!(outcome.nt_status_name(), "STATUS_UNRECOGNIZED_VOLUME");
 }
+
+/// The acceptance test for the write path: `fsck.f2fs` must accept a volume this
+/// implementation formatted **and then created a file in**.
+///
+/// This is the write-direction oracle.  `fsck.f2fs` is an independent
+/// implementation, and the structures a create touches -- a node block, a NAT
+/// entry, the SIT bit and count, the SSA summary, a dentry and the checkpoint
+/// counters -- are exactly the ones it cross-checks.
+#[test]
+fn fsck_f2fs_accepts_a_volume_this_writer_created_a_file_in() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-created.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    let content = b"created by f2fs-core\n";
+    let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+    assert_eq!(w.counters().valid_blocks, 2, "a fresh volume has two live blocks");
+    let ino = w.create_inline_file(3, b"created.txt", content).expect("create");
+    assert_eq!(ino, 4);
+    assert_eq!(w.counters().valid_blocks, 3);
+    w.commit().expect("commit");
+    dev.flush().expect("flush");
+
+    // (1) our own reader sees the file with its content.
+    let fs = F2fs::mount(&dev).expect("mount");
+    let root = fs.inode(3).expect("root");
+    assert_eq!(fs.lookup(&root, b"created.txt", false).expect("lookup"), Some(4));
+    let inode = fs.inode(4).expect("new inode");
+    assert_eq!(fs.read_all(&inode).expect("read"), content);
+
+    // (2) dump.f2fs must see the inode, independently decoded.
+    let Ok(out) = Command::new("dump.f2fs").arg("-i").arg("4").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    };
+    let dtext = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // mode 0644 == 0x81a4 with the regular-file type bits.
+    assert!(
+        dtext.contains("0x     81a4") || dtext.contains("33188"),
+        "dump.f2fs did not show mode 0644 for inode 4:\n{dtext}"
+    );
+    assert!(dtext.contains("i_pino"), "dump.f2fs read the inode at all:\n{dtext}");
+
+    // (3) the oracle.
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs on a volume with a created file ---\n{text}");
+    assert!(
+        !text.contains("[Not Ok"),
+        "fsck.f2fs rejected the volume after a create:\n{text}"
+    );
+    assert!(
+        !text.to_ascii_lowercase().contains("fail"),
+        "fsck.f2fs reported a failure after a create:\n{text}"
+    );
+    for check in [
+        "valid_block_count matching with CP",
+        "valid_inode_count matched with CP",
+        "SIT valid block bitmap checking",
+        "next block offset is free",
+    ] {
+        assert!(text.contains(check), "fsck.f2fs did not reach its {check} check:\n{text}");
+    }
+    // Two live inodes: the root and the file.
+    assert!(
+        text.contains("[0x2]"),
+        "fsck.f2fs should see two live inodes:\n{text}"
+    );
+}

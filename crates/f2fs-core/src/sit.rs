@@ -107,6 +107,26 @@ impl Sit {
 
     /// The entry for `segno`, or `None` if out of range.
     #[must_use]
+    /// Replaces a segment's entry.
+    ///
+    /// The write path uses this to mark a newly allocated block live.  It
+    /// deliberately does **not** validate the invariant that `vblocks`' low ten
+    /// bits equal the popcount of `valid_map`: that is checked when a volume is
+    /// loaded ([`Sit::load`]), so a writer that breaks it fails loudly at the next
+    /// mount instead of corrupting accounting silently.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] if `segno` is outside the main area.
+    pub fn replace(&mut self, segno: u32, entry: F2fsSitEntry) -> Result<()> {
+        let slot = self
+            .entries
+            .get_mut(segno as usize)
+            .ok_or(Error::Corrupt(FsError::InconsistentSit))?;
+        *slot = entry;
+        Ok(())
+    }
+
+    /// Gets a segment's entry, if `segno` is inside the main area.
     pub fn get(&self, segno: u32) -> Option<&F2fsSitEntry> {
         self.entries.get(segno as usize)
     }
