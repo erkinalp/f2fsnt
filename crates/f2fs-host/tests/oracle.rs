@@ -1519,13 +1519,28 @@ fn fsck_f2fs_accepts_a_volume_this_writer_unlinked_from() {
 /// implementation's reader and writer that fsck exposes -- precisely what the
 /// oracle is for.
 ///
-/// Next step, precisely: preserve the pre-fsck image here (as the data-block test
-/// does) and diff the root inode's **raw bytes** before and after the rewrite, and
-/// again after fsck's repair.  The prime suspects are the fields that shift where
-/// fsck reads the address array: `i_extra_isize`, and the `i_inline_xattr_size`
-/// encoded in the high 16 bits of `i_addr[0]` (this project's own convention, from
-/// `dir.rs`, is `50 << 16`), which a rewrite might normalise from 0 to a
-/// derived value.
+/// MEASURED, and it rules out the whole first hypothesis.  The test preserves the
+/// pre-fsck image (`f2fs-mkdir-fresh.img`), and diffing the raw bytes of the
+/// rewritten root inode (block 4098) against the original the formatter wrote
+/// (block 4096) shows the rewrite is **byte-perfect**: the only differences are
+/// i_links 2 -> 3 at byte 12, i_ctime at 40 and i_mtime at 48 -- exactly the
+/// fields `mkdir` intends to change.  `i_inline` is 0, `i_blocks` is 2,
+/// `i_addr[0]` is 0x1600, `i_dir_level` is 0, and the extra-attribute tail of the
+/// address array is all zero, all identical to the node block fsck accepts from
+/// `format`.  So this is NOT the inode bytes, and the suspects proposed earlier --
+/// `i_extra_isize` and the `i_inline_xattr_size` in `i_addr[0]`'s high bits -- are
+/// excluded.
+///
+/// What remains, and where to look next: the rewrite **frees the parent's old node
+/// block** (4096), and that block's SSA summary entry still names nid 3, so two
+/// blocks on the volume claim the same inode.  F2FS itself leaves stale summaries
+/// behind (the kernel never clears them; only live blocks are consulted), but
+/// `fsck.f2fs` builds part of its view from the summaries of the current segment,
+/// so a stale entry is the leading suspect.  Next step: clear the summary entry in
+/// `free_block` -- zeroing the nid, version and ofs_in_node of that block's slot --
+/// and re-run this test.  If that is not it, instrument by running fsck on
+/// `format + mkdir + commit` alone (no second create) and read its full output for
+/// a complaint that is not about inode 3.
 #[ignore = "fsck.f2fs reads the rewritten root inode as inline-dentry; see the comment above for the exact complaint and the next diagnostic step"]
 /// The write-direction oracle for `mkdir`, which is also the first test of
 /// **rewriting an inode**: a directory changes its parent's link count, and a node
@@ -1548,6 +1563,9 @@ fn fsck_f2fs_accepts_a_volume_this_writer_made_a_directory_in() {
     // to `read_inode` until the commit writes its NAT entry.
     let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
     let sub = w.mkdir(3, b"sub").expect("mkdir");
+    // Preserve the pre-fsck image so the raw bytes of the rewritten inode can be
+    // diffed against the original rather than guessed at.
+    std::fs::copy(&image, dir.join("f2fs-mkdir-fresh.img")).expect("preserve");
     assert_eq!(sub, 4);
     assert_eq!(
         w.counters().valid_blocks,
