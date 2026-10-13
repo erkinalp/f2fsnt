@@ -59,6 +59,7 @@
 
 extern crate alloc;
 
+pub mod info;
 pub mod status;
 pub mod volume;
 pub mod majors;

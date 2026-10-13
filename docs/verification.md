@@ -400,6 +400,43 @@ a driver cannot unwind through kernel frames.  The debug profile cannot express 
 release profile is the only one in which a driver-shaped crate is even meaningful.  Worth
 knowing before someone "fixes" the debug build.
 
+
+## The information classes, and two ways their sizes lie
+
+`f2fs-nt::info` carries the `FILE_*_INFORMATION` classes a driver is asked for -- the buffers
+behind `IRP_MJ_QUERY_INFORMATION`, `IRP_MJ_SET_INFORMATION`, `IRP_MJ_QUERY_VOLUME_INFORMATION`
+and `IRP_MJ_DIRECTORY_CONTROL`.  The layouts are `winternl.h`'s, and the code is
+**platform-neutral and tested on Linux**, because these are bytes rather than system calls.
+
+Two things about them bite, and both are places a hand-written driver is wrong:
+
+* **the sizes are not the sum of the fields.**  `StandardInformation` is 8 + 8 + 4 + 1 + 1 = 22
+  bytes of fields and **24** on the wire; `BasicInformation` is 36 and **40**.  A driver that
+  reports `Information` as 22 hands the caller a buffer whose tail it never wrote, and one that
+  writes 24 into a 22-byte buffer overruns it.  Nothing about either is visible in the field
+  list;
+* **a variable member does not always begin at the end of the previous field.**
+  `FS_VOLUME_INFORMATION`'s `VolumeLabel` begins at **18** rather than 17, because a `WCHAR`
+  is two-byte aligned; `BOTH_DIR_INFORMATION`'s `FileName` begins at **94**, after a fixed
+  twelve-`WCHAR` short name and a pad; and `NAME_INFORMATION`'s begins at **4** with *no* pad,
+  because the `ULONG` before it is already aligned.
+
+Each class therefore exists twice: as a `#[repr(C)]` struct, so the compiler computes the size
+and the alignment from the fields, and as an explicit encoder, so the bytes are produced
+without `unsafe` and can be checked on any host.
+`every_fixed_class_encodes_to_the_size_the_compiler_computes` asserts the two agree for all
+twelve fixed-size classes -- reorder a field and one of the two disagrees -- and
+`a_directory_record_puts_its_name_at_ninety_four` pins every offset of the intricate one.
+
+Two mistakes of my own are the reason to write this down.  A `macro_rules!` shortcut encoded
+one field of a two-field structure, so `FS_DEVICE_INFORMATION` would have emitted four bytes
+for an eight-byte class; the struct/encoder cross-check is what caught it.  And the *test* then
+placed `BOTH_DIR_INFORMATION`'s `EndOfFile` a quadword too far -- the encoder was right and my
+arithmetic was not -- which is the same failure as an earlier round's mis-counted blob offset.
+
+What is **not** done: nothing yet fills these from a real inode.  The classes are the buffers;
+the dispatch that populates them is still `Scaffold`, as `majors.rs` reports.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run
