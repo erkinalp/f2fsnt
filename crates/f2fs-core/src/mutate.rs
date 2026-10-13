@@ -1669,8 +1669,9 @@ impl<'d> Writer<'d> {
     ///
     /// `ofs_in_node` is which address of the holder points at this block: 0 for a
     /// node block (there is no holder), and the `i_addr` index for a data block.
+
     fn write_ssa_entry(
-        &self,
+        &mut self,
         segno: u32,
         blkoff: usize,
         nid: u32,

@@ -113,23 +113,26 @@ Stated plainly, because a boundary that is not written down looks like coverage.
 * **No live mount.** `/dev/fuse`, `/dev/loop*` and root are all absent on the build
   host, so no kernel ever mounts one of these volumes. All access is through the
   crate's own `BlockDevice` and the reference tools.
-* **Every write-path test so far starts by formatting its own image, and that is a blind
-  spot with teeth.**  Writing into a volume whose *current segments already hold blocks*
-  -- one built by `sload.f2fs`, or any volume written by the kernel -- produces a bad
-  checkpoint pack, and `fsck.f2fs` reports it as a run of `[FIX] (is_valid_ssa_node_blk)
-  Set node summary` and `Set data summary` lines for blocks this writer never touched.
-  The mechanism: a **current** segment's summaries live *only* in the checkpoint pack,
-  because the kernel writes a segment's SSA block when it is *closed*; this writer's
-  commit rebuilds the pack from the SSA area, which is correct for a volume it formatted
-  itself (it wrote those entries as it went) and stale for one it did not.  The fix is to
-  carry the previous pack's entries forward for the current cursors and overlay this
-  session's writes.  Until then: the write path is verified against volumes this
-  repository formatted, and reading is verified against the reference images.
-* **A directory cannot be grown twice within one session.**  Its new block addresses are
-  buffered until `commit`, so a second growth would be built on the stale `i_addr` and
-  overwrite the first block instead of adding to it.  That is refused with a reason
-  rather than risked, and it is why the tests that grow a directory use one session per
-  entry.
+* **Every write-path test so far starts by formatting its own image, and writing into a
+  volume built by `sload.f2fs` does corrupt it.**  Measured, not inferred: `fsck.f2fs -f`
+  on a copy of the pristine fixture reports **zero** fixes, and after this writer renames
+  25 names inside its 601-entry directory it reports a run of
+  `[FIX] (is_valid_ssa_node_blk) Set node summary 0x8 -> [0x17] [0x2000]` and
+  `[FIX] (is_valid_ssa_data_blk) Set data summary 0x14 -> [0x1c] [0x0] [0x3cb]`.
+  Decoded against `fsck.c`, those say: segment 8's block at 8192 should be summarised as
+  node 23, and a block in segment 20 as `{nid 28, version 0, ofs_in_node 971}`.
+  Two things make this narrower than it first looked.  The fixture's cursors are
+  `cur_node_segno = [0,1,2]` and `cur_data_segno = [3,59,29]`, so **segments 8 and 20 are
+  closed**, and their summaries live in the SSA area -- *not* in the pack.  And the
+  entries being corrected name a *different* holder than the one already there, which only
+  a write of a summary entry can cause.  So the fault is in what this writer writes into
+  the SSA area of a **closed** segment, most likely while a rename carries its child's
+  data summaries with the child's bumped NAT version (`rewrite_inode` ->
+  `set_ssa_version`); `set_ssa_version` itself only rewrites the version byte, so the nid
+  must be coming from somewhere else.  The earlier claim here -- that the pack's entries
+  for a *current* segment were the cause -- was wrong, and an attempt to fix it by
+  filling the SSA area from the pack changed nothing.
+
 * **Indirect nodes are one level deep.** A file past `923 + 1018` blocks is refused
   (`a_file_needing_a_second_level_of_indirect_nodes_is_refused`), not truncated.
 * **`truncate` refuses across a direct node**, because shrinking into one has to
