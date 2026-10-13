@@ -51,7 +51,7 @@ use alloc::vec::Vec;
 use alloc::collections::{BTreeMap, BTreeSet};
 
 use crate::checkpoint::{Checkpoint, CopyKind, Pack};
-use crate::dir::{dir_blocks, DentryView, FileType};
+use crate::dir::{DentryView, FileType};
 use crate::error::{Error, FsError, Result};
 use crate::format::write_pack;
 use crate::layout::*;
@@ -179,6 +179,15 @@ pub struct Writer<'d> {
     /// NAT changes buffered until `commit`, so that each affected block is
     /// rewritten exactly once and its copy bit flipped exactly once.
     pending_nat: alloc::vec::Vec<(u32, F2fsNatEntry)>,
+    /// Directories whose *growth* is uncommitted in this session.
+    ///
+    /// Growing a directory reads its block addresses from the device, but this
+    /// session's changes to the parent are buffered until `commit`, so a second growth
+    /// in the same session would be built on the stale `i_addr` and overwrite the first
+    /// block instead of adding to it.  Only growth is affected: writing another name
+    /// into an already-allocated block is safe, because dentry blocks go to the device
+    /// immediately.
+    grown_dirs: alloc::vec::Vec<u32>,
     /// Node ids this session has handed out, whether or not their NAT entry has been
     /// buffered yet.
     ///
@@ -262,6 +271,7 @@ impl<'d> Writer<'d> {
             ck,
             pending_nat: alloc::vec::Vec::new(),
             allocated_nids: alloc::vec::Vec::new(),
+            grown_dirs: alloc::vec::Vec::new(),
             dirty_sit_segs: alloc::vec::Vec::new(),
         })
     }
@@ -415,23 +425,137 @@ impl<'d> Writer<'d> {
     ///
     /// Shared by both create paths so that the slot search and the duplicate check
     /// cannot drift apart between them.
-    fn prepare_dentry(&self, parent_ino: u32, name: &[u8]) -> Result<DentryTarget> {
-        let parent = self.read_inode(parent_ino)?;
-        let addr = self.data_at(&parent, 0)?;
-        if addr == NULL_ADDR {
-            return Err(Error::Corrupt(FsError::CorruptedDirent));
+    fn prepare_dentry(&mut self, parent_ino: u32, name: &[u8]) -> Result<DentryTarget> {
+        if self.find_dentry_any(parent_ino, name).is_ok() {
+            return Err(Error::unsupported("a file with that name already exists"));
         }
-        let block = self.read_block(addr)?;
+        self.place_dentry(parent_ino, name)
+    }
+
+    /// Finds the block a name belongs in, growing the directory if its bucket is full.
+    ///
+    /// The block a name belongs in is decided by its **hash and a level**, not by
+    /// which block has room: F2FS tries level 0, then 1, and so on, computing each
+    /// level's bucket range from the hash, and a lookup searches exactly those ranges.
+    /// An entry placed by any other rule is simply never found -- which is why this is
+    /// worth doing from the rule rather than from the fixture.
+    ///
+    /// A level's range is `bucket_blocks(level)` blocks starting at
+    /// `dir_block_index(level, dir_level, hash % dir_buckets(level, dir_level))`, so:
+    ///
+    /// * level 0 covers blocks 0-1, one bucket, since `dir_buckets(0, 0)` is 1;
+    /// * level 1 covers blocks 2-5 in two buckets of two;
+    /// * and a directory may therefore have **holes** -- a real 601-entry directory
+    ///   has `i_addr[3] == 0` with blocks either side of it, which is this rule, not
+    ///   damage.
+    ///
+    /// Growing allocates a missing block in the range and, when a whole level has no
+    /// room, raises `i_current_depth` so the next level becomes addressable.  There is
+    /// no rehashing: `dir_block_index` is prefix-stable in `level`, so adding higher
+    /// levels leaves the lower ones exactly where they were.
+    fn place_dentry(&mut self, parent_ino: u32, name: &[u8]) -> Result<DentryTarget> {
+        // `MAX_DIR_HASH_DEPTH`: past this the kernel returns ENOSPC rather than
+        // deepening further, and so do we.
+        const MAX_DEPTH: u32 = 63;
+        // Growing a directory reads its block addresses from the device, but this
+        // session's changes to the parent are buffered until `commit`, so a second
+        // growth in the same session would be built on the stale `i_addr` and overwrite
+        // the first block instead of adding to it.  Refuse that loudly: losing a block
+        // of names is far worse than an error message.
+        if self.grown_dirs.contains(&parent_ino) {
+            return Err(Error::unsupported(
+                "growing a directory twice in one session: commit in between, because the \
+                 parent's buffered addresses would otherwise be overwritten",
+            ));
+        }
+        let mut parent = self.read_inode(parent_ino)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory);
+        }
         let hash = crate::hash::dentry_hash(name);
-        {
-            let view = DentryView::block(&block);
-            if view.find(hash, name, false)?.0.is_some() {
-                return Err(Error::unsupported("a file with that name already exists"));
-            }
-        }
         let slots = dentry_slots(name.len());
-        let slot = first_free_run(&block, slots).ok_or(Error::NoSpace)?;
-        Ok(DentryTarget { addr, block, slot, hash })
+        let dir_level = i32::from(parent.i.i_dir_level);
+        let mut depth = parent.i.i_current_depth.max(1);
+        let mut level = 0u32;
+        let mut grew = false;
+        loop {
+            if depth >= MAX_DEPTH {
+                return Err(Error::NoSpace);
+            }
+            // Reaching a level the directory does not have yet deepens it.
+            if level == depth {
+                depth += 1;
+                grew = true;
+            }
+            let nbucket = crate::dir::dir_buckets(level, dir_level);
+            let nblock = crate::dir::bucket_blocks(level);
+            let bidx = crate::dir::dir_block_index(level, dir_level, hash % nbucket);
+            for logical in bidx..bidx + u64::from(nblock) {
+                let covered = logical < parent.size().div_ceil(BLK_SIZE as u64);
+                let existing = if covered {
+                    self.data_at(&parent, logical)?
+                } else {
+                    NULL_ADDR
+                };
+                let (addr, block, fresh) = if existing == NULL_ADDR || existing == 0 {
+                    // Missing: a hole the rules allow, or a block this level has not
+                    // needed until now.  Either way it is allocated here.
+                    let (addr, blkoff) = self.alloc_data_block()?;
+                    let segno = self.geo.segno_of(addr);
+                    // A live block in the SIT *and* in the counters: fsck recomputes the
+                    // total from the SIT and compares it with the checkpoint, so a growth
+                    // that forgot this would make the volume fail to load at all.
+                    self.mark_sit_live(segno, usize::from(blkoff))?;
+                    self.counters.valid_blocks += 1;
+                    self.write_ssa_entry(
+                        segno,
+                        usize::from(blkoff),
+                        parent_ino,
+                        logical as u16,
+                        SUM_TYPE_DATA,
+                    )?;
+                    (addr, alloc::vec![0u8; BLK_SIZE], true)
+                } else {
+                    (existing, self.read_block(existing)?, false)
+                };
+                if let Some(slot) = first_free_run(&block, slots) {
+                    if fresh {
+                        let direct = parent.addrs_per_inode() as u64;
+                        if logical >= direct {
+                            return Err(Error::unsupported(
+                                "a directory with more than one direct-address block's \
+                                 worth of entries",
+                            ));
+                        }
+                        parent.i.i_addr[logical as usize] = addr;
+                        parent.i.i_blocks += 1;
+                        // A hole in the middle is normal, so the size has to cover the
+                        // furthest block rather than the count of them.
+                        parent.i.i_size = parent
+                            .i
+                            .i_size
+                            .max((logical + 1) * BLK_SIZE as u64);
+                        // Only a real allocation is unsafe to repeat in one session:
+                        // writing another name into an already-allocated block is fine,
+                        // because dentry blocks reach the device immediately.
+                        if !self.grown_dirs.contains(&parent_ino) {
+                            self.grown_dirs.push(parent_ino);
+                        }
+                    }
+                    if grew {
+                        parent.i.i_current_depth = depth;
+                        parent.i.i_ctime = CREATE_TIMESTAMP;
+                    }
+                    if fresh || grew {
+                        let body = parent.i.clone();
+                        self.rewrite_inode(parent_ino, &body)?;
+                    }
+                    return Ok(DentryTarget { addr, block, slot, hash });
+                }
+            }
+            // No room anywhere in this level's range: try the next level.
+            level += 1;
+        }
     }
 
     /// Writes the prepared dentry back.
@@ -557,11 +681,6 @@ impl<'d> Writer<'d> {
         }
         if parent.i.has_inline_dentry() {
             return Err(Error::unsupported("creating in an inline directory"));
-        }
-        if dir_blocks(parent.size()) != 1 {
-            return Err(Error::unsupported(
-                "creating in a directory with more than one dentry block",
-            ));
         }
         let cap = max_inline_content(&self.geo);
         if content.len() > cap {
@@ -894,7 +1013,7 @@ impl<'d> Writer<'d> {
     /// [`Error::NotFound`] if the name is absent, [`Error::Unsupported`] if it
     /// names a directory (that needs `rmdir`), plus I/O and corruption errors.
     pub fn unlink(&mut self, parent_ino: u32, name: &[u8]) -> Result<()> {
-        let mut found = self.find_dentry(parent_ino, name)?;
+        let mut found = self.find_dentry_any(parent_ino, name)?;
         // `F2FS_FT_DIR`.  A directory's removal also has to drop the parent's link
         // count and verify emptiness, so it is a separate operation.
         if found.file_type == 2 {
@@ -922,7 +1041,7 @@ impl<'d> Writer<'d> {
     /// names a file, [`Error::Unsupported`] if the directory is not empty or uses
     /// inline dentries, plus I/O and corruption errors.
     pub fn rmdir(&mut self, parent_ino: u32, name: &[u8]) -> Result<()> {
-        let mut found = self.find_dentry(parent_ino, name)?;
+        let mut found = self.find_dentry_any(parent_ino, name)?;
         if found.file_type != 2 {
             return Err(Error::NotADirectory);
         }
@@ -1201,33 +1320,6 @@ impl<'d> Writer<'d> {
     ///
     /// Shared by `unlink` and `rmdir` so that the two cannot disagree about which
     /// slot a name occupies or how many slots it spans.
-    fn find_dentry(&self, parent_ino: u32, name: &[u8]) -> Result<FoundDentry> {
-        if name.is_empty() || name.len() > F2FS_NAME_LEN {
-            return Err(Error::NameTooLong);
-        }
-        let parent = self.read_inode(parent_ino)?;
-        if !parent.is_dir() {
-            return Err(Error::NotADirectory);
-        }
-        let addr = self.data_at(&parent, 0)?;
-        if addr == NULL_ADDR {
-            return Err(Error::Corrupt(FsError::CorruptedDirent));
-        }
-        let block = self.read_block(addr)?;
-        let hit = {
-            let view = DentryView::block(&block);
-            let mut hit: Option<(usize, u32, u16, u8)> = None;
-            view.for_each(|slot, de, nm| {
-                if nm == name {
-                    hit = Some((slot, de.ino, de.name_len, de.file_type));
-                }
-                Ok(())
-            })?;
-            hit
-        };
-        let (slot, ino, name_len, file_type) = hit.ok_or(Error::NotFound)?;
-        Ok(FoundDentry { addr, block, slot, ino, name_len, file_type })
-    }
 
     /// Clears every slot a name occupied and writes the block back.
     ///
@@ -3047,6 +3139,117 @@ mod tests {
         // And raising the same name to itself is a no-op.
         assert!(w.rename(b, b"g.txt", b, b"g.txt").is_ok());
         assert!(w.rename(b, b"g.txt", a, b"g.txt").is_ok());
+    }
+
+    /// A directory grows past one dentry block, and every name placed in it is still
+    /// found -- which is the only thing that makes the placement rule worth having.
+    #[test]
+    fn a_directory_grows_and_every_placed_name_is_found() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let dir = {
+            let mut w = Writer::open(&dev).unwrap();
+            let d = w.mkdir(3, b"big").unwrap();
+            w.commit().unwrap();
+            d
+        };
+        // 500 entries: level 0 holds two blocks (2 x 214 slots, less the two dots), so
+        // this forces level 1 and therefore `i_current_depth` 2 -- the shape the
+        // fixture's 601-entry directory has, holes included.
+        let total = 500u32;
+        for i in 0..total {
+            let name = alloc::format!("n{i:04}");
+            let mut w = Writer::open(&dev).unwrap();
+            w.create_inline_file(dir, name.as_bytes(), b"x").unwrap();
+            w.commit().unwrap();
+        }
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(dir).unwrap();
+        assert!(
+            inode.size() > BLK_SIZE as u64,
+            "the directory should have grown, size {}",
+            inode.size()
+        );
+        assert_eq!(inode.i.i_current_depth, 2, "500 entries need the second level");
+        // Every block the size implies that exists must be a dentry block; and the
+        // holes the level rule leaves must not be mistaken for damage.
+        let implied = inode.size() / BLK_SIZE as u64;
+        let mut present = 0;
+        for i in 0..implied {
+            if fs.data_blkaddr(&inode, i).unwrap() != NULL_ADDR {
+                present += 1;
+            }
+        }
+        // Level 0 is one bucket of two blocks (0, 1).  Level 1 is two buckets of two:
+        // bucket 0 at blocks 2-3 and bucket 1 at 4-5.  500 entries overflow level 0 and
+        // then split between the two level-1 buckets, so only each bucket's *first*
+        // block is needed -- 2 and 4 -- leaving 3 and 5 empty.  That is the same shape
+        // the fixture's 601-entry directory has, and it is why a hole in a directory is
+        // not damage.
+        assert_eq!(present, 4, "blocks 0, 1 and each level-1 bucket's first block");
+        for i in 0..total {
+            let name = alloc::format!("n{i:04}");
+            assert!(
+                fs.lookup(&inode, name.as_bytes(), false).unwrap().is_some(),
+                "{name} was placed where a lookup does not find it"
+            );
+        }
+        assert!(fs.lookup(&inode, b"n9999", false).unwrap().is_none());
+        // The dots survive, and the directory still has exactly them plus the entries.
+        let mut names = 0usize;
+        fs.readdir(&inode, |e| {
+            // `readdir` reports the dot entries the block holds; the count that matters
+            // is the names that were placed.
+            if !crate::nt::is_dot_entry(&e.name) {
+                names += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, total as usize);
+    }
+
+    /// Growing a directory twice in one session is refused rather than losing a block.
+    #[test]
+    fn growing_a_directory_twice_in_one_session_is_refused() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let dir = {
+            let mut w = Writer::open(&dev).unwrap();
+            let d = w.mkdir(3, b"big").unwrap();
+            w.commit().unwrap();
+            d
+        };
+        // Fill the first dentry block -- 214 slots less the two dot entries -- one
+        // session per entry, so the next create must allocate a second block.
+        for i in 0..212u32 {
+            let name = alloc::format!("f{i:04}");
+            let mut w = Writer::open(&dev).unwrap();
+            w.create_inline_file(dir, name.as_bytes(), b"x").unwrap();
+            w.commit().unwrap();
+        }
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_inline_file(dir, b"one", b"x").unwrap();
+        let err = w.create_inline_file(dir, b"two", b"x").unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported { .. }),
+            "a second growth in one session must be refused, got {err:?}"
+        );
+        w.commit().unwrap();
+
+        // And with a commit in between it works, which is the path the caller takes.
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_inline_file(dir, b"two", b"x").unwrap();
+        w.commit().unwrap();
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(dir).unwrap();
+        assert!(fs.lookup(&inode, b"one", false).unwrap().is_some());
+        assert!(fs.lookup(&inode, b"two", false).unwrap().is_some());
+        for i in 0..212u32 {
+            let name = alloc::format!("f{i:04}");
+            assert!(fs.lookup(&inode, name.as_bytes(), false).unwrap().is_some(), "{name}");
+        }
     }
 
 }

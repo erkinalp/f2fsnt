@@ -2219,3 +2219,84 @@ fn one_op(
     w.commit().expect("commit");
     out
 }
+
+/// A directory that grows past one dentry block, and then past one *level*.
+///
+/// This is the case the placement rule exists for: a name belongs in the block its
+/// **hash and level** select, not in whichever block has room, and `fsck.f2fs` checks
+/// that position directly -- it reports "Wrong position of dirent pino ... correct
+/// range" when a dentry sits somewhere the rule does not allow.  500 entries overflow
+/// level 0 (two blocks of 214 slots, less the two dots) and force `i_current_depth` 2,
+/// so the directory also carries holes, which is normal rather than damage.
+#[test]
+fn fsck_f2fs_accepts_a_volume_this_writer_grew_a_directory_in() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-grow.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    let big = {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        let d = w.mkdir(3, b"big").expect("mkdir");
+        w.commit().expect("commit");
+        d
+    };
+    // One session per entry, because growing a directory twice in one session is
+    // refused: the parent's new block addresses are buffered until commit.
+    let total = 500u32;
+    for i in 0..total {
+        let name = format!("n{i:04}");
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        w.create_inline_file(big, name.as_bytes(), b"x").expect("create");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    let fs = F2fs::mount(&dev).expect("mount");
+    let inode = fs.inode(big).expect("inode");
+    assert_eq!(inode.i.i_current_depth, 2, "500 entries need the second level");
+    for i in 0..total {
+        let name = format!("n{i:04}");
+        assert!(
+            fs.lookup(&inode, name.as_bytes(), false).expect("lookup").is_some(),
+            "{name} was placed where a lookup does not find it"
+        );
+    }
+
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after growing a directory to 500 entries ---\n{text}");
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.starts_with("[FIX]")
+                || l.starts_with("[ASSERT]")
+                || l.starts_with("Error:")
+                || l.contains("[Not Ok")
+                || l.contains("[Fail]")
+        })
+        .collect();
+    assert!(problems.is_empty(), "fsck.f2fs had to act:\n{problems:#?}\n{text}");
+    for (needle, what) in [
+        ("SIT valid block bitmap checking", "every grown block's bitmap"),
+        ("valid_block_count matching with CP", "the count after ~500 growths"),
+        ("free segment_count matched with CP", "the segments the growth consumed"),
+        ("next block offset is free", "the cursor after growth"),
+        ("other corrupted bugs", "the directory's own positions"),
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("fsck.f2fs did not run its {what} check:\n{text}"));
+        assert!(line.contains("[Ok..]"), "{what}: {line}");
+    }
+}

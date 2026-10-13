@@ -99,6 +99,7 @@ any of them would misread a real volume.
 | a missing address is legal twice over: a sparse hole, and a hashed directory's unused bucket slot | `f2fsnt check` |
 | `i_blocks` counts the direct node as well as the inode's own node | `mutate.rs::create_block_file` |
 | an emptied segment that is not a *current* segment becomes free, because fsck recomputes that count | `mutate.rs::free_block` |
+| a name belongs in the block its **hash and level** select, not in whichever block has room: level 0 covers blocks 0-1, level 1 covers each bucket's two, and a directory therefore has **legitimate holes** | `dir.rs::dir_block_index`, `mutate.rs::place_dentry` |
 
 ## Boundaries — what is *not* verified
 
@@ -112,10 +113,16 @@ Stated plainly, because a boundary that is not written down looks like coverage.
 * **No live mount.** `/dev/fuse`, `/dev/loop*` and root are all absent on the build
   host, so no kernel ever mounts one of these volumes. All access is through the
   crate's own `BlockDevice` and the reference tools.
-* **A name can only be placed in a single-block directory.**  In a directory that
-  spans several dentry blocks the name's *hash* decides which block it belongs in, and
-  the writer cannot yet grow a directory or choose a block by hash, so it refuses
-  rather than writing an entry a lookup would never find.
+* **`rename` cannot place a name in a multi-block directory.**  `create` and `mkdir`
+  now can, and grow the directory when a level's blocks are full, because they place by
+  hash and level the way a lookup searches.  `rename` still refuses a target directory
+  that spans blocks rather than using that rule.  The two paths should be unified; until
+  they are, this is the one operation that would write an entry a lookup could not find.
+* **A directory cannot be grown twice within one session.**  Its new block addresses are
+  buffered until `commit`, so a second growth would be built on the stale `i_addr` and
+  overwrite the first block instead of adding to it.  That is refused with a reason
+  rather than risked, and it is why the tests that grow a directory use one session per
+  entry.
 * **Indirect nodes are one level deep.** A file past `923 + 1018` blocks is refused
   (`a_file_needing_a_second_level_of_indirect_nodes_is_refused`), not truncated.
 * **`truncate` refuses across a direct node**, because shrinking into one has to
