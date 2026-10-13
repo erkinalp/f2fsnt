@@ -335,7 +335,42 @@ the same reason `read_inode` has consulted `pending_nat` since an earlier round.
 direct lookups in the write path are routed through it too, because "create a file, then modify
 it" is an ordinary sequence and each had the same shape.
 
-## Adding a claim
+## The indirect levels, and how far a file can now reach
+
+F2FS's address space is a fixed five-level mapping, and `f2fs-core::data::node_path` is the
+planner for it -- the same function the *reader* navigates with.  The reference image carries a
+fixture at each boundary, which is what makes the layout checkable rather than inferred:
+
+| file | blocks | where it lands |
+| --- | --- | --- |
+| `lvl0_max.bin` | 923 | the inode's own addresses |
+| `lvl1_first.bin` | 924 | the first `i_nid` entry, `NODE_DIR1_BLOCK` |
+| `lvl1_second.bin` | 1942 | the second, `NODE_DIR2_BLOCK` |
+| `lvl2_first.bin` | 2960 | one past both -- the first `NODE_IND1_BLOCK` block |
+
+Writing the indirect levels was done against that table:
+`fsck_f2fs_and_dump_f2fs_accept_a_double_indirect_file` writes a 2960-block file onto a real
+image and requires `fsck.f2fs` repair-free, with `dump.f2fs` decoding the same shape the
+reference uses --
+
+```
+i_nid[0]  [0x       6 : 6]   the first single-indirect node
+i_nid[1]  [0x       7 : 7]   the second
+i_nid[2]  [0x       4 : 4]   the double-indirect node
+i_nid[3]  [0x       0 : 0]
+i_nid[4]  [0x       0 : 0]
+[FSCK] Unreachable nat entries   [Ok..] [0x0]
+```
+
+-- and the whole file read back out of the image byte for byte.  `fsck` recomputes `i_blocks`
+from the tree and walks every node, so a wrong double-indirect layout cannot pass it, and a
+reserved node id that was never written would appear as an unreachable NAT entry.
+
+The reachable size is now `923 + 2x1018 + 1018x1018` blocks, or about **3.96 GiB**, up from
+about 7.9 MiB.  A third level -- `NODE_DIND_BLOCK` and beyond, which F2FS supports -- is still
+**refused** with a clear error rather than approximated, and that refusal is the next boundary:
+a file of 4 GiB or more.
+
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run

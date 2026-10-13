@@ -2477,3 +2477,73 @@ fn dump_f2fs_decodes_the_acl_this_writer_sets() {
     eprintln!("--- fsck.f2fs after an ACL ---\n{text}");
     assert!(fsck_problems(&text).is_empty(), "fsck had to act:\n{text}");
 }
+
+/// A file needing a **double-indirect** node, written onto a real image and adjudicated by
+/// the reference tools.
+///
+/// 2960 blocks is `923 + 1018 + 1018 + 1` -- one block past the two single-indirect nodes the
+/// inode can name itself, which is where F2FS first reaches for a double-indirect node.  The
+/// fixture image carries `lvl2_first.bin` at exactly this size, so the boundary is the
+/// reference's own.  `fsck.f2fs` recomputes `i_blocks` from the tree and walks every node, so
+/// a wrong double-indirect layout cannot pass it.
+#[test]
+fn fsck_f2fs_and_dump_f2fs_accept_a_double_indirect_file() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-lvl2.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(256 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    let nblocks = 2960usize;
+    let mut content = vec![0u8; nblocks * 4096];
+    for (i, b) in content.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let ino = {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        let ino = w.create_block_file(3, b"lvl2.bin", &content).expect("create");
+        w.commit().expect("commit");
+        ino
+    };
+    dev.flush().expect("flush");
+
+    // Read the whole file back off the *image*, through the tree.
+    {
+        let fs = F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        let back = fs.read_all(&inode).expect("read_all");
+        assert_eq!(back.len(), content.len(), "the size through the double-indirect tree");
+        assert_eq!(back, content, "and every byte of it");
+    }
+    drop(dev);
+
+    let out = Command::new("dump.f2fs")
+        .arg("-i")
+        .arg(ino.to_string())
+        .arg(&image)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("dump.f2fs");
+    let dtext = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- dump.f2fs -i {ino} for a double-indirect file ---\n{dtext}");
+    assert!(dtext.contains("i_nid"), "dump.f2fs should decode the inode:\n{dtext}");
+
+    let text = fsck_text(&image);
+    eprintln!("--- fsck.f2fs after a double-indirect file ---\n{text}");
+    assert!(fsck_problems(&text).is_empty(), "fsck had to act:\n{text}");
+    // fsck recomputes this from the tree: 2960 data blocks, the inode, two single-indirect
+    // nodes, the double-indirect node and one child under it.
+    let line = text
+        .lines()
+        .find(|l| l.contains("valid_block_count matching with CP"))
+        .unwrap_or_else(|| panic!("fsck did not report the block count:\n{text}"));
+    assert!(line.contains("[Ok..]"), "{line}");
+}

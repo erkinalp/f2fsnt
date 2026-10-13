@@ -339,16 +339,34 @@ impl<'d> Writer<'d> {
         let mut probe = F2fsInode::read(&[0u8; NODE_BODY_SIZE]);
         probe.i_inline = 0;
         let direct = InodeLayout::new(&probe, self.geo.feature)?.addrs_per_inode();
-        let indirect = nblocks.saturating_sub(direct);
-        if indirect > DEF_ADDRS_PER_BLOCK as u32 {
+        // The layout is F2FS's, and it is the one `data::node_path` describes -- the same
+        // planner the *reader* navigates with, which the reference image's boundary files
+        // already exercise: the inode's own addresses, then two single-indirect nodes, then
+        // a double-indirect node whose entries name further single-indirect nodes.  A node
+        // body holds `DEF_ADDRS_PER_BLOCK` entries whether they are addresses or node ids.
+        let per_node = DEF_ADDRS_PER_BLOCK as u32;
+        let lvl1_needed = nblocks.saturating_sub(direct).div_ceil(per_node);
+        let under_dind = lvl1_needed.saturating_sub(2);
+        if under_dind > per_node {
             return Err(Error::unsupported(
-                "file needs a second level of indirect nodes, which are not implemented",
+                "a third level of indirect nodes, which is beyond one double-indirect node",
             ));
         }
-        // The direct node's own id is reserved *before* the data blocks are written,
-        // because every indirect block's summary has to name it, and a summary
-        // cannot be rewritten after the fact without a second copy flip.
-        let dnode_nid = if indirect > 0 { Some(self.alloc_nid()?) } else { None };
+        let needs_dind = under_dind > 0;
+        // Every node id the data summaries will name is reserved *before* the data blocks are
+        // written, because a summary cannot be rewritten after the fact without a second copy
+        // flip.
+        let dind_nid = if needs_dind { Some(self.alloc_nid()?) } else { None };
+        let mut child_nids = Vec::with_capacity(under_dind as usize);
+        for _ in 0..under_dind {
+            child_nids.push(self.alloc_nid()?);
+        }
+        let dir1_nid = if lvl1_needed >= 1 { Some(self.alloc_nid()?) } else { None };
+        let dir2_nid = if lvl1_needed >= 2 { Some(self.alloc_nid()?) } else { None };
+        let node_blocks = u32::from(dir1_nid.is_some())
+            + u32::from(dir2_nid.is_some())
+            + u32::from(dind_nid.is_some())
+            + under_dind;
 
         let nid = self.alloc_nid()?;
         let (node_addr, node_blkoff) = self.alloc_node_block()?;
@@ -370,9 +388,20 @@ impl<'d> Writer<'d> {
             // getting the holder wrong invalidates the block.
             let segno = self.geo.segno_of(addr);
             self.mark_sit_live(segno, usize::from(blkoff))?;
-            let (holder, ofs) = match dnode_nid {
-                Some(d) if i >= direct => (d, (i - direct) as u16),
-                _ => (nid, i as u16),
+            let (holder, ofs) = if i < direct {
+                (nid, i as u16)
+            } else {
+                let r = u64::from(i - direct);
+                let per = u64::from(per_node);
+                if r < per {
+                    (dir1_nid.unwrap_or(nid), r as u16)
+                } else if r < 2 * per {
+                    (dir2_nid.unwrap_or(nid), (r - per) as u16)
+                } else {
+                    let rr = r - 2 * per;
+                    let child = (rr / per) as usize;
+                    (child_nids[child], (rr % per) as u16)
+                }
             };
             self.write_ssa_entry(segno, usize::from(blkoff), holder, ofs, SUM_TYPE_DATA)?;
             addrs.push(addr);
@@ -392,18 +421,35 @@ impl<'d> Writer<'d> {
         // Its own node block plus one per data block, *plus the direct node* when the
         // file reaches past the inode's own addresses: `fsck.f2fs` recomputes the
         // count from the tree and reports "has i_blocks: N, but has M blocks".
-        inode.i_blocks =
-            u64::from(nblocks) + 1 + u64::from(dnode_nid.is_some());
+        inode.i_blocks = u64::from(nblocks) + 1 + u64::from(node_blocks);
         inode.i_atime = CREATE_TIMESTAMP;
         inode.i_ctime = CREATE_TIMESTAMP;
         inode.i_mtime = CREATE_TIMESTAMP;
         inode.i_pino = parent_ino;
         inode.i_namelen = name.len() as u32;
         inode.i_name[..name.len()].copy_from_slice(name);
-        // ---- the direct node, when the file reaches past those addresses -----
-        if let Some(dnode) = dnode_nid {
-            self.write_dnode(dnode, nid, &addrs[direct as usize..])?;
-            inode.i_nid[0] = dnode;
+        // ---- the indirect nodes ------------------------------------------
+        // The inode's two single-indirect nodes, then the double-indirect node and the
+        // single-indirect nodes under it.  A node whose entries are node ids is written the
+        // same way as one whose entries are addresses: both are `u32` arrays in the body.
+        let d = direct as usize;
+        let per = per_node as usize;
+        for (slot, candidate) in [(0usize, dir1_nid), (1, dir2_nid)] {
+            if let Some(node) = candidate {
+                let from = d + slot * per;
+                let to = (from + per).min(addrs.len());
+                self.write_dnode(node, nid, &addrs[from..to])?;
+                inode.i_nid[slot] = node;
+            }
+        }
+        if let Some(dind) = dind_nid {
+            for (k, child) in child_nids.iter().enumerate() {
+                let from = d + 2 * per + k * per;
+                let to = (from + per).min(addrs.len());
+                self.write_dnode(*child, nid, &addrs[from..to])?;
+            }
+            self.write_dnode(dind, nid, &child_nids)?;
+            inode.i_nid[2] = dind;
         }
         for (i, addr) in addrs.iter().take(direct as usize).enumerate() {
             inode.i_addr[i] = *addr;
@@ -2429,26 +2475,41 @@ mod tests {
     /// A second level of indirect nodes is the boundary this writer still refuses --
     /// and it refuses rather than truncating the file silently.
     #[test]
-    fn a_file_needing_a_second_level_of_indirect_nodes_is_refused() {
+
+    /// A file past the inode's two indirect nodes goes through a double-indirect node, and
+    /// every byte comes back.
+    ///
+    /// The size is the reference image's own `lvl2_first.bin`: 2960 blocks, exactly one past
+    /// `923 + 1018 + 1018 = 2959`, which is where a double-indirect node first becomes
+    /// necessary.  The fixture exists for this boundary, and `data::node_path` -- the same
+    /// planner this writer now follows -- is what navigates it.
+    #[test]
+    fn a_file_past_the_two_indirect_nodes_writes_a_double_indirect_tree() {
         let dev = VecDevice::zeroed(16384);
         format(&dev, &FormatOptions::default()).unwrap();
-        let mut w = Writer::open(&dev).unwrap();
-        let direct = InodeLayout::new(&F2fsInode::read(&[0u8; NODE_BODY_SIZE]), 0)
-            .unwrap()
-            .addrs_per_inode() as usize;
-        // `addrs_per_inode + DEF_ADDRS_PER_BLOCK` is the last block a single direct
-        // node can reach; one more needs a node of node ids.
-        let most = direct + DEF_ADDRS_PER_BLOCK;
-        let content = vec![0u8; (most + 1) * BLK_SIZE];
-        assert!(matches!(
-            w.create_file(3, b"too-big.bin", &content),
-            Err(Error::Unsupported { .. })
-        ));
-        // And the last reachable size is accepted, so the boundary is exactly there.
-        let ok = vec![0u8; most * BLK_SIZE];
-        assert!(w.create_file(3, b"at-limit.bin", &ok).is_ok());
+        let nblocks = 2960usize;
+        let mut content = alloc::vec![0u8; nblocks * BLK_SIZE];
+        for (i, b) in content.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let ino = {
+            let mut w = Writer::open(&dev).unwrap();
+            let ino = w.create_block_file(3, b"lvl2.bin", &content).unwrap();
+            w.commit().unwrap();
+            ino
+        };
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_ne!(inode.i.i_nid[0], 0, "the inode's first indirect node");
+        assert_ne!(inode.i.i_nid[1], 0, "its second");
+        assert_ne!(inode.i.i_nid[2], 0, "and the double-indirect node");
+        // 2960 data blocks, the inode itself, two single-indirect nodes, the double-indirect
+        // node, and one child under it.
+        assert_eq!(inode.i.i_blocks, (nblocks + 1 + 4) as u64);
+        let back = fs.read_all(&inode).unwrap();
+        assert_eq!(back.len(), content.len(), "the size");
+        assert_eq!(back, content, "and every byte, through the tree");
     }
-
     fn read_block(dev: &VecDevice, addr: u32) -> Vec<u8> {
         let mut b = vec![0u8; BLK_SIZE];
         dev.read_block(u64::from(addr), &mut b).unwrap();
