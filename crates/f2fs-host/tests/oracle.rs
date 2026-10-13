@@ -2289,6 +2289,51 @@ fn fsck_f2fs_accepts_a_volume_from_sload_that_this_writer_renamed_in() {
 /// `security.selinux` on that inode, so an attribute added on top must not disturb it.
 #[test]
 fn fsck_f2fs_and_dump_f2fs_agree_on_the_xattrs_this_writer_sets() {
+    // ---- the inline path, on a volume this writer formatted --------------------
+    // The files this writer creates advertise `INLINE_XATTR`, so this is the path an xattr
+    // takes on its *own* volumes -- and it is the one that was refused while it produced a
+    // volume `fsck.f2fs` rejected.
+    {
+        let dir = oracle_dir().join("img");
+        std::fs::create_dir_all(&dir).expect("img dir");
+        let image = dir.join("f2fs-xattr-inline.img");
+        {
+            let f = std::fs::File::create(&image).expect("create image");
+            f.set_len(64 << 20).expect("size the image");
+        }
+        let dev = FileDevice::open(&image, true).expect("open writable");
+        f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+        // BISECT: fsck after the create alone, before any xattr is written.
+        let ino = {
+            let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+            let ino = w.create_inline_file(3, b"marked.txt", b"body").expect("create");
+            w.set_xattr(
+                ino,
+                f2fs_core::xattr::INDEX_SECURITY,
+                b"selinux",
+                b"system_u:object_r:etc_t",
+            )
+            .expect("set_xattr");
+            w.commit().expect("commit");
+            ino
+        };
+        dev.flush().expect("flush");
+        let fs = F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        let stream = fs.xattr_stream(&inode).expect("stream").expect("present");
+        assert_eq!(
+            stream.get(b"security.selinux").expect("get"),
+            Some(&b"system_u:object_r:etc_t"[..]),
+            "the inline attribute reads back"
+        );
+        drop(fs);
+        drop(dev);
+
+        let text = fsck_text(&image);
+        eprintln!("--- fsck.f2fs after an inline xattr ---\n{text}");
+        assert!(fsck_problems(&text).is_empty(), "fsck had to act:\n{text}");
+    }
+
     // ---- the node path, on the reference's own xattr image ---------------------
     let dir = oracle_dir().join("img");
     std::fs::create_dir_all(&dir).expect("img dir");

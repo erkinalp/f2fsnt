@@ -301,6 +301,41 @@ does not exist yet, and when it does it will be compile-verified only, because t
 Windows host in this environment.  The claim is therefore: *the device arithmetic and the
 status mapping are tested; the I/O is not.*
 
+## A weak oracle proves consistency, not correctness
+
+The inline xattr write was refused for two rounds because it produced a volume `fsck.f2fs`
+rejected, reporting
+
+```
+[FSCK] SIT valid block bitmap checking                [Fail]
+[FSCK] valid_block_count matching with CP             [Fail] [0x3]
+```
+
+which reads like a summary-accounting bug and is not one.  `rewrite_inode` frees the inode's
+*previous* node block, and it asked the **device** for that address -- while a create earlier in
+the same session had only *buffered* the new one.  The lookup therefore answered with the old
+state, found nothing to free, and left the block the create had just written live with nothing
+pointing at it: one block, exactly the `[0x3]`.
+
+What makes this worth recording is how it was missed.  A unit test was written comparing the
+SIT's block total against the checkpoint's, and it **passed**:
+
+```rust
+assert_eq!(sit.valid_blocks(), ck.raw.valid_block_count);
+```
+
+Both numbers were wrong together -- the SIT bit was set and the checkpoint counted it -- so the
+comparison the corrupt volume satisfied easily.  **Comparing a system with itself proves
+consistency, never correctness**, and this project has the reference tools precisely so that it
+never has to rest on that.  The reference tool disagreed, and bisecting the oracle test at the
+*create* (fsck clean) versus the *write* (fsck not clean) located it in one step.
+
+The fix is `Writer::session_nat_entry`, which prefers a buffered NAT entry to the device's, for
+the same reason `read_inode` has consulted `pending_nat` since an earlier round.  Three other
+direct lookups in the write path are routed through it too, because "create a file, then modify
+it" is an ordinary sequence and each had the same shape.
+
+## Adding a claim
 ## Adding a claim
 
 State the test, name the tool that adjudicates it, and — if that tool cannot run

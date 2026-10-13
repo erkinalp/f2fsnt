@@ -861,8 +861,9 @@ impl<'d> Writer<'d> {
     /// live block before and after; the cost of changing a single field is a block
     /// written and a block freed.
     fn rewrite_inode(&mut self, ino: u32, inode: &F2fsInode) -> Result<()> {
-        let nat = Nat::empty();
-        let previous = nat.entry(self.dev, &self.geo, &self.ck, ino)?;
+        // Through the session, not the device: this inode may have been created or rewritten
+        // already in this session, and its previous address is then still buffered.
+        let previous = self.session_nat_entry(ino)?;
         let (addr, blkoff) = self.alloc_node_block()?;
         let mut body = alloc::vec![0u8; NODE_BODY_SIZE];
         inode.write(&mut body);
@@ -1332,8 +1333,7 @@ impl<'d> Writer<'d> {
             // node itself allocated.
             let dnode_nid = inode.i.i_nid[0];
             if dnode_nid != 0 && dnode_nid != NULL_ADDR {
-                let nat = Nat::empty();
-                let de = nat.entry(self.dev, &self.geo, &self.ck, dnode_nid)?;
+                let de = self.session_nat_entry(dnode_nid)?;
                 if de.block_addr != NULL_ADDR && de.block_addr != 0 {
                     let held = self.read_dnode_blocks(de.block_addr)?;
                     for b in held {
@@ -1350,8 +1350,7 @@ impl<'d> Writer<'d> {
                 self.counters.valid_nodes = self.counters.valid_nodes.saturating_sub(1);
             }
         }
-        let nat = Nat::empty();
-        let entry = nat.entry(self.dev, &self.geo, &self.ck, ino)?;
+        let entry = self.session_nat_entry(ino)?;
         if entry.block_addr != NULL_ADDR && entry.block_addr != 0 {
             self.free_block(entry.block_addr)?;
         }
@@ -1676,16 +1675,23 @@ impl<'d> Writer<'d> {
         let body = crate::xattr::build(&refs)?;
 
         // An inode that advertises the inline xattr area keeps its attributes **there**,
-        // and the node path below is then invisible to every reader -- including
-        // `dump.f2fs`.  Writing the area is not implemented: an attempt produced a volume
-        // `fsck.f2fs` rejects (`SIT valid block bitmap checking [Fail]`), while the same
-        // volume without the write is clean, so the fault is in this write and not in the
-        // node path beside it.  Refusing is honest; a node here would be silently lost.
+        // and the node path below is then invisible to every reader, including
+        // `dump.f2fs`.
         if inline {
-            return Err(Error::unsupported(
-                "writing the inline xattr area: this inode advertises it, so a node would \
-                 be invisible -- not implemented yet",
-            ));
+            let layout = InodeLayout::new(&inode.i, self.geo.feature)?;
+            let addrs = layout.inline_xattr_addrs as usize;
+            let start = crate::layout::DEF_ADDRS_PER_INODE - addrs;
+            if body.len() > addrs * 4 {
+                return Err(Error::unsupported("xattrs that do not fit the inode's inline area"));
+            }
+            let mut padded = body;
+            padded.resize(padded.len().div_ceil(4) * 4, 0);
+            for (k, chunk) in padded.chunks_exact(4).enumerate() {
+                inode.i.i_addr[start + k] =
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            inode.i.i_ctime = CREATE_TIMESTAMP;
+            return self.rewrite_inode(ino, &inode.i);
         }
 
         let fresh = inode.i.i_xattr_nid == 0;
@@ -1704,8 +1710,7 @@ impl<'d> Writer<'d> {
             inode.i.i_blocks += 1;
             addr
         } else {
-            let nat = Nat::empty();
-            let entry = nat.entry(self.dev, &self.geo, &self.ck, xattr_nid)?;
+            let entry = self.session_nat_entry(xattr_nid)?;
             if entry.block_addr == NULL_ADDR || entry.block_addr == 0 {
                 return Err(Error::Corrupt(FsError::CorruptedXattr));
             }
@@ -1731,9 +1736,27 @@ impl<'d> Writer<'d> {
         self.rewrite_inode(ino, &inode.i)
     }
 
+    /// The NAT entry this session would use for `nid`.
+    ///
+    /// **A buffered entry wins**, and that is not an optimisation: the device still holds the
+    /// previous address until `commit`, so a lookup that goes straight to it is answering a
+    /// question about the *old* state.  Reading the wrong one costs a block -- `rewrite_inode`
+    /// frees "the previous" address, and if the session created the inode, that address is
+    /// still only buffered, so the freshly written block is never freed and the volume ends up
+    /// with one block live that nothing points at.  `fsck.f2fs` sees it as
+    /// `SIT valid block bitmap checking [Fail]` beside `valid_block_count matching with CP`.
+    ///
+    /// # Errors
+    /// As [`Nat::entry`].
+    fn session_nat_entry(&self, nid: u32) -> Result<F2fsNatEntry> {
+        if let Some((_, entry)) = self.pending_nat.iter().rev().find(|(n, _)| *n == nid) {
+            return Ok(*entry);
+        }
+        Nat::empty().entry(self.dev, &self.geo, &self.ck, nid)
+    }
+
     /// Finds a free node id, and advances `next_free_nid`.
     fn alloc_nid(&mut self) -> Result<u32> {
-        let fs_nat = Nat::empty();
         // Scan from the first non-reserved id rather than from `next_free_nid`.
         // That field is a *hint* the checkpoint carries for the kernel's benefit;
         // treating it as a floor would mean a released node id is never reused,
@@ -1747,7 +1770,7 @@ impl<'d> Writer<'d> {
             if self.allocated_nids.contains(&nid) {
                 continue;
             }
-            let e = fs_nat.entry(self.dev, &self.geo, &self.ck, nid)?;
+            let e = self.session_nat_entry(nid)?;
             if e.block_addr == NULL_ADDR {
                 self.next_free_nid = nid + 1;
                 self.allocated_nids.push(nid);
@@ -3566,15 +3589,76 @@ mod tests {
 
     /// The inline area is refused rather than written wrongly.
     #[test]
-    fn writing_an_inline_xattr_area_is_refused() {
+
+    /// The inline xattr write must leave the SIT and the checkpoint agreeing, and this is
+    /// the same comparison `fsck.f2fs` makes when it reports
+    /// `SIT valid block bitmap checking [Fail]` beside `valid_block_count matching with CP`.
+    ///
+    /// The numbers are asserted after a create *and* after the write, so a drift can be
+    /// attributed to one of them rather than to "the volume".
+    #[test]
+    fn an_inline_xattr_write_leaves_the_sit_agreeing_with_the_checkpoint() {
+        fn counts(dev: &VecDevice) -> (u64, u64) {
+            let sb = Superblock::read(dev).unwrap();
+            let ck = Checkpoint::read(dev, &sb).unwrap();
+            let sit = crate::sit::Sit::load(dev, &sb.geometry, &ck).unwrap();
+            (sit.valid_blocks(), ck.raw.valid_block_count)
+        }
+
         let dev = VecDevice::zeroed(16384);
         format(&dev, &FormatOptions::default()).unwrap();
-        let mut w = Writer::open(&dev).unwrap();
-        let ino = w.create_inline_file(3, b"f.txt", b"body").unwrap();
-        let err = w
-            .set_xattr(ino, crate::xattr::INDEX_SECURITY, b"selinux", b"a:b:c")
-            .unwrap_err();
-        assert!(matches!(err, Error::Unsupported { .. }), "{err:?}");
+        let ino = {
+            let mut w = Writer::open(&dev).unwrap();
+            let ino = w.create_inline_file(3, b"f.txt", b"body").unwrap();
+            w.commit().unwrap();
+            ino
+        };
+        let (sit_after_create, ck_after_create) = counts(&dev);
+        assert_eq!(
+            sit_after_create, ck_after_create,
+            "after a create: SIT {sit_after_create} vs CP {ck_after_create}"
+        );
+
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.set_xattr(ino, crate::xattr::INDEX_SECURITY, b"selinux", b"a:b:c")
+                .unwrap();
+            w.commit().unwrap();
+        }
+        let (sit_after_xattr, ck_after_xattr) = counts(&dev);
+        assert_eq!(
+            sit_after_xattr, ck_after_xattr,
+            "after an inline xattr: SIT {sit_after_xattr} vs CP {ck_after_xattr} \
+             (create was SIT {sit_after_create} vs CP {ck_after_create})"
+        );
+    }
+
+
+    /// The inline area is where a file of this writer's keeps its attributes.
+    ///
+    /// This was a *refusal* for two rounds: the write produced a volume `fsck.f2fs` rejected.
+    /// The cause was not the write but the lookup beside it -- `rewrite_inode` asked the
+    /// *device* for the inode's previous address while this session's create was still only
+    /// buffered, so the block the create had just written was never freed and the volume
+    /// ended up with one block live that nothing pointed at.  `session_nat_entry` is the fix.
+    #[test]
+    fn an_inline_xattr_is_written_and_read_back() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        // Same session: create, then set -- the shape that used to leak a block.
+        let ino = {
+            let mut w = Writer::open(&dev).unwrap();
+            let ino = w.create_inline_file(3, b"f.txt", b"body").unwrap();
+            w.set_xattr(ino, crate::xattr::INDEX_SECURITY, b"selinux", b"a:b:c").unwrap();
+            w.commit().unwrap();
+            ino
+        };
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert!(inode.i.has_inline_xattr(), "these files advertise the inline area");
+        assert_eq!(inode.i.i_xattr_nid, 0, "and need no node for it");
+        let stream = fs.xattr_stream(&inode).unwrap().expect("a stream");
+        assert_eq!(stream.get(b"security.selinux").unwrap(), Some(&b"a:b:c"[..]));
     }
 
 }
