@@ -499,3 +499,53 @@ machine, and `cargo check --target x86_64-pc-windows-msvc` is the strongest
 available signal for the driver crates until a ReactOS VM is available.  What
 that does and does not prove is spelled out in `docs/verification.md`; the status
 of each claim is tracked there rather than being asserted here.
+
+## 3.1 Who loads the driver, and why the start type is 0
+
+Two different mechanisms decide that an F2FS volume is an F2FS volume, and only the
+first one is ours.
+
+**Our driver is a prober.** Once `f2fs.sys` has called `IoRegisterFileSystem`, the I/O
+manager broadcasts `IRP_MN_MOUNT_VOLUME` to every registered filesystem for every
+volume, and our answer is `f2fs_core::vfs::probe_volume`: read the superblock copy at
+byte 1024, validate the geometry and the feature mask, validate a checkpoint, and
+reply `STATUS_UNRECOGNIZED_VOLUME` or `STATUS_SUCCESS`. The partition type has no
+bearing on that.
+
+**`fs_rec.sys` is the loader.** For a volume nobody has claimed, `FsRecFsControl`
+dispatches to a per-filesystem *recogniser*, and on a match calls `ZwLoadDriver` to
+load that FSD, after which the mount is retried. ReactOS's recogniser table is vfat,
+ntfs, cdfs, udfs, ext, btrfs, reiserfs, ffs and fatx — `FsRecVfatFsControl`,
+`FsRecNtfsFsControl`, `FsRecCdfsFsControl`, `FsRecUdfsFsControl`, `FsRecExtFsControl`,
+`FsRecBtrfsFsControl`, `FsRecReiserfsFsControl`, `FsRecFfsFsControl`,
+`FsRecFatxFsControl` — and there is **no F2FS recogniser**.
+
+That is why `f2fs.inf` sets `StartType = 0` rather than the `3` NTFS uses. NTFS can be
+demand-start *because* fs_rec recognises NTFS. Nothing recognises F2FS, and F2FS has
+no boot-sector signature for a recogniser to match, so a demand-start F2FS driver
+would never be loaded by anything on a stock Windows. Starting at boot keeps the
+driver present so that it is offered every volume.
+
+`drivers/filesystems/fs_rec/btrfs.c` is the template for the alternative path, and it
+is a close fit: 109 lines whose whole job is to read a magic at a fixed offset,
+
+```c
+    /* Just check for magic */
+    Offset.QuadPart = BTRFS_SB_OFFSET;                   /* 64 KiB, not sector 0 */
+    if (FsRecGetDeviceSectorSize(MountDevice, &SectorSize))
+        if (FsRecReadBlock(MountDevice, &Offset, ..., SectorSize, ...))
+            /* Check if it's an actual BTRFS volume */
+```
+
+so a recogniser is not limited to the boot sector. An F2FS one is the same shape with
+`F2FS_SUPER_MAGIC` at offset 1024, and it should share that constant with the probe
+rather than restating it. On ReactOS we can add it, because fs_rec is in-tree and
+GPL-2.0-compatible; on Windows we cannot, which is why boot-start is the portable
+choice and the recogniser is recorded here as a ReactOS refinement.
+
+Two consequences worth stating plainly. Our own driver must answer
+`IRP_MN_VERIFY_VOLUME` for re-identification — the mount identity lives in the VPB, for
+which the superblock uuid plus the live checkpoint version are the natural pair — and
+none of this is functional yet, because the IRP-based `BlockDevice` does not exist:
+`VolumeDevice` deliberately does not implement `BlockDevice`, so today the probe is
+architecturally the recogniser and compile-verified, but cannot read a volume.
