@@ -179,15 +179,6 @@ pub struct Writer<'d> {
     /// NAT changes buffered until `commit`, so that each affected block is
     /// rewritten exactly once and its copy bit flipped exactly once.
     pending_nat: alloc::vec::Vec<(u32, F2fsNatEntry)>,
-    /// Directories whose *growth* is uncommitted in this session.
-    ///
-    /// Growing a directory reads its block addresses from the device, but this
-    /// session's changes to the parent are buffered until `commit`, so a second growth
-    /// in the same session would be built on the stale `i_addr` and overwrite the first
-    /// block instead of adding to it.  Only growth is affected: writing another name
-    /// into an already-allocated block is safe, because dentry blocks go to the device
-    /// immediately.
-    grown_dirs: alloc::vec::Vec<u32>,
     /// Node ids this session has handed out, whether or not their NAT entry has been
     /// buffered yet.
     ///
@@ -271,7 +262,6 @@ impl<'d> Writer<'d> {
             ck,
             pending_nat: alloc::vec::Vec::new(),
             allocated_nids: alloc::vec::Vec::new(),
-            grown_dirs: alloc::vec::Vec::new(),
             dirty_sit_segs: alloc::vec::Vec::new(),
         })
     }
@@ -462,12 +452,6 @@ impl<'d> Writer<'d> {
         // growth in the same session would be built on the stale `i_addr` and overwrite
         // the first block instead of adding to it.  Refuse that loudly: losing a block
         // of names is far worse than an error message.
-        if self.grown_dirs.contains(&parent_ino) {
-            return Err(Error::unsupported(
-                "growing a directory twice in one session: commit in between, because the \
-                 parent's buffered addresses would otherwise be overwritten",
-            ));
-        }
         let mut parent = self.read_inode(parent_ino)?;
         if !parent.is_dir() {
             return Err(Error::NotADirectory);
@@ -535,12 +519,6 @@ impl<'d> Writer<'d> {
                             .i
                             .i_size
                             .max((logical + 1) * BLK_SIZE as u64);
-                        // Only a real allocation is unsafe to repeat in one session:
-                        // writing another name into an already-allocated block is fine,
-                        // because dentry blocks reach the device immediately.
-                        if !self.grown_dirs.contains(&parent_ino) {
-                            self.grown_dirs.push(parent_ino);
-                        }
                     }
                     if grew {
                         parent.i.i_current_depth = depth;
@@ -1175,30 +1153,11 @@ impl<'d> Writer<'d> {
             return Err(Error::unsupported("the new name is already in use"));
         }
 
-        // Where the new entry goes.
-        //
-        // In a directory that spans more than one dentry block the *name's hash* decides
-        // which block it belongs in: that is how a lookup finds it, and it is why
-        // writing the entry into whichever block happened to have room would leave the
-        // name unfindable while the volume still passed a naive check.  This writer
-        // cannot grow a directory, so it places a name only in a single-block
-        // directory and refuses the rest rather than guessing.
-        let new_dir = self.read_inode(new_parent)?;
-        let blocks = self.dentry_blocks(&new_dir)?;
-        if blocks.len() > 1 {
-            return Err(Error::unsupported(
-                "placing a name in a multi-block directory: its hash decides the block, \
-                 and this writer does not grow directories yet",
-            ));
-        }
-        let mut target = None;
-        for (addr, block) in blocks {
-            if let Some(slot) = first_free_run(&block, dentry_slots(new_name.len())) {
-                target = Some((addr, block, slot));
-                break;
-            }
-        }
-        let (new_addr, mut new_block, new_slot) = target.ok_or(Error::NoSpace)?;
+        // Placement is the same rule `create` uses, so a rename can grow the target
+        // directory as well -- and, more to the point, lands the entry where a lookup
+        // will look for it, which is what a hash-directed layout demands.
+        let placed = self.place_dentry(new_parent, new_name)?;
+        let (new_addr, mut new_block, new_slot) = (placed.addr, placed.block, placed.slot);
 
         if new_addr == found.addr {
             // Both edits land in one block, so they must be made in one buffer: two
@@ -1576,6 +1535,25 @@ impl<'d> Writer<'d> {
     }
 
     fn read_inode(&self, ino: u32) -> Result<crate::fs::Inode> {
+        // A node rewritten in this session is addressed by its **buffered** NAT entry:
+        // node blocks reach the device as they are written, but their NAT entries only
+        // at `commit`, so the on-disk entry still names the previous block.  Reading
+        // through it would show a stale inode, and doing two things to the same
+        // directory in one session would be built on that stale state -- which used to
+        // be refused rather than fixed.
+        for (nid, entry) in self.pending_nat.iter().rev() {
+            if *nid == ino && entry.block_addr != NULL_ADDR && entry.block_addr != 0 {
+                let mut bytes = alloc::vec![0u8; BLK_SIZE];
+                self.dev
+                    .read_block(u64::from(entry.block_addr), &mut bytes)
+                    .map_err(Error::Io)?;
+                let node = crate::node::Node::from_bytes(ino, entry.block_addr, bytes);
+                node.check(NodeType::Inode)?;
+                let i = node.inode()?;
+                let layout = InodeLayout::new(&i, self.geo.feature)?;
+                return Ok(crate::fs::Inode { ino, node, i, layout });
+            }
+        }
         let fs = crate::fs::F2fs::mount(self.dev)?;
         fs.inode(ino)
     }
@@ -3210,9 +3188,14 @@ mod tests {
         assert_eq!(names, total as usize);
     }
 
-    /// Growing a directory twice in one session is refused rather than losing a block.
+    /// A growth is visible to the next operation in the same session.
+    ///
+    /// This is the observable consequence of reading inodes through the session's own
+    /// buffered NAT entries: without that, the second create would read the parent's
+    /// *stale* on-disk addresses, find block 1 still missing, allocate it again over the
+    /// block the first create had just used, and lose the first name.
     #[test]
-    fn growing_a_directory_twice_in_one_session_is_refused() {
+    fn a_growth_is_visible_to_the_next_operation_in_the_same_session() {
         let dev = VecDevice::zeroed(16384);
         format(&dev, &FormatOptions::default()).unwrap();
         let dir = {
@@ -3231,20 +3214,13 @@ mod tests {
         }
         let mut w = Writer::open(&dev).unwrap();
         w.create_inline_file(dir, b"one", b"x").unwrap();
-        let err = w.create_inline_file(dir, b"two", b"x").unwrap_err();
-        assert!(
-            matches!(err, Error::Unsupported { .. }),
-            "a second growth in one session must be refused, got {err:?}"
-        );
-        w.commit().unwrap();
-
-        // And with a commit in between it works, which is the path the caller takes.
-        let mut w = Writer::open(&dev).unwrap();
+        // This one has to land in the block the call above just allocated.
         w.create_inline_file(dir, b"two", b"x").unwrap();
         w.commit().unwrap();
         let fs = F2fs::mount(&dev).unwrap();
         let inode = fs.inode(dir).unwrap();
-        assert!(fs.lookup(&inode, b"one", false).unwrap().is_some());
+        assert!(inode.size() > BLK_SIZE as u64, "the directory grew");
+        assert!(fs.lookup(&inode, b"one", false).unwrap().is_some(), "the first name survives");
         assert!(fs.lookup(&inode, b"two", false).unwrap().is_some());
         for i in 0..212u32 {
             let name = alloc::format!("f{i:04}");

@@ -113,11 +113,18 @@ Stated plainly, because a boundary that is not written down looks like coverage.
 * **No live mount.** `/dev/fuse`, `/dev/loop*` and root are all absent on the build
   host, so no kernel ever mounts one of these volumes. All access is through the
   crate's own `BlockDevice` and the reference tools.
-* **`rename` cannot place a name in a multi-block directory.**  `create` and `mkdir`
-  now can, and grow the directory when a level's blocks are full, because they place by
-  hash and level the way a lookup searches.  `rename` still refuses a target directory
-  that spans blocks rather than using that rule.  The two paths should be unified; until
-  they are, this is the one operation that would write an entry a lookup could not find.
+* **Every write-path test so far starts by formatting its own image, and that is a blind
+  spot with teeth.**  Writing into a volume whose *current segments already hold blocks*
+  -- one built by `sload.f2fs`, or any volume written by the kernel -- produces a bad
+  checkpoint pack, and `fsck.f2fs` reports it as a run of `[FIX] (is_valid_ssa_node_blk)
+  Set node summary` and `Set data summary` lines for blocks this writer never touched.
+  The mechanism: a **current** segment's summaries live *only* in the checkpoint pack,
+  because the kernel writes a segment's SSA block when it is *closed*; this writer's
+  commit rebuilds the pack from the SSA area, which is correct for a volume it formatted
+  itself (it wrote those entries as it went) and stale for one it did not.  The fix is to
+  carry the previous pack's entries forward for the current cursors and overlay this
+  session's writes.  Until then: the write path is verified against volumes this
+  repository formatted, and reading is verified against the reference images.
 * **A directory cannot be grown twice within one session.**  Its new block addresses are
   buffered until `commit`, so a second growth would be built on the stale `i_addr` and
   overwrite the first block instead of adding to it.  That is refused with a reason
