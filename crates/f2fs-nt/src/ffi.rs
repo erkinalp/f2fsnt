@@ -95,6 +95,7 @@ unsafe extern "system" {
         Timeout: *const LargeInteger,
     ) -> NTSTATUS;
     pub fn KeGetCurrentIrql() -> u8;
+    pub fn IoCompleteRequest(Irp: PVOID, PriorityBoost: i8);
 }
 
 // The values are re-exported so the kernel-facing code keeps reading `ffi::STATUS_*`; they
@@ -161,6 +162,10 @@ pub const EXECUTIVE: u32 = 0;
 pub const KERNEL_MODE: u8 = 0;
 /// `NotificationEvent`: what a driver's own event should be.
 pub const NOTIFICATION_EVENT: u32 = 0;
+
+/// `IO_NO_INCREMENT`: the priority boost a filesystem passes for a request that has no thread
+/// waiting on it, which is every query.
+pub const IO_NO_INCREMENT: i8 = 0;
 
 /// `PASSIVE_LEVEL`, the only IRQL at which this crate's blocking waits are legal.
 pub const PASSIVE_LEVEL: u8 = 0;

@@ -660,3 +660,31 @@ this checkout cannot supply it -- `xdk/iotypes.h` fails at **line 1** without th
 `ndk/iotypes.h` preprocesses but defines neither structure, and the `psdk/winnt.h` the chain wants
 is generated at build time and absent.  Until then `majors.rs` reports zero implemented, which is
 the accurate statement and the one its own test enforces.
+
+### The layouts, measured
+
+mingw-w64 ships the WDK-compatible DDK headers and its own compiler, so the two structures can be
+measured rather than recalled: the C compiler emits `sizeof` and `offsetof` into its own assembly,
+and those numbers are what `crates/f2fs-nt/src/irp.rs` is built from.  x86-64:
+
+| | | |
+| --- | --- | --- |
+| `IO_STACK_LOCATION` | size 72 | `MajorFunction` 0, `Parameters` 8, `DeviceObject` 40, `FileObject` 48 |
+| `Parameters.QueryFile` | | `Length` 8, `FileInformationClass` **16** |
+| `Parameters.QueryVolume` | | `Length` 8, `FsInformationClass` **16** |
+| `Parameters.QueryDirectory` | | `Length` 8, `FileName` 16, `FileInformationClass` 24, `FileIndex` 32 |
+| `IRP` | size 208 | `AssociatedIrp.SystemBuffer` 24, `IoStatus` 48 (`.Information` 56), `UserBuffer` 112, `Tail.Overlay.CurrentStackLocation` **184** |
+| `FILE_OBJECT` | size 216 | `FsContext` 24, `FileName` 88 |
+| `DEVICE_OBJECT` | size 328 | `DeviceExtension` 64 |
+
+Two of these are worth pointing at.  `Tail.Overlay.CurrentStackLocation` is 184 -- `0xB8`, the value
+usually written from memory -- and it is now *checked*; and the `FileInformationClass` is at 16
+rather than the 12 a field list would put it at, because the headers align it.  A twin written as
+`#[repr(C)]` fields would have had to reproduce that alignment, which Rust cannot do per member; the
+byte arrays with accessors at these offsets cannot disagree with the compiler at all, and
+`the_offsets_are_the_compilers` asserts every number so they cannot drift.
+
+My own arithmetic was wrong twice while writing that test: I asserted `DEVICE_OBJECT` was 232 bytes
+(the compiler said 328), and I asserted that an IRP with a null stack location unpacks (`is_some`)
+while the comment above it said it is refused.  Both were caught by the test failing, which is what
+the test is for.

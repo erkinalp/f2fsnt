@@ -11,14 +11,26 @@
 /// table needs `IRP_MJ_MAXIMUM_FUNCTION + 1` slots.
 pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 
+/// `IRP_MJ_QUERY_INFORMATION`: the major `dispatch` installs `query_information` for.
+pub const IRP_MJ_QUERY_INFORMATION: u8 = 0x05;
+/// `IRP_MJ_QUERY_VOLUME_INFORMATION`: the major `dispatch` installs `query_volume_information`
+/// for.
+pub const IRP_MJ_QUERY_VOLUME_INFORMATION: u8 = 0x0a;
+
 /// Number of slots a `DRIVER_OBJECT::MajorFunction` array needs.
 pub const DISPATCH_TABLE_LEN: usize = IRP_MJ_MAXIMUM_FUNCTION as usize + 1;
 
 /// Whether a handler exists yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dispatch {
-    /// Real handler, delegating to `f2fs-core`.
+    /// Real handler, delegating to `f2fs-core`, and **reachable**: the path that supplies what
+    /// it needs exists, so a request can be answered.
     Implemented,
+    /// Real handler, delegating to `f2fs-core`, but not yet reachable: something it depends on
+    /// -- a create path to set a file context, a mount -- does not exist, so it refuses or fails
+    /// every request.  Distinct from [`Self::Scaffold`] because the handler is written and does
+    /// delegate; distinct from [`Self::Implemented`] because nothing can yet succeed through it.
+    Delegating,
     /// Declared with its NT signature; returns `STATUS_NOT_IMPLEMENTED`.
     Scaffold,
     /// Required by the contract but meaningfully answered by the I/O manager.
@@ -51,14 +63,14 @@ pub const MAJORS: &[Major] = &[
         why: "file data, including paging I/O which \\WINDOWS depends on" },
     Major { code: 0x04, name: "IRP_MJ_WRITE", state: Dispatch::Scaffold,
         why: "needs the mutation write path, which does not exist yet" },
-    Major { code: 0x05, name: "IRP_MJ_QUERY_INFORMATION", state: Dispatch::Scaffold,
-        why: "FileBasicInformation, FileStandardInformation, allocation size" },
+    Major { code: 0x05, name: "IRP_MJ_QUERY_INFORMATION", state: Dispatch::Delegating,
+        why: "answers from the class dispatch and the query protocol; needs IRP_MJ_CREATE, which does not exist, to set the file context every request reads" },
     Major { code: 0x06, name: "IRP_MJ_SET_INFORMATION", state: Dispatch::Scaffold,
         why: "rename, truncate, delete-on-close" },
     Major { code: 0x09, name: "IRP_MJ_FLUSH_BUFFERS", state: Dispatch::Scaffold,
         why: "flush; a no-op until writes exist, but must not be missing" },
-    Major { code: 0x0a, name: "IRP_MJ_QUERY_VOLUME_INFORMATION", state: Dispatch::Delegated,
-        why: "FileFsAttributeInformation publishes vfs::volume_flags()" },
+    Major { code: 0x0a, name: "IRP_MJ_QUERY_VOLUME_INFORMATION", state: Dispatch::Delegating,
+        why: "answers from the volume-information layer; needs a mount to fill the device extension it reads" },
     Major { code: 0x0c, name: "IRP_MJ_DIRECTORY_CONTROL", state: Dispatch::Scaffold,
         why: "IRP_MN_QUERY_DIRECTORY; '.' and '..' come from the on-disk dentries" },
     Major { code: 0x0d, name: "IRP_MJ_FILE_SYSTEM_CONTROL", state: Dispatch::Scaffold,
@@ -154,4 +166,31 @@ mod tests {
         assert_eq!(lookup(0x0d).map(|m| m.name), Some("IRP_MJ_FILE_SYSTEM_CONTROL"));
         assert!(lookup(0x01).is_none(), "named-pipe create is not an FSD concern");
     }
+    /// The table's states, pinned to what `dispatch.rs` actually installs.
+    ///
+    /// This is the honesty mechanism doing its job: the two majors whose handlers exist are
+    /// `Delegating`, nothing is `Implemented` because no request can yet succeed -- every handler
+    /// needs the context `IRP_MJ_CREATE` would set -- and the volume major, previously recorded as
+    /// `Delegated` to the I/O manager, is now one of the two.
+    #[test]
+    fn the_states_match_what_the_driver_installs() {
+        let count = |state: Dispatch| MAJORS.iter().filter(|m| m.state == state).count();
+        assert_eq!(count(Dispatch::Delegating), 2, "query-information and query-volume");
+        assert_eq!(count(Dispatch::Implemented), 0, "nothing is reachable: there is no create path");
+        assert_eq!(count(Dispatch::Delegated), 0, "the volume major is no longer delegated");
+        // The states partition the table, so a new entry cannot be added without landing in one.
+        assert_eq!(
+            count(Dispatch::Scaffold)
+                + count(Dispatch::Delegating)
+                + count(Dispatch::Implemented)
+                + count(Dispatch::Delegated),
+            MAJORS.len()
+        );
+        // And the majors the handlers are installed for are the ones the table names.
+        for code in [IRP_MJ_QUERY_INFORMATION, IRP_MJ_QUERY_VOLUME_INFORMATION] {
+            let entry = lookup(code).expect("the major is in the table");
+            assert_eq!(entry.state, Dispatch::Delegating, "{}", entry.name);
+        }
+    }
+
 }

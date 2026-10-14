@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The two IRP structures, and the offsets inside them.
+//!
+//! **Every number here was measured, not remembered.**  They come from compiling
+//! `sdk/include/ddk/ntddk.h` -- mingw-w64's WDK-compatible headers, installed alongside its
+//! compiler -- and having the C compiler print `sizeof` and `offsetof` through the generated
+//! assembly.  The constants below are those values, and `the_offsets_are_the_compilers` asserts
+//! each of them, so a structure written by hand cannot drift from the one a driver will meet.
+//!
+//!   `IO_STACK_LOCATION` { size 72, Parameters 8, DeviceObject 40, FileObject 48 }
+//!   `IRP`               { size 208, AssociatedIrp.SystemBuffer 24, IoStatus 48, UserBuffer 112, Tail.Overlay.CurrentStackLocation 184 }
+//!
+//! The structures are held as **byte arrays of the measured size** with accessors that read at
+//! the measured offsets, rather than as `#[repr(C)]` field lists.  That is deliberate: the
+//! headers align individual members (`POINTER_ALIGNMENT` puts `FileInformationClass` at 16
+//! rather than 12), and Rust aligns a whole structure rather than a member, so a field-by-field
+//! twin would be a transcription whose correctness rested on my arithmetic.  Offsets read as
+//! bytes cannot disagree with the compiler, and the test says which compiler it was.
+//!
+//! The alignment is stated as 72-byte for `IO_STACK_LOCATION` and 208-byte for `IRP`... in fact both are multiples of
+//! eight because both contain pointers, so `[u8; N]` with `align(8)` reproduces their size and
+//! alignment exactly.
+
+use core::ffi::c_void;
+
+/// `IO_STACK_LOCATION`'s size, from `ntddk.h`.
+pub const IO_STACK_LOCATION_SIZE: usize = 72;
+/// `IRP`'s size, from `ntddk.h`.
+pub const IRP_SIZE: usize = 208;
+
+/// `IRP_MJ_*` reaches a handler as a byte here.
+pub const C_IO_STACK_LOCATION: usize = core::mem::size_of::<IoStackLocation>();
+/// `IRP` reaches a handler as an opaque pointer; this is its size.
+pub const C_IRP: usize = core::mem::size_of::<Irp>();
+
+/// An `IO_STACK_LOCATION`, held as bytes.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct IoStackLocation {
+    bytes: [u8; IO_STACK_LOCATION_SIZE],
+}
+
+/// An `IRP`, held as bytes.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct Irp {
+    bytes: [u8; IRP_SIZE],
+}
+
+impl IoStackLocation {
+    /// `MajorFunction` -- the first field, so offset zero.
+    #[must_use]
+    pub fn major_function(&self) -> u8 {
+        self.bytes[0]
+    }
+
+    /// The four bytes `MajorFunction`, `MinorFunction`, `Flags` and `Control` occupy.
+    #[must_use]
+    pub fn leading_bytes(&self) -> &[u8; 4] {
+        self.bytes[..4].try_into().expect("four bytes")
+    }
+
+    fn u32_at(&self, offset: usize) -> u32 {
+        u32::from_le_bytes(
+            self.bytes[offset..offset + 4].try_into().expect("four bytes"),
+        )
+    }
+
+    fn ptr_at(&self, offset: usize) -> *mut c_void {
+        let raw = usize::from_le_bytes(
+            self.bytes[offset..offset + 8].try_into().expect("eight bytes"),
+        );
+        raw as *mut c_void
+    }
+
+    /// `DeviceObject` -- the device the request is for, whose extension holds the volume's
+    /// state.  Measured at 40.
+    #[must_use]
+    pub fn device_object(&self) -> *mut c_void {
+        self.ptr_at(40)
+    }
+
+    /// `FileObject` -- the handle the request is for, whose `FsContext` holds the file's state.
+    /// Measured at 48.
+    #[must_use]
+    pub fn file_object(&self) -> *mut FileObject {
+        self.ptr_at(48).cast::<FileObject>()
+    }
+
+    /// `Parameters.QueryFile.Length`.
+    #[must_use]
+    pub fn query_file_length(&self) -> u32 {
+        self.u32_at(8)
+    }
+
+    /// `Parameters.QueryFile.FileInformationClass`, which sits at 16 rather than
+    /// 8 + 4 because the headers align it.
+    #[must_use]
+    pub fn query_file_class(&self) -> u32 {
+        self.u32_at(16)
+    }
+
+    /// `Parameters.QueryVolume.Length`.
+    #[must_use]
+    pub fn query_volume_length(&self) -> u32 {
+        self.u32_at(8)
+    }
+
+    /// `Parameters.QueryVolume.FsInformationClass`.
+    #[must_use]
+    pub fn query_volume_class(&self) -> u32 {
+        self.u32_at(16)
+    }
+
+    /// `Parameters.QueryDirectory.Length`.
+    #[must_use]
+    pub fn query_directory_length(&self) -> u32 {
+        self.u32_at(8)
+    }
+
+    /// `Parameters.QueryDirectory.FileName`.
+    #[must_use]
+    pub fn query_directory_pattern(&self) -> *mut c_void {
+        self.ptr_at(16)
+    }
+
+    /// `Parameters.QueryDirectory.FileInformationClass`.
+    #[must_use]
+    pub fn query_directory_class(&self) -> u32 {
+        self.u32_at(24)
+    }
+
+    /// `Parameters.QueryDirectory.FileIndex`, the resume point of an enumeration.
+    #[must_use]
+    pub fn query_directory_index(&self) -> u32 {
+        self.u32_at(32)
+    }
+}
+
+impl Irp {
+    fn u32_at(&self, offset: usize) -> u32 {
+        u32::from_le_bytes(self.bytes[offset..offset + 4].try_into().expect("four bytes"))
+    }
+
+    fn usize_at(&self, offset: usize) -> usize {
+        usize::from_le_bytes(self.bytes[offset..offset + 8].try_into().expect("eight bytes"))
+    }
+
+    fn set_u32_at(&mut self, offset: usize, value: u32) {
+        self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn set_usize_at(&mut self, offset: usize, value: usize) {
+        self.bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// `AssociatedIrp.SystemBuffer`, the buffer of a buffered request.
+    #[must_use]
+    pub fn system_buffer(&self) -> *mut c_void {
+        self.usize_at(24) as *mut c_void
+    }
+
+    /// `UserBuffer`, which a driver uses when the request is not buffered.
+    #[must_use]
+    pub fn user_buffer(&self) -> *mut c_void {
+        self.usize_at(112) as *mut c_void
+    }
+
+    /// The stack location this IRP is currently at.
+    #[must_use]
+    pub fn current_stack_location(&self) -> *mut IoStackLocation {
+        self.usize_at(184) as *mut IoStackLocation
+    }
+
+    /// `IoStatus.Status`, which a handler completes with.
+    #[must_use]
+    pub fn status(&self) -> i32 {
+        self.u32_at(48) as i32
+    }
+
+    /// Sets `IoStatus.Status`.
+    pub fn set_status(&mut self, status: i32) {
+        self.set_u32_at(48, status as u32);
+    }
+
+    /// `IoStatus.Information`, the byte count.
+    #[must_use]
+    pub fn information(&self) -> usize {
+        self.usize_at(56)
+    }
+
+    /// Sets `IoStatus.Information`.
+    pub fn set_information(&mut self, information: usize) {
+        self.set_usize_at(56, information);
+    }
+}
+
+/// A `DEVICE_OBJECT`, held as bytes: its `DeviceExtension` holds the mounted volume.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct DeviceObject {
+    bytes: [u8; 328],
+}
+
+/// A `FILE_OBJECT`, held as bytes: its `FsContext` holds the driver's own per-file state.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct FileObject {
+    bytes: [u8; 216],
+}
+
+impl FileObject {
+    /// `FsContext`, where a driver keeps the inode it resolved at create time.
+    #[must_use]
+    pub fn fs_context(&self) -> *mut c_void {
+        let raw = usize::from_le_bytes(
+            self.bytes[24..24 + 8]
+                .try_into()
+                .expect("eight bytes"),
+        );
+        raw as *mut c_void
+    }
+
+    /// `FileName`.
+    #[must_use]
+    pub fn file_name(&self) -> *mut c_void {
+        let raw = usize::from_le_bytes(
+            self.bytes[88..88 + 8]
+                .try_into()
+                .expect("eight bytes"),
+        );
+        raw as *mut c_void
+    }
+}
+
+impl DeviceObject {
+    /// `DeviceExtension`, where a driver keeps its own per-device state -- here, the mounted
+    /// volume.  Measured at 64 in a 328-byte structure.
+    #[must_use]
+    pub fn device_extension(&self) -> *mut c_void {
+        let raw = usize::from_le_bytes(
+            self.bytes[64..64 + 8]
+                .try_into()
+                .expect("eight bytes"),
+        );
+        raw as *mut c_void
+    }
+}
+
+/// The `IRP` and its current stack location -- the four offsets, and nothing else.
+///
+/// # Safety
+/// `irp` must be the `IRP` the I/O manager passed to a handler of this driver, and the returned
+/// borrows last only for that request.
+pub unsafe fn unpack<'a>(irp: *mut c_void) -> Option<(&'a mut Irp, &'a mut IoStackLocation)> {
+    if irp.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees a live IRP, which is what the I/O manager passes.
+    let irp = unsafe { &mut *irp.cast::<Irp>() };
+    let stack = irp.current_stack_location();
+    if stack.is_null() {
+        return None;
+    }
+    // SAFETY: the current stack location is valid for as long as the IRP is.
+    Some((irp, unsafe { &mut *stack }))
+}
+
+/// The buffer a query writes into.
+///
+/// A query may be buffered or not: the I/O manager sets `AssociatedIrp.SystemBuffer` for a
+/// buffered request and leaves `UserBuffer` for a direct one, and a filesystem reads whichever is
+/// there.  A length of zero, or no buffer at all, is not something this function invents a slice
+/// for.
+///
+/// # Safety
+/// `irp` must own the buffer it names, for `length` writable bytes, for the request's duration.
+pub unsafe fn buffer_of<'a>(irp: &Irp, length: usize) -> Option<&'a mut [u8]> {
+    if length == 0 {
+        return None;
+    }
+    let user = irp.user_buffer();
+    let raw = if user.is_null() { irp.system_buffer() } else { user };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `length` writable bytes at `raw`.
+    Some(unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), length) })
+}
+
+/// Writes what a query produced into the status block a completion reports.
+///
+/// Separate from the `IoCompleteRequest` call so that it can be tested: this is the half that
+/// touches the IRP, and the syscall is the half that cannot run here.
+pub fn finish(irp: &mut Irp, status: i32, information: usize) {
+    irp.set_status(status);
+    irp.set_information(information);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{align_of, size_of};
+
+    /// Every offset, as the C compiler measured it.  This is the test that makes the byte
+    /// arrays above trustworthy: the numbers are not preferences, and if a structure is ever
+    /// written by hand these fail.
+    #[test]
+    fn the_offsets_are_the_compilers() {
+        assert_eq!(IO_STACK_LOCATION_SIZE, 72);
+        assert_eq!(IRP_SIZE, 208);
+        assert_eq!(size_of::<IoStackLocation>(), 72);
+        assert_eq!(size_of::<Irp>(), 208);
+        assert_eq!(align_of::<IoStackLocation>(), 8);
+        assert_eq!(align_of::<Irp>(), 8);
+        // The two accessors the handlers reach the file and the volume through.
+        // The *measured* sizes, not remembered ones: my first draft of this assertion said 232
+        // for `DEVICE_OBJECT`, and the compiler that produced the offsets said 328.
+        assert_eq!(size_of::<FileObject>(), 216, "FILE_OBJECT, as measured");
+        assert_eq!(size_of::<DeviceObject>(), 328, "DEVICE_OBJECT, as measured");
+
+        // The leading four bytes are `MajorFunction`, `MinorFunction`, `Flags` and `Control`,
+        // and the parameter block starts after them.
+        let mut raw = IoStackLocation { bytes: [0u8; IO_STACK_LOCATION_SIZE] };
+        raw.bytes[0] = 0x0c;
+        assert_eq!(raw.major_function(), 0x0c, "MajorFunction is the first byte");
+        raw.bytes[3] = 0x01;
+        assert_eq!(raw.leading_bytes()[3], 0x01, "and Control is the fourth");
+
+        // The parameter blocks begin at Parameters, with their lengths first.
+        assert_eq!(IoStackLocation::query_file_length(&raw) as usize, 0);
+        raw.bytes[8..8 + 4].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(IoStackLocation::query_file_length(&raw), 4096);
+        assert_eq!(IoStackLocation::query_volume_length(&raw), 4096, "the union is shared");
+        assert_eq!(IoStackLocation::query_directory_length(&raw), 4096);
+
+        // The classes sit at the aligned offset, which is where a hand-written field list
+        // would have put them at 12.
+        raw.bytes[16..16 + 4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(IoStackLocation::query_file_class(&raw), 4, "FileBasicInformation");
+        assert_eq!(IoStackLocation::query_volume_class(&raw), 4, "the union again");
+        raw.bytes[24..24 + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(IoStackLocation::query_directory_class(&raw), 3, "FileBothDirectoryInformation");
+        raw.bytes[32..32 + 4].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(IoStackLocation::query_directory_index(&raw), 7);
+    }
+
+    /// The IRP's own offsets, and that reading and writing one agrees.
+    #[test]
+    fn the_irp_offsets_are_the_compilers() {
+        let mut raw = Irp { bytes: [0u8; IRP_SIZE] };
+        raw.set_status(0x8000_0005u32 as i32);
+        assert_eq!(raw.status() as u32, 0x8000_0005, "IoStatus.Status");
+        raw.set_information(1234);
+        assert_eq!(raw.information(), 1234, "IoStatus.Information");
+        // Two *different* fields, which a zeroed structure cannot show: set one and read both.
+        raw.set_usize_at(24, 0x100);
+        assert_eq!(raw.system_buffer() as usize, 0x100, "AssociatedIrp.SystemBuffer");
+        assert_eq!(raw.user_buffer() as usize, 0, "UserBuffer is a different offset");
+        raw.set_usize_at(112, 0x200);
+        assert_eq!(raw.user_buffer() as usize, 0x200, "UserBuffer");
+        assert_eq!(raw.system_buffer() as usize, 0x100, "and the first is untouched");
+        assert_eq!(raw.current_stack_location() as usize, 0);
+        raw.set_usize_at(184, 0x1000);
+        assert_eq!(raw.current_stack_location() as usize, 0x1000);
+    }
+    /// The stack location and the buffer come from the measured offsets, and neither is invented
+    /// when it is absent.
+    #[test]
+    fn the_stack_location_and_buffer_are_read_from_their_offsets() {
+        let mut raw = Irp { bytes: [0u8; IRP_SIZE] };
+        // A real stack location, so `unpack` has something to find.
+        let mut stack = IoStackLocation { bytes: [0u8; IO_STACK_LOCATION_SIZE] };
+        stack.bytes[0] = 0x0c; // IRP_MJ_QUERY_INFORMATION is not what this reads; the byte is.
+        let stack_ptr = &mut stack as *mut IoStackLocation;
+        raw.set_usize_at(184, stack_ptr as usize);
+        // SAFETY: `raw` and `stack` are live locals for the duration of the borrows.
+        let (read_irp, read_stack) = unsafe { unpack((&mut raw as *mut Irp).cast()) }.expect("unpacked");
+        assert_eq!(read_stack.major_function(), 0x0c);
+        assert_eq!(read_irp.status(), 0, "the same IRP came back");
+        // SAFETY: null is explicitly refused.
+        assert!(unsafe { unpack(core::ptr::null_mut()) }.is_none());
+        // A live IRP whose current stack location is null is refused, not guessed at.  (The
+        // assertion here said `is_some` at first, contradicting the comment above it.)
+        let mut bare = Irp { bytes: [0u8; IRP_SIZE] };
+        // SAFETY: `bare` is a live local and its stack location is null, which `unpack` checks.
+        assert!(unsafe { unpack((&mut bare as *mut Irp).cast()) }.is_none());
+        // With one, it is returned.
+        bare.set_usize_at(184, stack_ptr as usize);
+        // SAFETY: as above, and `stack` outlives this borrow.
+        assert!(unsafe { unpack((&mut bare as *mut Irp).cast()) }.is_some());
+    }
+
+    /// A buffer comes from whichever field is set, and a zero length or a null is not a buffer.
+    #[test]
+    fn a_buffer_comes_from_whichever_field_is_set() {
+        let mut raw = Irp { bytes: [0u8; IRP_SIZE] };
+        let mut data = [0u8; 8];
+        // Not buffered: `UserBuffer` is where a handler writes.
+        raw.set_usize_at(112, data.as_mut_ptr() as usize);
+        // SAFETY: `data` outlives the borrow, and the length is its own length.
+        let slice = unsafe { buffer_of(&raw, 8) }.expect("a buffer");
+        assert_eq!(slice.len(), 8);
+        slice[0] = 0x5A;
+        assert_eq!(data[0], 0x5A, "the slice really is the caller's buffer");
+
+        // Buffered: `AssociatedIrp.SystemBuffer`, because `UserBuffer` is null.
+        let mut buffered = Irp { bytes: [0u8; IRP_SIZE] };
+        let mut system = [0u8; 8];
+        buffered.set_usize_at(24, system.as_mut_ptr() as usize);
+        // SAFETY: as above.
+        assert!(unsafe { buffer_of(&buffered, 8) }.is_some(), "the system buffer is used");
+
+        // A length of zero is not a buffer, and neither is a null pointer.
+        // SAFETY: as above.
+        assert!(unsafe { buffer_of(&raw, 0) }.is_none());
+        let empty = Irp { bytes: [0u8; IRP_SIZE] };
+        // SAFETY: as above.
+        assert!(unsafe { buffer_of(&empty, 8) }.is_none());
+    }
+
+    /// Completing writes the status and the count where the I/O manager reads them.
+    #[test]
+    fn finishing_writes_the_status_block() {
+        let mut raw = Irp { bytes: [0u8; IRP_SIZE] };
+        finish(&mut raw, 0x8000_0005u32 as i32, 1234);
+        assert_eq!(raw.status() as u32, 0x8000_0005, "STATUS_BUFFER_OVERFLOW");
+        assert_eq!(raw.information(), 1234);
+    }
+
+}

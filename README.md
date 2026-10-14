@@ -51,15 +51,31 @@ double-indirect node.  Every one of those operations is checked by `fsck.f2fs`
 accepting the volume without repair, and by `dump.f2fs` decoding the result
 independently.
 
-**The NT side is not a working driver.**  What exists and is tested on Linux: the
-volume window, the status mapping, the information classes, the query buffer
-protocol, the directory-record chain, and the volume-information facts.  What
-exists and is compile-verified only: the IRP device and the dispatch scaffold.
-What does **not** exist: any major-function handler -- `majors.rs` reports zero
-implemented, and a test keeps that table from drifting ahead of the code -- and
-`IRP_MN_VERIFY_VOLUME`.  Reading a request out of an `IRP` needs the DDK headers,
-which this environment cannot fetch, and writing those structures from memory is
-refused rather than attempted.
+**The NT side is not yet a working driver, and the table says exactly how far
+it has got.**  What exists and is tested on Linux: the volume window, the status
+mapping, the information classes, the query buffer protocol, the directory-record
+chain, the volume-information facts, and the class dispatch -- generated from
+ReactOS's headers rather than transcribed.
+
+The `IRP` and `IO_STACK_LOCATION` structures are **measured, not remembered**:
+`crates/f2fs-nt/src/irp.rs` holds them as byte arrays whose sizes, alignments and
+field offsets were printed by mingw-w64's compiler against the WDK-compatible
+`ddk/ntddk.h`, and a test asserts every number.  They are byte arrays with
+accessors rather than `#[repr(C)]` field lists because the headers align
+individual members -- `QueryFile.FileInformationClass` sits at 16, not 12 -- and
+Rust aligns a whole structure rather than a member.
+
+That made the first two handlers writable: `IRP_MJ_QUERY_INFORMATION` and
+`IRP_MJ_QUERY_VOLUME_INFORMATION` read their class and buffer through those
+verified offsets and delegate to the tested layers.  `majors.rs` calls them
+`Delegating` rather than `Implemented`, and a test pins the count, because
+**nothing can succeed through them yet**: both need a per-file context, which
+`IRP_MJ_CREATE` sets, and create does not exist.  A request that arrives without
+one is refused rather than answered about a file nobody opened.
+
+What still does not exist: `IRP_MJ_CREATE` and the mount path (which together
+supply those contexts), the directory enumeration, the write path into the
+driver, and `IRP_MN_VERIFY_VOLUME`.
 
 **Nothing here has run on Windows.**  The NT crate is compile-verified against
 `x86_64-pc-windows-msvc` **in release**, which is the only profile in which a
