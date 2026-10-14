@@ -567,13 +567,39 @@ pub unsafe extern "system" fn DriverEntry(
     // Remembered for `IoCreateDevice`, which a mount handler needs and this one has.
     DRIVER_OBJECT.store(driver_object.cast(), core::sync::atomic::Ordering::Release);
 
+    // The control device, and its registration.  This is what makes the driver a *candidate* for a
+    // volume at all: without it the I/O manager never offers one and every handler below is
+    // unreachable.  The device type must be `FILE_DEVICE_DISK_FILE_SYSTEM` because that -- and only
+    // that -- is the list `IoRegisterFileSystem` inserts into.
+    let mut control: Pvoid = core::ptr::null_mut();
+    // SAFETY: the driver object is the loader's, no extension is needed because registration uses
+    // the device object's own queue entry, an unnamed device is what a control device is, and the
+    // out-parameter is a local.
+    let created = unsafe {
+        ffi::IoCreateDevice(
+            driver_object.cast(),
+            0,
+            core::ptr::null_mut(),
+            crate::status::FILE_DEVICE_DISK_FILE_SYSTEM,
+            0,
+            false,
+            &raw mut control,
+        )
+    };
+    if created < 0 || control.is_null() {
+        return if created < 0 { created } else { ffi::STATUS_INSUFFICIENT_RESOURCES };
+    }
+    // SAFETY: the device object was just created and is this driver's for its lifetime.
+    unsafe { ffi::IoRegisterFileSystem(control) };
+
     // The kernel debugger banner: greppable, and it names the state so a tester
     // cannot mistake a loaded-but-unregistered driver for a working one.
     // SAFETY: a static NUL-terminated format string with no arguments.
     unsafe {
         ffi::DbgPrint(
-            c"f2fs.sys: loaded (no create path); majors=%d query handlers=2".as_ptr().cast(),
+            c"f2fs.sys: registered as a filesystem; majors=%d handlers=%d".as_ptr().cast(),
             majors::MAJORS.len(),
+            majors::INSTALLED_MAJORS.len(),
         );
     }
 

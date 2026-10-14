@@ -131,7 +131,7 @@ def main():
 
     print(f"image: {path}")
     print(f"  PE32+={info['plus']} subsystem={info['subsystem']} entry={info['entry']:#x}")
-    print(f"  ntoskrnl.exe imports: {len(kernel)}")
+    print(f"  ntoskrnl.exe imports: {len(kernel)} -> {' '.join(sorted(kernel))}")
     for dll, names in sorted(table.items()):
         if dll.lower() != "ntoskrnl.exe":
             print(f"  {dll}: {len(names)} -> {names[:8]}")

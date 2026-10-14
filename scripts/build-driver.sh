@@ -28,5 +28,5 @@ echo "built $(stat -c%s target/x86_64-pc-windows-gnu/release/f2fs.sys) bytes -> 
 
 python3 scripts/check-driver-image.py target/x86_64-pc-windows-gnu/release/f2fs.sys \
     symbol:DbgPrint symbol:ExAllocatePoolWithTag symbol:ExFreePoolWithTag \
-    symbol:IoCompleteRequest symbol:IoCreateDevice \
+    symbol:IoCompleteRequest symbol:IoCreateDevice symbol:IoRegisterFileSystem \
     defines:DriverEntry defines:__rust_alloc_error_handler

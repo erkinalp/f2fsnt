@@ -13,6 +13,17 @@ pub type NTSTATUS = i32;
 
 /// `STATUS_INSUFFICIENT_RESOURCES`.
 pub const STATUS_INSUFFICIENT_RESOURCES: NTSTATUS = 0xC000_009Au32 as NTSTATUS;
+/// `FILE_DEVICE_DISK_FILE_SYSTEM`, measured: **8**.  This is the type a filesystem's control device
+/// must have, and the choice is not cosmetic.
+///
+/// ReactOS's `IoRegisterFileSystem` (`ntoskrnl/io/iomgr/volume.c`) picks a queue by
+/// `DeviceObject->DeviceType` -- the disk list for this value, the network, CD-ROM and tape lists
+/// for theirs -- and if none matches, `FsList` stays null and the device is **not registered at
+/// all**.  `FILE_DEVICE_FILE_SYSTEM` is 9, one away, and reads like the obvious name for the job; a
+/// driver that used it would register nothing, never be offered a volume, and look like a driver
+/// whose mount path simply never runs.
+pub const FILE_DEVICE_DISK_FILE_SYSTEM: u32 = 8;
+
 /// `FILE_DEVICE_DISK`, measured from the DDK headers rather than assumed: an earlier round
 /// deliberately left a `DEVICE_TYPE` unasserted because it could not be grounded, and this is the
 /// same value once it could be.

@@ -239,4 +239,22 @@ mod tests {
         assert_eq!(fsctl.state, Dispatch::Delegating, "{}", fsctl.name);
     }
 
+    /// The device type a filesystem's control device must carry, and the reason it is not the
+    /// obvious one.
+    ///
+    /// `FILE_DEVICE_FILE_SYSTEM` is 9 and reads like the name for the job; ReactOS's
+    /// `IoRegisterFileSystem` switches on the type, falls through for anything that is not one of
+    /// the four `*_FILE_SYSTEM` values, and registers nothing.  A driver that picked 9 would never be
+    /// offered a volume -- with no error anywhere to explain it.
+    #[test]
+    fn the_control_device_type_is_the_one_that_registers() {
+        assert_eq!(crate::status::FILE_DEVICE_DISK_FILE_SYSTEM, 8);
+        assert_eq!(crate::status::FILE_DEVICE_DISK, 7, "and it is not the disk type either");
+        assert_ne!(
+            crate::status::FILE_DEVICE_DISK_FILE_SYSTEM,
+            9,
+            "9 is FILE_DEVICE_FILE_SYSTEM, which registers nothing"
+        );
+    }
+
 }
