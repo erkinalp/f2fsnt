@@ -13,6 +13,11 @@ pub type NTSTATUS = i32;
 
 /// `STATUS_INSUFFICIENT_RESOURCES`.
 pub const STATUS_INSUFFICIENT_RESOURCES: NTSTATUS = 0xC000_009Au32 as NTSTATUS;
+/// `STATUS_INVALID_INFO_CLASS`: the answer for a query class this driver does not serve.
+pub const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xC000_0003u32 as NTSTATUS;
+/// `STATUS_NO_MORE_FILES`.
+pub const STATUS_NO_MORE_FILES: NTSTATUS = 0x8000_0006u32 as NTSTATUS;
+
 /// `STATUS_BUFFER_OVERFLOW`.
 ///
 /// A **warning**, severity `10`, which is why the status pass-through in `volume` must not
