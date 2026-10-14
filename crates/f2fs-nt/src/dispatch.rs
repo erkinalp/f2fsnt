@@ -13,6 +13,8 @@
 
 use core::ffi::c_void;
 
+use alloc::string::String;
+
 use crate::classes;
 use crate::context::{FileContext, VolumeContext};
 use crate::ffi::{self, DriverObject, IrpHandler, UnicodeString, NTSTATUS};
@@ -215,6 +217,8 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         ino: outcome.ino,
         facts,
         is_directory,
+        // A fresh handle's directory scan starts at the beginning.
+        directory_cursor: 0,
     }));
     // SAFETY: the I/O manager owns the FILE_OBJECT for the request, and the context is leaked
     // deliberately: it lives until IRP_MJ_CLOSE releases it, which is not written yet.
@@ -241,6 +245,91 @@ unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
 /// handler does not otherwise have.  A driver has exactly one, for its lifetime.
 static DRIVER_OBJECT: core::sync::atomic::AtomicPtr<c_void> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Serves `IRP_MJ_DIRECTORY_CONTROL`, which is how a directory is listed.
+///
+/// Only `IRP_MN_QUERY_DIRECTORY` is answered.  `IRP_MN_NOTIFY_CHANGE_DIRECTORY` is not, and that is
+/// a refusal a caller can see rather than a watch that never fires.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn directory_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    match stack.leading_bytes()[1] {
+        majors::IRP_MN_QUERY_DIRECTORY => unsafe { query_directory(device, irp_ptr) },
+        _ => unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) },
+    }
+}
+
+/// Serves `IRP_MN_QUERY_DIRECTORY`.
+///
+/// The record builder, the buffer protocol and the wildcard match are all tested; what this adds is
+/// the handle's **cursor**.  NT has no usable per-request position for the ordinary classes -- a
+/// null file name means "continue the scan" -- so the position lives in the handle's context,
+/// exactly as fastfat keeps it in the CCB.  A driver that restarts instead hands an application an
+/// enumeration that never ends, which is the failure this exists to avoid.
+///
+/// `FileIndex` is read but not used as the position: it is meaningful for the
+/// `FileIdBothDirectoryInformation` class, where the caller supplies it, and the handle cursor
+/// covers every class.  A caller that mixes the two conventions would see the handle's sequence,
+/// which is noted rather than special-cased.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a query-directory request.
+unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let class = stack.query_directory_class();
+    if !classes::serves_directory(class) {
+        return unsafe { fail(irp, classes::unserved_class()) };
+    }
+    let length = stack.query_directory_length() as usize;
+    // The handle's context: which inode, whether it is a directory, and where the scan is.
+    let raw_context = unsafe { file_context_of(stack) };
+    let Some(context) = (unsafe { FileContext::from_fs_context_mut(raw_context) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    if !context.is_directory {
+        return unsafe { fail(irp, ffi::STATUS_NOT_A_DIRECTORY) };
+    }
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    // The caller's pattern, if this is the first query rather than a continuation.
+    let pattern_pointer = stack.query_directory_pattern();
+    let pattern = if pattern_pointer.is_null() {
+        None
+    } else {
+        // SAFETY: the parameter is a `PUNICODE_STRING` the I/O manager owns for this request.
+        let units = unsafe { (*pattern_pointer.cast::<irp::UnicodeString>()).as_units() };
+        Some(String::from_utf16_lossy(units))
+    };
+    let listing = match crate::perform::read_directory(
+        volume,
+        context.ino,
+        context.directory_cursor,
+        pattern.as_deref(),
+        buffer,
+    ) {
+        Ok(listing) => listing,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    context.directory_cursor = listing.next_cursor;
+    // `STATUS_BUFFER_OVERFLOW` is a *warning*, and completing with it is how a caller learns the
+    // listing continues -- so the status passes through unchanged rather than being flattened.
+    irp::finish(irp, listing.status, listing.information);
+    // SAFETY: completing is the last thing a handler does with its IRP.
+    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    listing.status
+}
 
 /// Serves `IRP_MJ_FILE_SYSTEM_CONTROL`, which is where a volume is claimed.
 ///
@@ -462,10 +551,11 @@ pub unsafe extern "system" fn DriverEntry(
         *slot = Some(stub);
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 4] = [
+    let implemented: [(u8, IrpHandler); 5] = [
         (majors::IRP_MJ_CREATE, create),
         (majors::IRP_MJ_QUERY_INFORMATION, query_information),
         (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
+        (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
         (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
     ];
     // The codes are the table's own, so the correspondence `majors`' test checks cannot be broken

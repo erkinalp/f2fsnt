@@ -446,6 +446,34 @@ impl NameInformation {
 }
 
 impl BothDirInformation {
+    /// One record for a directory entry, from the inode it names.
+    ///
+    /// The times are F2FS's, converted to NT's 100-nanosecond epoch, and the index is the entry's
+    /// inode number: the volume has no separate directory index to hand out, and the inode number
+    /// is a stable identity for the record, which is what the field is for.
+    ///
+    /// This is the one place a directory record is built -- the oracle suite's 603-record check
+    /// against the reference listing goes through it too, so the layout and the conversion are
+    /// exercised by the test that compares them with `dump.f2fs`.
+    #[must_use]
+    pub fn from_inode(inode: &f2fs_core::fs::Inode, file_index: u32, name: &[u8]) -> Self {
+        Self {
+            next_entry_offset: 0,
+            file_index,
+            creation_time: nt_time(inode.i.i_ctime as i64),
+            last_access_time: nt_time(inode.i.i_atime as i64),
+            last_write_time: nt_time(inode.i.i_mtime as i64),
+            change_time: nt_time(inode.i.i_ctime as i64),
+            end_of_file: inode.i.i_size as i64,
+            allocation_size: crate::query::allocation_size(inode) as i64,
+            file_attributes: crate::query::attributes_of(inode),
+            ea_size: 0,
+            short_name_length: 0,
+            short_name: [0u16; 12],
+            file_name: crate::dirquery::name_utf16(name),
+        }
+    }
+
     /// The offset `FileName` begins at, which every record's name is measured from.
     pub const FILE_NAME_OFFSET: usize = 94;
 

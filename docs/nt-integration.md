@@ -768,3 +768,38 @@ layer.
 
 **`STATUS_WRONG_VOLUME` is `0xC0000012`.**  `0xC0000014` would have been a plausible number to write
 from memory, and it is wrong; the header was checked, as with every other status here.
+
+### Listing a directory, and why the position lives on the handle
+
+`IRP_MN_QUERY_DIRECTORY` arrives with `Parameters.QueryDirectory` measured the same way as the rest
+(`Length` 8, `FileName` 16, `FileInformationClass` 24, `FileIndex` 32).  The record builder, the
+buffer protocol (`place`/`status_of`) and the buffer-overflow **warning** were already written and
+tested; `perform::read_directory` adds the walk and the wildcard match.
+
+The part that is easy to get wrong is **where the scan resumes**.  NT has no usable per-request
+position for the ordinary directory classes: a null file name means "continue the scan you were
+doing", and the caller is not obliged to send an index.  The position is therefore *handle state*,
+which is exactly what fastfat keeps in `Ccb->OffsetToStartSearchFrom`.  A driver that restarts
+instead hands an application an enumeration that never ends -- the loop every directory walker
+hits.  `FileContext` carries the cursor, and `FileIndex` is read but not used as the position: it
+is meaningful for `FileIdBothDirectoryInformation`, where the caller supplies it, while the handle
+cursor covers every class.
+
+Two smaller decisions, both deliberate:
+
+* **the cursor advances by records *written*, not records considered.**  A record that did not fit
+  in the caller's buffer is one the next call must return, so `place`'s count -- not the number of
+  entries examined -- is what moves it;
+* **the wildcard match is case-sensitive.**  F2FS is case-sensitive and the volume advertises
+  `FILE_CASE_SENSITIVE_SEARCH`, so matching loosely would return names the caller's own lookups
+  cannot open.  The three legacy wildcards below `0x20` (`<`, `>`, `"`) are not implemented and
+  match literally, which is a gap worth naming: they exist for the 8.3 names this driver does not
+  generate.
+
+The matcher is iterative rather than recursive, because a pattern of many `*`s against a long name
+is a stack the caller controls and this is a kernel-resident path.
+
+`BothDirInformation::from_inode` is now the **one** place a directory record is built, and the
+oracle suite's 603-record comparison against `dump.f2fs` goes through it -- so the layout, the
+UTF-16 conversion and the timestamp conversion are exercised by the test that checks them against
+the reference tools rather than by a second copy of the same struct literal.

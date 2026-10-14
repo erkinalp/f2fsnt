@@ -2648,21 +2648,11 @@ fn the_directory_records_match_the_reference_directory() {
     let mut records: Vec<f2fs_nt::info::BothDirInformation> = Vec::new();
     fs.readdir(&many, |e| {
         let inode = fs.inode(e.ino)?;
-        records.push(f2fs_nt::info::BothDirInformation {
-            next_entry_offset: 0,
-            file_index: e.ino,
-            creation_time: f2fs_nt::info::nt_time(inode.i.i_ctime as i64),
-            last_access_time: f2fs_nt::info::nt_time(inode.i.i_atime as i64),
-            last_write_time: f2fs_nt::info::nt_time(inode.i.i_mtime as i64),
-            change_time: f2fs_nt::info::nt_time(inode.i.i_ctime as i64),
-            end_of_file: inode.i.i_size as i64,
-            allocation_size: f2fs_nt::query::allocation_size(&inode) as i64,
-            file_attributes: f2fs_nt::query::attributes_of(&inode),
-            ea_size: 0,
-            short_name_length: 0,
-            short_name: [0u16; 12],
-            file_name: f2fs_nt::dirquery::name_utf16(&e.name),
-        });
+        records.push(f2fs_nt::info::BothDirInformation::from_inode(
+            &inode,
+            e.ino,
+            &e.name,
+        ));
         Ok(())
     })
     .expect("readdir");

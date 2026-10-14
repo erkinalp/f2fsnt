@@ -14,13 +14,16 @@ pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 /// The majors `dispatch.rs` installs handlers for.  This is the code's side of the
 /// correspondence that `nothing_claims_to_be_implemented_that_is_not` checks against the table's
 /// documented states, so neither can drift ahead of the other.
-pub const INSTALLED_MAJORS: [u8; 4] = [
+pub const INSTALLED_MAJORS: [u8; 5] = [
     IRP_MJ_CREATE,
     IRP_MJ_QUERY_INFORMATION,
     IRP_MJ_QUERY_VOLUME_INFORMATION,
+    IRP_MJ_DIRECTORY_CONTROL,
     IRP_MJ_FILE_SYSTEM_CONTROL,
 ];
 
+/// `IRP_MJ_DIRECTORY_CONTROL`: where a directory is listed.
+pub const IRP_MJ_DIRECTORY_CONTROL: u8 = 0x0c;
 /// `IRP_MJ_FILE_SYSTEM_CONTROL`: where a volume is claimed and verified.
 pub const IRP_MJ_FILE_SYSTEM_CONTROL: u8 = 0x0d;
 /// `IRP_MJ_CREATE`: the major `dispatch` installs `create` for.
@@ -85,8 +88,8 @@ pub const MAJORS: &[Major] = &[
         why: "flush; a no-op until writes exist, but must not be missing" },
     Major { code: 0x0a, name: "IRP_MJ_QUERY_VOLUME_INFORMATION", state: Dispatch::Implemented,
         why: "answers from the volume-information layer, using the device extension IRP_MN_MOUNT_VOLUME fills" },
-    Major { code: 0x0c, name: "IRP_MJ_DIRECTORY_CONTROL", state: Dispatch::Scaffold,
-        why: "IRP_MN_QUERY_DIRECTORY; '.' and '..' come from the on-disk dentries" },
+    Major { code: 0x0c, name: "IRP_MJ_DIRECTORY_CONTROL", state: Dispatch::Implemented,
+        why: "answers from the tested record builder, buffer protocol and wildcard match, with the scan position kept on the handle -- without which a caller's enumeration restarts and never ends.  IRP_MN_NOTIFY_CHANGE_DIRECTORY is refused" },
     Major { code: 0x0d, name: "IRP_MJ_FILE_SYSTEM_CONTROL", state: Dispatch::Delegating,
         why: "IRP_MN_MOUNT_VOLUME creates the volume device, fills its extension and links the VPB; IRP_MN_VERIFY_VOLUME compares the superblock UUID.  Every other minor function is refused" },
     Major { code: 0x0e, name: "IRP_MJ_DEVICE_CONTROL", state: Dispatch::Scaffold,
@@ -193,8 +196,8 @@ mod tests {
         }
         assert_eq!(
             MAJORS.iter().filter(|m| m.state == Dispatch::Implemented).count(),
-            3,
-            "create and the two query majors, whose handlers are installed and can be reached"
+            4,
+            "create, the two query majors and directory control"
         );
         // The policy that *is* implemented lives in f2fs-core and is tested
         // there against real images: volume probing, attributes and volume flags.
@@ -217,7 +220,7 @@ mod tests {
     fn the_states_match_what_the_driver_installs() {
         let count = |state: Dispatch| MAJORS.iter().filter(|m| m.state == state).count();
         assert_eq!(count(Dispatch::Delegating), 1, "file-system control");
-        assert_eq!(count(Dispatch::Implemented), 3, "create, query-information, query-volume");
+        assert_eq!(count(Dispatch::Implemented), 4, "create, both query majors and directory control");
         assert_eq!(count(Dispatch::Delegated), 0, "no major is delegated to the I/O manager");
         // The states partition the table, so a new entry cannot be added without landing in one.
         assert_eq!(

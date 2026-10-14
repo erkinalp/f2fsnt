@@ -20,6 +20,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use alloc::string::String;
 use core::fmt;
 
 use f2fs_core::blockdev::BlockDevice;
@@ -154,6 +155,121 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
         Some(at) => Some((&trimmed[..at], &trimmed[at + 1..])),
         None => Some(("/", trimmed)),
     }
+}
+
+/// Whether a name matches an NT wildcard pattern.
+///
+/// `*` matches any run and `?` any single character, and the match is **case-sensitive**: F2FS is a
+/// case-sensitive filesystem and the volume advertises `FILE_CASE_SENSITIVE_SEARCH`, so matching
+/// loosely here would return files the caller's own name lookups cannot open.
+///
+/// The three legacy wildcards NT allows below `0x20` (`<`, `>`, `"`, which mean the same as `*`,
+/// `?` and `.`) are not implemented, and a pattern containing one matches literally.  That is a
+/// deliberate gap rather than an oversight: they exist for the 8.3 names this driver does not
+/// generate.
+#[must_use]
+pub fn matches(pattern: &str, name: &str) -> bool {
+    // Iterative backtracking rather than recursion: a pattern of many `*`s against a long name is
+    // a stack the caller controls, and this is a kernel-resident path.
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, n));
+            p += 1;
+        } else if let Some((star_p, star_n)) = star {
+            // Back up to the last `*` and let it swallow one more character.
+            p = star_p + 1;
+            n = star_n + 1;
+            star = Some((star_p, star_n + 1));
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// What a directory enumeration produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listing {
+    /// The status, which is `STATUS_SUCCESS` or the *warning* `STATUS_BUFFER_OVERFLOW` when the
+    /// buffer filled with records still to come.
+    pub status: i32,
+    /// The byte count the caller is told was written.
+    pub information: usize,
+    /// Where the next enumeration on this handle resumes.
+    pub next_cursor: u32,
+}
+
+/// Enumerates a directory into an NT directory-information buffer.
+///
+/// `from` is the handle's cursor: the entries before it are skipped, which is what makes a second
+/// query on the same handle continue rather than restart.  `pattern` of `None` means "every entry",
+/// which is what a caller resending a null file name gets here -- a real filesystem remembers the
+/// previous pattern per handle, and that is noted rather than faked.
+///
+/// # Errors
+/// `STATUS_NOT_A_DIRECTORY` for an inode that is not one, and the mapped status for a volume that
+/// cannot be read.
+pub fn read_directory(
+    volume: &VolumeContext,
+    ino: u32,
+    from: u32,
+    pattern: Option<&str>,
+    buffer: &mut [u8],
+) -> core::result::Result<Listing, i32> {
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let fs = mount.open()?;
+    let directory = fs.inode(ino).map_err(map_error)?;
+    if !directory.is_dir() {
+        // A directory query on something that is not a directory is the caller asking the wrong
+        // question, and fastfat answers it the same way.
+        return Err(status::STATUS_NOT_A_DIRECTORY);
+    }
+    // Collect the entries, keeping the walk simple: a callback that must stop early would have to
+    // signal through an error, which is a worse interface than a list for a directory.
+    let mut names: Vec<(Vec<u8>, u32)> = Vec::new();
+    fs.readdir(&directory, |entry| {
+        names.push((entry.name.clone(), entry.ino));
+        Ok(())
+    })
+    .map_err(map_error)?;
+
+    let mut records = Vec::new();
+    let mut seen = 0u32;
+    for (name, entry_ino) in &names {
+        seen += 1;
+        if seen <= from {
+            // Already returned by an earlier enumeration on this handle.
+            continue;
+        }
+        let text = String::from_utf16_lossy(&crate::dirquery::name_utf16(name));
+        if let Some(pattern) = pattern {
+            if !matches(pattern, &text) {
+                continue;
+            }
+        }
+        let inode = fs.inode(*entry_ino).map_err(map_error)?;
+        records.push(crate::info::BothDirInformation::from_inode(&inode, *entry_ino, name));
+    }
+    let placed = crate::dirquery::place(&records, buffer);
+    Ok(Listing {
+        status: crate::dirquery::status_of(&placed),
+        information: placed.written,
+        // The cursor advances by what was *written*, not by what was considered: a record that did
+        // not fit is one the next call must return.
+        next_cursor: from + placed.records as u32,
+    })
 }
 
 /// What a create did.
@@ -592,6 +708,31 @@ mod tests {
         // SAFETY: leaked on purpose, exactly as the mount path does.
         let stale = unsafe { Mount::new(Box::into_raw(Box::new(two)), 3, first_uuid) };
         assert_eq!(verify(&stale), Err(status::STATUS_WRONG_VOLUME));
+    }
+
+    /// NT's wildcards, including the cases that make a naive matcher wrong.
+    #[test]
+    fn wildcards_match_the_way_nt_says() {
+        assert!(matches("*", "anything"));
+        assert!(matches("*", ""), "the empty name is matched by a bare star");
+        assert!(matches("*.txt", "notes.txt"));
+        assert!(!matches("*.txt", "notes.txt.bak"));
+        assert!(matches("a?c", "abc"));
+        assert!(!matches("a?c", "ac"));
+        assert!(!matches("a?c", "abbc"));
+        // A `?` and a `*` together, and the backtracking case that a greedy matcher gets wrong.
+        assert!(matches("a*b*c", "aXXbYYc"));
+        assert!(matches("a*b*c", "abc"));
+        assert!(!matches("a*b*c", "aXXbYY"));
+        assert!(matches("*b*", "b"));
+        assert!(matches("a*a*a*", "aaaa"));
+        assert!(!matches("a*a*a*b", "aaaa"));
+        // Case matters, because the volume says it does.
+        assert!(!matches("*.TXT", "notes.txt"));
+        assert!(matches("Notes.txt", "Notes.txt"));
+        // A pattern that is not a wildcard is an ordinary comparison.
+        assert!(matches("name", "name"));
+        assert!(!matches("name", "name2"));
     }
 
 }

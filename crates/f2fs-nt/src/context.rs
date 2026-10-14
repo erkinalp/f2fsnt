@@ -38,9 +38,34 @@ pub struct FileContext {
     /// Whether the inode is a directory, which decides whether a directory enumeration is
     /// answerable at all.
     pub is_directory: bool,
+    /// Where the next directory enumeration on this handle resumes.
+    ///
+    /// NT has no per-request position for the ordinary directory classes -- a null file name means
+    /// "continue the scan you were doing" -- so the position is **handle state**, exactly as
+    /// fastfat keeps it in the CCB's `OffsetToStartSearchFrom`.  Without it a second query restarts
+    /// from the beginning, which is the loop every directory-enumerating application hits.
+    pub directory_cursor: u32,
 }
 
 impl FileContext {
+    /// The context behind an `FsContext` pointer, mutably.
+    ///
+    /// A directory enumeration advances the handle's cursor, so that path needs write access.  A
+    /// driver must serialise requests on one handle for this to be sound; this one does not yet,
+    /// and says so rather than pretending otherwise.
+    ///
+    /// # Safety
+    /// As [`Self::from_fs_context`], and no other thread may be reading or writing it.
+    #[must_use]
+    pub unsafe fn from_fs_context_mut(fs_context: *mut c_void) -> Option<&'static mut Self> {
+        if fs_context.is_null() {
+            return None;
+        }
+        // SAFETY: the caller guarantees the pointer is one this driver allocated as a
+        // `FileContext` and has not freed, and that this reference is unique.
+        Some(unsafe { &mut *fs_context.cast::<Self>() })
+    }
+
     /// The context behind an `FsContext` pointer.
     ///
     /// `None` for a null pointer -- an IRP that never went through create -- and `None` is the
@@ -86,7 +111,7 @@ mod tests {
     /// from it.
     #[test]
     fn a_context_comes_back_as_itself() {
-        let context = FileContext { ino: 42, facts: facts(), is_directory: false };
+        let context = FileContext { ino: 42, facts: facts(), is_directory: false, directory_cursor: 0 };
         let leaked = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(context.clone()));
         // SAFETY: `leaked` is a `FileContext` this test owns, and it outlives the read.
         let read = unsafe { FileContext::from_fs_context(leaked.cast::<c_void>()) }.expect("a context");

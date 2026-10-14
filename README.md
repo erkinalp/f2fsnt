@@ -86,10 +86,14 @@ host against a volume formatted in memory: creating files and directories, repla
 a file, refusing to replace a directory, resolving names, and noticing a different
 volume.
 
-What still does not exist: the directory enumeration, the remaining majors (read,
-write, set-information, close and the rest), and the attribute, share-access and
-security handling a real create performs.  **Nothing has run on Windows** -- the
-driver is compile-verified in release and no further.
+`IRP_MN_QUERY_DIRECTORY` lists a directory through the tested record builder and
+buffer protocol, with the scan position kept on the **handle** -- without which a
+caller's enumeration restarts and never ends.
+
+What still does not exist: the data path (read, write, set-information, close and
+the rest), and the attribute, share-access and security handling a real create
+performs.  **Nothing has run on Windows** -- the driver is compile-verified in
+release and no further.
 
 **Nothing here has run on Windows.**  The NT crate is compile-verified against
 `x86_64-pc-windows-msvc` **in release**, which is the only profile in which a
