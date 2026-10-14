@@ -614,3 +614,49 @@ handler needs -- `UserBuffer`, `AssociatedIrp.SystemBuffer`, `IoStatus`,
 by hand and then asserting my own arithmetic is not verification.  A `bindgen` run over a complete
 WDK, or a Windows host, is what turns them into a checked transcription; until then the handlers
 stay unwritten and `majors.rs` keeps reporting zero implemented, which is the accurate statement.
+
+### What the handlers will be, once the offsets exist
+
+The wiring is small, and writing it down here makes the remaining work unambiguous rather than
+mysterious.  Each handler is the same four steps, and every step but the first is already tested:
+
+```rust
+pub unsafe extern "system" fn query_information(device: PVOID, irp: *mut Irp) -> NTSTATUS {
+    // 1. Four offsets, and the only step that is not verified.  Of the `IRP`: `UserBuffer`,
+    //    `AssociatedIrp.SystemBuffer`, `IoStatus`, `Tail.Overlay.CurrentStackLocation`; of the
+    //    `IO_STACK_LOCATION`: `MajorFunction` and `Parameters.QueryFile.{Length,FileInformationClass}`.
+    let stack = (*irp).Tail.Overlay.CurrentStackLocation;
+    let class = (*stack).Parameters.QueryFile.FileInformationClass;
+    let length = (*stack).Parameters.QueryFile.Length as usize;
+    let buffer = core::slice::from_raw_parts_mut(
+        (*irp).AssociatedIrp.SystemBuffer.cast::<u8>(), length);
+
+    // 2. The file this IRP names, from `FileObject->FsContext` -- the driver's own per-file
+    //    context, holding the `f2fs-core` inode it resolved at `IRP_MJ_CREATE`.
+    let facts = facts_of(device, irp);
+
+    // 3. The class dispatch (generated and tested) and the protocol (tested).
+    let served = match classes::query_for(class) {
+        Some(query) => serve::serve(query, &facts, buffer),
+        None if classes::serves_directory(class) => return query_directory(device, irp),
+        None => return classes::unserved_class(),        // STATUS_INVALID_INFO_CLASS
+    };
+
+    // 4. Complete, with the count the protocol produced.
+    (*irp).IoStatus.Status = served.status;
+    (*irp).IoStatus.Information = served.information;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    served.status
+}
+```
+
+`IRP_MJ_QUERY_VOLUME_INFORMATION` is the same with `Parameters.QueryVolume` and
+`serve_volume`; `IRP_MN_QUERY_DIRECTORY` is the same with `Parameters.QueryDirectory`, a
+`readdir` walk feeding [`crate::dirquery`], and `STATUS_NO_MORE_FILES` when the enumeration ends.
+
+So the whole remaining blocker is step 1, and it is a *build-environment* fact rather than a
+design question: the four offsets need a `bindgen` run over a complete WDK, or a Windows host, and
+this checkout cannot supply it -- `xdk/iotypes.h` fails at **line 1** without the WDK preamble,
+`ndk/iotypes.h` preprocesses but defines neither structure, and the `psdk/winnt.h` the chain wants
+is generated at build time and absent.  Until then `majors.rs` reports zero implemented, which is
+the accurate statement and the one its own test enforces.
