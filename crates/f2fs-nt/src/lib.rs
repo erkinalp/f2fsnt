@@ -61,9 +61,11 @@ extern crate alloc;
 
 pub mod classes;
 pub mod context;
+pub mod create;
 pub mod dirquery;
 pub mod info;
 pub mod irp;
+pub mod path;
 pub mod query;
 pub mod serve;
 pub mod status;

@@ -688,3 +688,36 @@ My own arithmetic was wrong twice while writing that test: I asserted `DEVICE_OB
 (the compiler said 328), and I asserted that an IRP with a null stack location unpacks (`is_some`)
 while the comment above it said it is refused.  Both were caught by the test failing, which is what
 the test is for.
+
+### Create: the disposition is packed, and `..` is refused
+
+Two things in `IRP_MJ_CREATE` are worth their citations, because both look plausible the other way
+round:
+
+* **the disposition is not a field.**  The I/O manager packs it into the top byte of
+  `Parameters.Create.Options` -- `iomgr/file.c`: `Options = (Disposition << 24) | options` -- and a
+  filesystem unpacks it: `fastfat/create.c`: `CreateDisposition = (Options >> 24) & 0xffffff`'s low
+  bits.  `dispatch::create` does both halves explicitly rather than assuming either;
+* **`FILE_DIRECTORY_FILE` is only legal with `FILE_CREATE`, `FILE_OPEN` or `FILE_OPEN_IF`**, and a
+  handful of flags cannot accompany it at all.  Both rules are the I/O manager's own, quoted from
+  `iomgr/file.c` into `create::validate` rather than invented.
+
+The disposition table itself is six rows by three states of the name -- missing, file, directory --
+and every one of the eighteen cells is a distinct status a caller acts on.  It is written as a loop
+over all eighteen rather than as eighteen assertions, because a table tested cell by cell is one
+where a missing cell looks like a passing test.  An unknown disposition is **refused**: fastfat's
+`default:` arm is `FatBugCheck`, which is the kernel's way of saying it is not a code path.
+
+`..` is refused with `STATUS_NOT_IMPLEMENTED` and `path::to_f2fs_path` says why: it means "the parent
+of the directory *this handle* is open on", and this driver does not yet track a handle's related
+file.  Resolving it against the volume root instead would open a file the caller did not name.  A
+name containing `/` or NUL is refused too -- NT does not treat `/` as a separator, it forbids it in
+a component -- and an **empty** name maps to the root, because that is how a caller opens the volume.
+
+The handler itself currently unpacks, validates, refuses relative names and converts the path, and
+then reports `STATUS_NOT_IMPLEMENTED` for the lookup and the action, which need the mount.  It is
+recorded as `Delegating`, not `Implemented`, and the table's test pins the count.
+
+My own test caught a real defect while this was written: `to_f2fs_path` dropped the leading `/` for
+an *absolute* name, because the first version treated a leading separator as redundant without
+emitting the root it stands for.  The rewrite splits on components, which makes every case obvious.

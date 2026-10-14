@@ -16,7 +16,7 @@ use core::ffi::c_void;
 use crate::classes;
 use crate::context::{FileContext, VolumeContext};
 use crate::ffi::{self, DriverObject, IrpHandler, UnicodeString, NTSTATUS};
-use crate::irp::{Irp, IoStackLocation};
+use crate::irp::{self, Irp, IoStackLocation};
 use crate::majors;
 use crate::serve;
 
@@ -128,6 +128,76 @@ unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> N
     unsafe { complete(irp, served) }
 }
 
+/// Serves `IRP_MJ_CREATE`.
+///
+/// The disposition is **not** its own field: the I/O manager packs it into the top byte of
+/// `Parameters.Create.Options` (`iomgr/file.c`: `Options = (Disposition << 24) | options`), and a
+/// filesystem unpacks it (`fastfat/create.c`: `(Options >> 24) & 0xff`).  Both are cited because
+/// this is exactly the kind of thing that looks plausible either way round.
+///
+/// What this handler does today: unpacks and validates the request, refuses a relative name it
+/// cannot resolve, and turns the name into an F2FS path.  What it does not: the lookup and the
+/// create/open action, which need the mounted volume and the per-file context that
+/// `IRP_MN_MOUNT_VOLUME` would establish.  It reports `STATUS_NOT_IMPLEMENTED` there rather than
+/// answering, so a caller is never told a file exists that does not.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a device this driver created.
+unsafe extern "system" fn create(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager, as documented above.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let packed = stack.create_options();
+    let disposition = (packed >> 24) & 0xff;
+    let options = packed & 0x00ff_ffff;
+    if let Err(status) = crate::create::validate(disposition, options) {
+        return unsafe { fail(irp, status) };
+    }
+    // The name, and the handle a relative one would be relative to.
+    let file = stack.file_object();
+    if file.is_null() {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    }
+    // SAFETY: the I/O manager owns the FILE_OBJECT for the duration of the request.
+    let (name, related) = unsafe { ((*file).file_name_string(), (*file).related_file_object()) };
+    if !related.is_null() {
+        // A relative name means "relative to the directory this handle is open on", and this
+        // driver does not track that yet.  Resolving it against the volume root instead would
+        // open a different file than the caller named.
+        return unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) };
+    }
+    if name.is_null() {
+        return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+    }
+    // SAFETY: a `FILE_OBJECT`'s name buffer holds `Length` readable bytes while its request is
+    // being handled.
+    let units = unsafe { (*name).as_units() };
+    let path = match crate::path::to_f2fs_path(units) {
+        Ok(path) => path,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    // The path is lossy UTF-8 by construction, so this cannot fail; it is here because the lookup
+    // takes a `&str` and guessing would be worse than checking.
+    if core::str::from_utf8(&path).is_err() {
+        return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+    }
+    // The lookup and the action need the mount.  Until that exists, the request is refused rather
+    // than answered with a file this driver never saw.
+    unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) }
+}
+
+/// Completes a request that failed, with no bytes transferred.
+///
+/// # Safety
+/// The IRP must be live and not yet completed, as it is inside a handler.
+unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
+    irp::finish(irp, status, 0);
+    // SAFETY: completing is the last thing a handler does with its IRP.
+    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    status
+}
+
 /// The `FsContext` of the `FILE_OBJECT` a stack location names.
 ///
 /// # Safety
@@ -212,7 +282,8 @@ pub unsafe extern "system" fn DriverEntry(
         *slot = Some(stub);
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 2] = [
+    let implemented: [(u8, IrpHandler); 3] = [
+        (majors::IRP_MJ_CREATE, create),
         (majors::IRP_MJ_QUERY_INFORMATION, query_information),
         (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
     ];

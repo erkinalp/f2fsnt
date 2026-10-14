@@ -11,6 +11,8 @@
 /// table needs `IRP_MJ_MAXIMUM_FUNCTION + 1` slots.
 pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 
+/// `IRP_MJ_CREATE`: the major `dispatch` installs `create` for.
+pub const IRP_MJ_CREATE: u8 = 0x00;
 /// `IRP_MJ_QUERY_INFORMATION`: the major `dispatch` installs `query_information` for.
 pub const IRP_MJ_QUERY_INFORMATION: u8 = 0x05;
 /// `IRP_MJ_QUERY_VOLUME_INFORMATION`: the major `dispatch` installs `query_volume_information`
@@ -55,8 +57,8 @@ pub struct Major {
 /// The set is not optional: the I/O manager calls these on any volume the driver
 /// claims, and a missing entry is a null-pointer call, not a graceful failure.
 pub const MAJORS: &[Major] = &[
-    Major { code: 0x00, name: "IRP_MJ_CREATE", state: Dispatch::Scaffold,
-        why: "open or create a file; also where symlinks become STATUS_REPARSE" },
+    Major { code: 0x00, name: "IRP_MJ_CREATE", state: Dispatch::Delegating,
+        why: "unpacks and validates the disposition and options and turns the name into a path; the lookup and the create/open action need the mount that IRP_MN_MOUNT_VOLUME would establish" },
     Major { code: 0x02, name: "IRP_MJ_CLOSE", state: Dispatch::Scaffold,
         why: "final reference released" },
     Major { code: 0x03, name: "IRP_MJ_READ", state: Dispatch::Scaffold,
@@ -175,7 +177,7 @@ mod tests {
     #[test]
     fn the_states_match_what_the_driver_installs() {
         let count = |state: Dispatch| MAJORS.iter().filter(|m| m.state == state).count();
-        assert_eq!(count(Dispatch::Delegating), 2, "query-information and query-volume");
+        assert_eq!(count(Dispatch::Delegating), 3, "create, query-information, query-volume");
         assert_eq!(count(Dispatch::Implemented), 0, "nothing is reachable: there is no create path");
         assert_eq!(count(Dispatch::Delegated), 0, "the volume major is no longer delegated");
         // The states partition the table, so a new entry cannot be added without landing in one.
@@ -187,7 +189,7 @@ mod tests {
             MAJORS.len()
         );
         // And the majors the handlers are installed for are the ones the table names.
-        for code in [IRP_MJ_QUERY_INFORMATION, IRP_MJ_QUERY_VOLUME_INFORMATION] {
+        for code in [IRP_MJ_CREATE, IRP_MJ_QUERY_INFORMATION, IRP_MJ_QUERY_VOLUME_INFORMATION] {
             let entry = lookup(code).expect("the major is in the table");
             assert_eq!(entry.state, Dispatch::Delegating, "{}", entry.name);
         }

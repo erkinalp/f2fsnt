@@ -87,6 +87,50 @@ impl IoStackLocation {
         self.ptr_at(48).cast::<FileObject>()
     }
 
+    /// A two-byte field at `offset`, which the create parameters need: `FileAttributes` and
+    /// `ShareAccess` are `USHORT`s and sit **two** bytes apart, packed, so reading either as four
+    /// bytes would read half of its neighbour.
+    fn u16_at(&self, offset: usize) -> u16 {
+        u16::from_le_bytes(self.bytes[offset..offset + 2].try_into().expect("two bytes"))
+    }
+
+    /// `Parameters.Create.SecurityContext`, the first member of the create block.
+    #[must_use]
+    pub fn create_security_context(&self) -> *mut c_void {
+        self.ptr_at(8)
+    }
+
+    /// `Parameters.Create.Options`, the create options a decision reads.
+    #[must_use]
+    pub fn create_options(&self) -> u32 {
+        self.u32_at(16)
+    }
+
+    /// `Parameters.Create.FileAttributes`, a `USHORT`.
+    #[must_use]
+    pub fn create_file_attributes(&self) -> u16 {
+        self.u16_at(24)
+    }
+
+    /// `Parameters.Create.ShareAccess`, a `USHORT` at `FileAttributes + 2` -- packed, so the two
+    /// are adjacent rather than four apart.
+    #[must_use]
+    pub fn create_share_access(&self) -> u16 {
+        self.u16_at(26)
+    }
+
+    /// `Parameters.MountVolume.Vpb`, the volume parameter block being offered.
+    #[must_use]
+    pub fn mount_vpb(&self) -> *mut c_void {
+        self.ptr_at(8)
+    }
+
+    /// `Parameters.MountVolume.DeviceObject`, the device the volume lives on.
+    #[must_use]
+    pub fn mount_device(&self) -> *mut c_void {
+        self.ptr_at(16)
+    }
+
     /// `Parameters.QueryFile.Length`.
     #[must_use]
     pub fn query_file_length(&self) -> u32 {
@@ -195,6 +239,69 @@ impl Irp {
     }
 }
 
+/// A `UNICODE_STRING`, as a `FILE_OBJECT` carries its name: a counted UTF-16 buffer that is not
+/// NUL-terminated.
+///
+/// `Length` and `MaximumLength` are **byte** counts, so the number of UTF-16 units is half of
+/// `Length` -- the same trap as every other counted string in the DDK.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct UnicodeString {
+    bytes: [u8; 16],
+}
+
+impl UnicodeString {
+    /// `Length`, in bytes, excluding the terminator there is not.
+    ///
+    /// At offset 0: the compiler elides a label for a zero-valued constant, which
+    /// is why the probe did not print this one.  That `MaximumLength` is at 2 and
+    /// `Buffer` at 8 fixes it -- `Length` is the field before a two-byte one.
+    #[must_use]
+    pub fn byte_length(&self) -> usize {
+        u16::from_le_bytes([self.bytes[0], self.bytes[0 + 1]]) as usize
+    }
+
+    /// `MaximumLength`, in bytes.
+    #[must_use]
+    pub fn maximum_length(&self) -> usize {
+        u16::from_le_bytes([self.bytes[2], self.bytes[2 + 1]])
+            as usize
+    }
+
+    /// `Buffer`.
+    #[must_use]
+    pub fn buffer(&self) -> *const u16 {
+        let raw = usize::from_le_bytes(
+            self.bytes[8..8 + 8].try_into().expect("eight bytes"),
+        );
+        raw as *const u16
+    }
+
+    /// The name as UTF-16 units.
+    ///
+    /// # Safety
+    /// `Buffer` must hold `Length` readable bytes, as a `FILE_OBJECT`'s name does while its
+    /// request is being handled.
+    #[must_use]
+    pub unsafe fn as_units(&self) -> &[u16] {
+        let units = self.byte_length() / 2;
+        if units == 0 {
+            return &[];
+        }
+        // SAFETY: the caller guarantees `Length` readable bytes at `Buffer`.
+        unsafe { core::slice::from_raw_parts(self.buffer(), units) }
+    }
+}
+
+impl FileObject {
+    /// `FileName`, which for a create is relative to `RelatedFileObject` or absolute if that is
+    /// null.
+    #[must_use]
+    pub fn file_name_string(&self) -> *const UnicodeString {
+        self.file_name().cast::<UnicodeString>()
+    }
+}
+
 /// A `DEVICE_OBJECT`, held as bytes: its `DeviceExtension` holds the mounted volume.
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -210,13 +317,22 @@ pub struct FileObject {
 }
 
 impl FileObject {
-    /// `FsContext`, where a driver keeps the inode it resolved at create time.
+    /// `RelatedFileObject`, which a *relative* name is resolved against.  Measured at 64.
     #[must_use]
-    pub fn fs_context(&self) -> *mut c_void {
+    pub fn related_file_object(&self) -> *mut c_void {
         let raw = usize::from_le_bytes(
             self.bytes[24..24 + 8]
                 .try_into()
                 .expect("eight bytes"),
+        );
+        raw as *mut c_void
+    }
+
+    /// `FsContext`, where a driver keeps the inode it resolved at create time.
+    #[must_use]
+    pub fn fs_context(&self) -> *mut c_void {
+        let raw = usize::from_le_bytes(
+            self.bytes[24..32].try_into().expect("eight bytes"),
         );
         raw as *mut c_void
     }
@@ -318,6 +434,34 @@ mod tests {
         // for `DEVICE_OBJECT`, and the compiler that produced the offsets said 328.
         assert_eq!(size_of::<FileObject>(), 216, "FILE_OBJECT, as measured");
         assert_eq!(size_of::<DeviceObject>(), 328, "DEVICE_OBJECT, as measured");
+        assert_eq!(size_of::<UnicodeString>(), 16, "a counted pair and a pointer");
+
+        // The create parameters, including the packed pair.  `FileAttributes` and `ShareAccess`
+        // are two-byte fields two apart, so an accessor reading four bytes would take half of the
+        // next field with it -- which my first draft did.
+        let mut create = IoStackLocation { bytes: [0u8; IO_STACK_LOCATION_SIZE] };
+        create.bytes[24..24 + 2].copy_from_slice(&0x0020u16.to_le_bytes());
+        create.bytes[26..26 + 2].copy_from_slice(&0x0007u16.to_le_bytes());
+        assert_eq!(create.create_file_attributes(), 0x0020, "FILE_ATTRIBUTE_ARCHIVE");
+        assert_eq!(create.create_share_access(), 0x0007);
+        assert_eq!(
+            26,
+            24 + 2,
+            "the two USHORTs are packed, and the measured offsets say so"
+        );
+        create.bytes[16..16 + 4]
+            .copy_from_slice(&crate::create::FILE_OPEN_IF.to_le_bytes());
+        assert_eq!(create.create_options(), crate::create::FILE_OPEN_IF);
+        // And a `UNICODE_STRING`, whose length is in bytes and whose buffer is not NUL-terminated.
+        let mut name = UnicodeString { bytes: [0u8; 16] };
+        let units: [u16; 4] = [b'a' as u16, b'b' as u16, b'c' as u16, b'd' as u16];
+        name.bytes[0..0 + 2].copy_from_slice(&8u16.to_le_bytes());
+        name.bytes[2..2 + 2].copy_from_slice(&8u16.to_le_bytes());
+        name.bytes[8..8 + 8]
+            .copy_from_slice(&(units.as_ptr() as usize).to_le_bytes());
+        assert_eq!(name.byte_length(), 8, "four units are eight bytes");
+        // SAFETY: `units` is live and holds the eight bytes `Length` claims.
+        assert_eq!(unsafe { name.as_units() }, &units);
 
         // The leading four bytes are `MajorFunction`, `MinorFunction`, `Flags` and `Control`,
         // and the parameter block starts after them.

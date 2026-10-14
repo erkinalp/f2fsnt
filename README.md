@@ -65,13 +65,19 @@ accessors rather than `#[repr(C)]` field lists because the headers align
 individual members -- `QueryFile.FileInformationClass` sits at 16, not 12 -- and
 Rust aligns a whole structure rather than a member.
 
-That made the first two handlers writable: `IRP_MJ_QUERY_INFORMATION` and
-`IRP_MJ_QUERY_VOLUME_INFORMATION` read their class and buffer through those
-verified offsets and delegate to the tested layers.  `majors.rs` calls them
-`Delegating` rather than `Implemented`, and a test pins the count, because
-**nothing can succeed through them yet**: both need a per-file context, which
-`IRP_MJ_CREATE` sets, and create does not exist.  A request that arrives without
-one is refused rather than answered about a file nobody opened.
+That made the first handlers writable: `IRP_MJ_CREATE`,
+`IRP_MJ_QUERY_INFORMATION` and `IRP_MJ_QUERY_VOLUME_INFORMATION`.  Create unpacks
+the disposition the I/O manager packs into the top byte of `Parameters.Create.Options`,
+validates the option combinations ReactOS's I/O manager also refuses, refuses a
+relative name whose related file is not tracked, and converts the UTF-16 name into
+an F2FS path.  The two query handlers read their class and buffer through the
+verified offsets and delegate to the tested layers.
+
+`majors.rs` calls all three `Delegating` rather than `Implemented`, and a test pins
+the count, because **nothing can succeed through them yet**: the lookup and the
+create/open action need a mounted volume, and the queries need a per-file context
+that create would set.  A request that arrives without one is refused rather than
+answered about a file nobody opened.
 
 What still does not exist: `IRP_MJ_CREATE` and the mount path (which together
 supply those contexts), the directory enumeration, the write path into the
