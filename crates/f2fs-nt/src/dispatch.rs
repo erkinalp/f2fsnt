@@ -143,7 +143,7 @@ unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> N
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a device this driver created.
-unsafe extern "system" fn create(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the caller is the I/O manager, as documented above.
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
@@ -182,9 +182,48 @@ unsafe extern "system" fn create(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     if core::str::from_utf8(&path).is_err() {
         return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
     }
-    // The lookup and the action need the mount.  Until that exists, the request is refused rather
-    // than answered with a file this driver never saw.
-    unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) }
+    let Ok(text) = core::str::from_utf8(&path) else {
+        return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    // The name's state, the decision, and the act -- each a tested layer, in that order.
+    let (presence, _existing) = match crate::perform::resolve(volume, text) {
+        Ok(state) => state,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    let (action, step) = match crate::create::decide(disposition, options, presence) {
+        Ok(decision) => decision,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    let outcome = match crate::perform::create(volume, text, action, step, options) {
+        Ok(outcome) => outcome,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    // The handle's state, which every later request on this handle reads.  Without it a query on
+    // this handle would be refused, which is exactly what filling it is for.
+    let Some(mount) = volume.mount.as_ref() else {
+        return unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) };
+    };
+    let facts = match crate::perform::file_facts(mount, outcome.ino) {
+        Ok(facts) => facts,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    let is_directory = facts.standard.directory != 0;
+    let context = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(FileContext {
+        ino: outcome.ino,
+        facts,
+        is_directory,
+    }));
+    // SAFETY: the I/O manager owns the FILE_OBJECT for the request, and the context is leaked
+    // deliberately: it lives until IRP_MJ_CLOSE releases it, which is not written yet.
+    unsafe { (*file).set_fs_context(context.cast()) };
+    // `Information` is a `usize`; the action is a `u32` and widens without loss.
+    irp::finish(irp, ffi::STATUS_SUCCESS, outcome.action as usize);
+    // SAFETY: completing is the last thing a handler does with its IRP.
+    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    ffi::STATUS_SUCCESS
 }
 
 /// Completes a request that failed, with no bytes transferred.
@@ -196,6 +235,147 @@ unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
     // SAFETY: completing is the last thing a handler does with its IRP.
     unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     status
+}
+
+/// The driver object the loader passed to `DriverEntry`, which `IoCreateDevice` needs and a mount
+/// handler does not otherwise have.  A driver has exactly one, for its lifetime.
+static DRIVER_OBJECT: core::sync::atomic::AtomicPtr<c_void> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Serves `IRP_MJ_FILE_SYSTEM_CONTROL`, which is where a volume is claimed.
+///
+/// Only `IRP_MN_MOUNT_VOLUME` and `IRP_MN_VERIFY_VOLUME` are answered; every other minor function
+/// is the I/O manager's or not this driver's business, and declining is the honest answer.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn file_system_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    // `MinorFunction` is the second byte of the stack location, next to `MajorFunction`.
+    match stack.leading_bytes()[1] {
+        majors::IRP_MN_MOUNT_VOLUME => unsafe { mount_volume(device, irp_ptr) },
+        majors::IRP_MN_VERIFY_VOLUME => unsafe { verify_volume(device, irp_ptr) },
+        _ => unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) },
+    }
+}
+
+/// Serves `IRP_MN_MOUNT_VOLUME` under `IRP_MJ_FILE_SYSTEM_CONTROL`.
+///
+/// The I/O manager hands over the disk device and the VPB it has already created for the offer, and
+/// a filesystem either claims the volume -- by creating its own device object for it and saying so
+/// in the VPB -- or declines and lets the next filesystem be asked.  The recognition itself is
+/// `f2fs-core`'s `probe_volume`, which the oracle suite exercises on every reference image.
+///
+/// The device's **extension** is the volume context: it is where a mount keeps the state every
+/// later request reads, which is why `IoCreateDevice` is asked for one.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a mount request.
+unsafe extern "system" fn mount_volume(_control: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let disk = stack.mount_device();
+    let vpb = stack.mount_vpb();
+    if disk.is_null() || vpb.is_null() {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    }
+    // The offered device as a block device: this is what `IrpBlockDevice` exists for, and the
+    // probe's own reads decide whether the volume is ours.  The block count is not known until the
+    // superblock says so, so the probe is given a bound larger than any volume.
+    let probe = crate::io::IrpBlockDevice::new(disk, u64::MAX, true);
+    let outcome = f2fs_core::vfs::probe_volume(&probe);
+    let f2fs_core::vfs::ProbeOutcome::Mountable { block_count, .. } = outcome else {
+        // Not ours: decline, and the I/O manager asks the next filesystem.  Saying success without
+        // a mount would be a lie with a volume's worth of consequences.
+        return unsafe { fail(irp, crate::mount::status_for(outcome)) };
+    };
+    // The volume device, whose extension is the volume's state.
+    let driver = DRIVER_OBJECT.load(core::sync::atomic::Ordering::Acquire);
+    if driver.is_null() {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) };
+    }
+    let mut volume: Pvoid = core::ptr::null_mut();
+    // SAFETY: the driver object is the one the loader passed, the extension size is the context's,
+    // and a null name means an unnamed device, which is what a volume device is.
+    let status = unsafe {
+        ffi::IoCreateDevice(
+            driver,
+            core::mem::size_of::<VolumeContext>() as u32,
+            core::ptr::null_mut(),
+            crate::status::FILE_DEVICE_DISK,
+            0,
+            false,
+            &raw mut volume,
+        )
+    };
+    if status < 0 || volume.is_null() {
+        return unsafe { fail(irp, if status < 0 { status } else { ffi::STATUS_INSUFFICIENT_RESOURCES }) };
+    }
+    // The mount itself, over a device the driver now owns: the same object the probe used, with the
+    // size the superblock reported.
+    let device: alloc::boxed::Box<dyn f2fs_core::blockdev::BlockDevice> =
+        alloc::boxed::Box::new(crate::io::IrpBlockDevice::new(disk, block_count, true));
+    let mount = match crate::perform::leak(device, 3) {
+        Ok(mount) => mount,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    let facts = match crate::perform::facts_of(crate::perform::Mount::device_of(&mount)) {
+        Ok(facts) => facts,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    // SAFETY: the device object was just created, and its extension is `VolumeContext`-sized.
+    unsafe {
+        let extension = &mut *(*volume.cast::<crate::irp::DeviceObject>())
+            .device_extension()
+            .cast::<VolumeContext>();
+        *extension = VolumeContext { facts, total_blocks: block_count, mount: Some(mount) };
+        // The VPB is the I/O manager's, and this is how it learns which device serves the volume.
+        (*vpb).set_device_object(volume);
+        (*vpb).set_serial_number(0x1234_5678);
+        (*vpb).set_flags(crate::irp::VPB_MOUNTED);
+    }
+    irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+    // SAFETY: completing is the last thing a handler does with its IRP.
+    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    ffi::STATUS_SUCCESS
+}
+
+/// Serves `IRP_MN_VERIFY_VOLUME`: is the volume under this device still the one that was mounted?
+///
+/// A media change puts a different volume behind the same device object, and every structure a
+/// mount cached then describes a volume that is not there.  The comparison is the superblock's
+/// UUID, and `STATUS_WRONG_VOLUME` is what a filesystem says when it differs -- its value, and not
+/// the `0xC0000014` I would have written from memory, is in `status`.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a verify request.
+unsafe extern "system" fn verify_volume(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, _stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(mount) = volume.mount.as_ref() else {
+        // Attached but not mounted: there is nothing to verify, and saying so is better than
+        // claiming the volume is the one that was never mounted.
+        return unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) };
+    };
+    match crate::perform::verify(mount) {
+        Ok(()) => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
 }
 
 /// The `FsContext` of the `FILE_OBJECT` a stack location names.
@@ -282,14 +462,20 @@ pub unsafe extern "system" fn DriverEntry(
         *slot = Some(stub);
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 3] = [
+    let implemented: [(u8, IrpHandler); 4] = [
         (majors::IRP_MJ_CREATE, create),
         (majors::IRP_MJ_QUERY_INFORMATION, query_information),
         (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
+        (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
     ];
+    // The codes are the table's own, so the correspondence `majors`' test checks cannot be broken
+    // by a typo here.
     for (code, handler) in implemented {
+        debug_assert!(majors::INSTALLED_MAJORS.contains(&code));
         driver.MajorFunction[code as usize] = Some(handler);
     }
+    // Remembered for `IoCreateDevice`, which a mount handler needs and this one has.
+    DRIVER_OBJECT.store(driver_object.cast(), core::sync::atomic::Ordering::Release);
 
     // The kernel debugger banner: greppable, and it names the state so a tester
     // cannot mistake a loaded-but-unregistered driver for a working one.

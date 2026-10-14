@@ -65,23 +65,31 @@ accessors rather than `#[repr(C)]` field lists because the headers align
 individual members -- `QueryFile.FileInformationClass` sits at 16, not 12 -- and
 Rust aligns a whole structure rather than a member.
 
-That made the first handlers writable: `IRP_MJ_CREATE`,
-`IRP_MJ_QUERY_INFORMATION` and `IRP_MJ_QUERY_VOLUME_INFORMATION`.  Create unpacks
-the disposition the I/O manager packs into the top byte of `Parameters.Create.Options`,
-validates the option combinations ReactOS's I/O manager also refuses, refuses a
-relative name whose related file is not tracked, and converts the UTF-16 name into
-an F2FS path.  The two query handlers read their class and buffer through the
-verified offsets and delegate to the tested layers.
+That made the handlers writable.  A volume can now be **mounted**: the
+`IRP_MN_MOUNT_VOLUME` handler probes the offered device with the same recogniser the
+oracle suite exercises, creates a volume device whose extension holds the volume's
+state, and links it into the VPB the I/O manager already created.  Volume state and
+per-file state give `IRP_MJ_CREATE` the two contexts it needs, and create now
+unpacks the disposition the I/O manager packs into the top byte of
+`Parameters.Create.Options`, validates it against ReactOS's own rules, resolves the
+name, decides with the six-by-three disposition table, carries the action out
+through `f2fs-core`'s writer, and fills the handle's context.  The two query majors
+answer from the tested class dispatch, and `IRP_MN_VERIFY_VOLUME` compares the
+superblock's UUID.
 
-`majors.rs` calls all three `Delegating` rather than `Implemented`, and a test pins
-the count, because **nothing can succeed through them yet**: the lookup and the
-create/open action need a mounted volume, and the queries need a per-file context
-that create would set.  A request that arrives without one is refused rather than
-answered about a file nobody opened.
+`majors.rs` calls **three majors `Implemented`** and file-system control
+`Delegating`; the states and the installed handlers are checked against each other in
+both directions, so neither can drift ahead of the other.
 
-What still does not exist: `IRP_MJ_CREATE` and the mount path (which together
-supply those contexts), the directory enumeration, the write path into the
-driver, and `IRP_MN_VERIFY_VOLUME`.
+The behaviour lives in `perform.rs`, which contains no IRPs and is tested on a Linux
+host against a volume formatted in memory: creating files and directories, replacing
+a file, refusing to replace a directory, resolving names, and noticing a different
+volume.
+
+What still does not exist: the directory enumeration, the remaining majors (read,
+write, set-information, close and the rest), and the attribute, share-access and
+security handling a real create performs.  **Nothing has run on Windows** -- the
+driver is compile-verified in release and no further.
 
 **Nothing here has run on Windows.**  The NT crate is compile-verified against
 `x86_64-pc-windows-msvc` **in release**, which is the only profile in which a

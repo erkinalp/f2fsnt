@@ -605,3 +605,19 @@ What is not done, in one place:
 State the test, name the tool that adjudicates it, and — if that tool cannot run
 here — say which host could run it. A capability with no test belongs in the boundary
 list above, not in a commit message.
+
+## A volume's identity
+
+`FormatOptions::default()` leaves `uuid` as sixteen zero bytes, and `format` writes exactly what it
+is given.  The CLI does not have this problem: `f2format` generates a version-4 UUID from
+`/dev/urandom` (or a time-derived one if that fails), and says so in its own documentation.
+
+A **library** caller that formats without setting the field gets a volume with no identity, which
+matters because `IRP_MN_VERIFY_VOLUME` compares precisely that: a media change puts a different
+volume behind the same device object, and the UUID is how a filesystem notices.  This was found
+while testing the comparison -- two in-memory volumes formatted with `FormatOptions::default()`
+compared *equal*, and the assertion that they should differ is what failed.
+
+The lesson is the project's usual one in a new place: the two-volumes-differ assertion was the only
+thing checking it, and it was written to test `verify` rather than the formatter.  The comparison
+itself is tested with explicit distinct UUIDs, since that is what `verify` is responsible for.

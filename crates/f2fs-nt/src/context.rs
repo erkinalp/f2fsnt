@@ -23,6 +23,9 @@ pub struct VolumeContext {
     pub facts: VolumeFacts,
     /// The volume's size in blocks, for the bounds every read and write is checked against.
     pub total_blocks: u64,
+    /// The mounted volume, once `IRP_MN_MOUNT_VOLUME` has claimed one.  `None` means attached but
+    /// not mounted, and every operation that needs the tree refuses rather than guessing.
+    pub mount: Option<crate::perform::Mount>,
 }
 
 /// One open file's state, held in `FILE_OBJECT::FsContext`.

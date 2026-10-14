@@ -721,3 +721,50 @@ recorded as `Delegating`, not `Implemented`, and the table's test pins the count
 My own test caught a real defect while this was written: `to_f2fs_path` dropped the leading `/` for
 an *absolute* name, because the first version treated a leading separator as redundant without
 emitting the root it stands for.  The rewrite splits on components, which makes every case obvious.
+
+### Mounting: what is passed in, and what has to be created
+
+`IRP_MN_MOUNT_VOLUME` arrives with two things measured in the same run as everything else:
+
+| | |
+| --- | --- |
+| `Parameters.MountVolume.DeviceObject` | 16 -- the *disk* device the volume lives on |
+| `Parameters.MountVolume.Vpb` | 8 -- a `VPB` the I/O manager **has already created** |
+| `VPB` | size 96: `Flags` 4, `DeviceObject` 8, `RealDevice` 16, `SerialNumber` 24 |
+| `FILE_DEVICE_DISK` | 7 |
+
+The VPB being passed in is the reason `IoCreateVpb` is not needed, and is not in the headers this
+project reads.  A filesystem creates its own device object for the volume (`IoCreateDevice`, whose
+prototype is `wdm.h`'s, quoted into `ffi`), puts the volume's state in that device's **extension**
+-- which is why `IoCreateDevice` is asked for `size_of::<VolumeContext>()` -- and records the device
+in `Vpb->DeviceObject`.  The extension is the seam the whole driver turns on: a mount fills it, and
+every later request on the volume device reads it.
+
+`FILE_DEVICE_DISK` is worth a note because of what happened around it.  An earlier round had to
+leave a device type unasserted: the value was not in the headers available then, and the honest
+answer was to say so rather than to write `7` from memory.  It is `7`, and now measured.
+
+### The layer the handlers delegate to
+
+`perform.rs` is where a volume's behaviour lives -- resolving a name, carrying out a create,
+verifying a mount -- and it holds **no IRPs at all**, which is what lets it be tested on a host that
+has never seen a kernel.  Its tests format a volume in memory, mount it, create files and
+directories, replace a file, and check that a replaced *directory* is refused; the same code path a
+driver would take.
+
+Two things about it are deliberate.  Each operation **mounts afresh** rather than caching: a driver
+would cache, and a stale cache is a class of bug that has cost this project several rounds, so the
+note lives in the module rather than in a review comment.  And the device is a **raw object
+pointer** -- `Send`/`Sync` asserted with the invariant stated -- because a volume outlives every
+request that reaches it while a borrow would not.
+
+### Two findings the tests produced
+
+**A directory cannot be replaced at all.**  `FILE_DIRECTORY_FILE` is legal only with `FILE_CREATE`,
+`FILE_OPEN` or `FILE_OPEN_IF`, so no replace disposition can carry it: NT creates a directory or
+opens one, and `FILE_SUPERSEDE` on a directory is not a thing.  The branch in `perform` that would
+have replaced one is now an explicit refusal, because a caller reaching it has skipped the decision
+layer.
+
+**`STATUS_WRONG_VOLUME` is `0xC0000012`.**  `0xC0000014` would have been a plausible number to write
+from memory, and it is wrong; the header was checked, as with every other status here.

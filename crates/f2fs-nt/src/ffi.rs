@@ -96,6 +96,17 @@ unsafe extern "system" {
     ) -> NTSTATUS;
     pub fn KeGetCurrentIrql() -> u8;
     pub fn IoCompleteRequest(Irp: PVOID, PriorityBoost: i8);
+    /// The prototype is `wdm.h`'s, read rather than recalled: driver object, extension size,
+    /// optional name, device type, characteristics, exclusivity, and where the new device goes.
+    pub fn IoCreateDevice(
+        DriverObject: PVOID,
+        DeviceExtensionSize: ULONG,
+        DeviceName: *mut UnicodeString,
+        DeviceType: ULONG,
+        DeviceCharacteristics: ULONG,
+        Exclusive: bool,
+        DeviceObject: *mut PVOID,
+    ) -> NTSTATUS;
 }
 
 // The values are re-exported so the kernel-facing code keeps reading `ffi::STATUS_*`; they

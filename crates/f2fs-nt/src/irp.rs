@@ -121,8 +121,8 @@ impl IoStackLocation {
 
     /// `Parameters.MountVolume.Vpb`, the volume parameter block being offered.
     #[must_use]
-    pub fn mount_vpb(&self) -> *mut c_void {
-        self.ptr_at(8)
+    pub fn mount_vpb(&self) -> *mut Vpb {
+        self.ptr_at(8).cast::<Vpb>()
     }
 
     /// `Parameters.MountVolume.DeviceObject`, the device the volume lives on.
@@ -239,6 +239,48 @@ impl Irp {
     }
 }
 
+/// A `VPB`, held as bytes.  One is **passed in** with `IRP_MN_MOUNT_VOLUME`; a filesystem fills
+/// in the device object it created and lets the I/O manager keep the rest.
+///
+/// Measured: 96 bytes, `DeviceObject` at 8, `RealDevice` at 16, `SerialNumber` at 24, `Flags` at 4.
+/// `IoCreateVpb` is not needed for this -- and is not in the headers this project reads -- because
+/// the VPB already exists by the time a mount request arrives.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct Vpb {
+    bytes: [u8; VPB_SIZE],
+}
+
+/// `VPB`'s size, as measured.
+pub const VPB_SIZE: usize = 96;
+
+impl Vpb {
+    /// Sets `DeviceObject`, which is what a filesystem tells the I/O manager it created.
+    pub fn set_device_object(&mut self, device: *mut c_void) {
+        self.bytes[8..16].copy_from_slice(&(device as usize).to_le_bytes());
+    }
+
+    /// `RealDevice`, the device the volume lives on.
+    #[must_use]
+    pub fn real_device(&self) -> *mut c_void {
+        let raw = usize::from_le_bytes(self.bytes[16..24].try_into().expect("eight bytes"));
+        raw as *mut c_void
+    }
+
+    /// Sets `SerialNumber`, the volume's identity as the mount manager sees it.
+    pub fn set_serial_number(&mut self, serial: u32) {
+        self.bytes[24..28].copy_from_slice(&serial.to_le_bytes());
+    }
+
+    /// Sets `Flags`.  `VPB_MOUNTED` is what says the volume is in use.
+    pub fn set_flags(&mut self, flags: u16) {
+        self.bytes[4..6].copy_from_slice(&flags.to_le_bytes());
+    }
+}
+
+/// `VPB_MOUNTED`: the flag a filesystem sets once it has a device on the volume.
+pub const VPB_MOUNTED: u16 = 0x0001;
+
 /// A `UNICODE_STRING`, as a `FILE_OBJECT` carries its name: a counted UTF-16 buffer that is not
 /// NUL-terminated.
 ///
@@ -317,6 +359,11 @@ pub struct FileObject {
 }
 
 impl FileObject {
+    /// Sets `FsContext`, which is how a create hands the file's state to every later request.
+    pub fn set_fs_context(&mut self, context: *mut c_void) {
+        self.bytes[24..32].copy_from_slice(&(context as usize).to_le_bytes());
+    }
+
     /// `RelatedFileObject`, which a *relative* name is resolved against.  Measured at 64.
     #[must_use]
     pub fn related_file_object(&self) -> *mut c_void {
@@ -435,6 +482,8 @@ mod tests {
         assert_eq!(size_of::<FileObject>(), 216, "FILE_OBJECT, as measured");
         assert_eq!(size_of::<DeviceObject>(), 328, "DEVICE_OBJECT, as measured");
         assert_eq!(size_of::<UnicodeString>(), 16, "a counted pair and a pointer");
+        assert_eq!(size_of::<Vpb>(), VPB_SIZE, "the VPB, as measured");
+        assert_eq!(VPB_SIZE, 96);
 
         // The create parameters, including the packed pair.  `FileAttributes` and `ShareAccess`
         // are two-byte fields two apart, so an accessor reading four bytes would take half of the

@@ -13,6 +13,15 @@ pub type NTSTATUS = i32;
 
 /// `STATUS_INSUFFICIENT_RESOURCES`.
 pub const STATUS_INSUFFICIENT_RESOURCES: NTSTATUS = 0xC000_009Au32 as NTSTATUS;
+/// `FILE_DEVICE_DISK`, measured from the DDK headers rather than assumed: an earlier round
+/// deliberately left a `DEVICE_TYPE` unasserted because it could not be grounded, and this is the
+/// same value once it could be.
+pub const FILE_DEVICE_DISK: u32 = 0x7;
+
+/// `STATUS_WRONG_VOLUME`: the volume under a device is not the one that was mounted.  `0xC0000012`,
+/// checked against the header -- `0xC0000014` would have been a plausible and wrong guess.
+pub const STATUS_WRONG_VOLUME: NTSTATUS = 0xC000_0012u32 as NTSTATUS;
+
 /// `STATUS_INVALID_INFO_CLASS`: the answer for a query class this driver does not serve.
 pub const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xC000_0003u32 as NTSTATUS;
 /// `STATUS_NO_MORE_FILES`.

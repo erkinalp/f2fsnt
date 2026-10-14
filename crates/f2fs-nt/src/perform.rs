@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! What a handler *does* to a mounted volume: resolve a name, and carry out a create.
+//!
+//! This is the layer the IRP glue delegates to, and it is deliberately free of IRPs so that it can
+//! be run and tested on any host.  A handler's job is to read a request out of an `IRP`; the
+//! volume's job is here, and it is the part where being wrong writes a file the caller did not ask
+//! for.
+//!
+//! The device is held as a raw object pointer rather than a borrowed reference, because a volume
+//! outlives every request that reaches it: the driver owns the device for the volume's lifetime and
+//! a handler only borrows it.  Each operation mounts afresh -- `f2fs-core`'s mount reads the
+//! superblock and the checkpoint, so a driver would cache it, and this one deliberately does not:
+//! a stale cache is a class of bug that has cost this project several rounds, and the note belongs
+//! here rather than in a comment nobody reads.
+//!
+//! **Replace is not truncate for a directory.**  `FILE_SUPERSEDE` on a directory means "take this
+//! name and make a new one", which for a non-empty directory cannot succeed, and the status a caller
+//! expects is `STATUS_DIRECTORY_NOT_EMPTY` rather than a silent truncation of something neither a
+//! file nor empty.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+
+use f2fs_core::blockdev::BlockDevice;
+use f2fs_core::fs::F2fs;
+use f2fs_core::{Error, Writer};
+
+use crate::context::VolumeContext;
+use crate::create::{self, Presence, Step};
+use crate::status;
+
+/// A mounted volume.
+pub struct Mount {
+    /// The device, owned by the driver for the volume's lifetime.
+    device: *mut (dyn BlockDevice + 'static),
+    /// The volume's root inode, so a handler never has to look it up.
+    pub root_ino: u32,
+    /// The volume's UUID, as the superblock had it when this mount was made.  It is what
+    /// `IRP_MN_VERIFY_VOLUME` compares against, because the question that request asks is "is the
+    /// volume under this handle still the one I mounted?" -- a media change puts a different
+    /// volume under the same device object, and every cached structure then belongs to neither.
+    pub uuid: [u8; 16],
+}
+
+// SAFETY: the driver owns the device and keeps it alive for the volume's lifetime; every use goes
+// through `&dyn BlockDevice`, whose methods take `&self`.  Stating the invariant is what makes the
+// claim reviewable, as everywhere else in this crate.
+unsafe impl Send for Mount {}
+// SAFETY: as above -- shared access is what `BlockDevice` offers.
+unsafe impl Sync for Mount {}
+
+// The handle does **not** own the device -- the driver does, for the volume's lifetime -- so
+// copying it is a copy of a borrowed pointer, and comparing two is comparing what they point at
+// and which root they name.  Deriving these would have said the same thing; writing them says why.
+impl Clone for Mount {
+    fn clone(&self) -> Self {
+        Self { device: self.device, root_ino: self.root_ino, uuid: self.uuid }
+    }
+}
+
+impl Copy for Mount {}
+
+impl PartialEq for Mount {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.device, other.device)
+            && self.root_ino == other.root_ino
+            && self.uuid == other.uuid
+    }
+}
+
+impl Eq for Mount {}
+
+impl fmt::Debug for Mount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mount")
+            .field("root_ino", &self.root_ino)
+            .field("device", &(self.device as *const () as usize))
+            .finish()
+    }
+}
+
+impl Mount {
+    /// Wraps a device the driver owns.
+    ///
+    /// # Safety
+    /// `device` must stay valid for as long as the mount is used.
+    #[must_use]
+    pub unsafe fn new(device: *mut (dyn BlockDevice + 'static), root_ino: u32, uuid: [u8; 16]) -> Self {
+        Self { device, root_ino, uuid }
+    }
+
+    /// The device, as a borrow.
+    pub fn device_of(mount: &Self) -> &dyn BlockDevice {
+        mount.device()
+    }
+
+    /// The device, as a borrow.
+    fn device(&self) -> &dyn BlockDevice {
+        // SAFETY: the constructor's contract, restated: the pointer is valid for this borrow.
+        unsafe { &*self.device }
+    }
+
+    /// Mounts the volume, for the duration of one operation.
+    fn open(&self) -> core::result::Result<F2fs<'_>, i32> {
+        F2fs::mount(self.device()).map_err(map_error)
+    }
+}
+
+/// The `NTSTATUS` a core error becomes, through the tested mapping.
+#[must_use]
+pub fn map_error(error: Error) -> i32 {
+    crate::volume::ntstatus_for(&error)
+}
+
+/// What a path resolves to, and the inode when something is there.
+///
+/// A missing name is **not** an error here: it is one of the three states a create decision needs,
+/// and turning it into a status would make `FILE_OPEN_IF` unable to tell "nothing there" from "the
+/// volume is unreadable".
+///
+/// # Errors
+/// [`status::STATUS_NOT_IMPLEMENTED`] if the volume has no mount yet, and the mapped status for a
+/// volume that cannot be read.
+pub fn resolve(volume: &VolumeContext, path: &str) -> core::result::Result<(Presence, u32), i32> {
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let fs = mount.open()?;
+    match fs.lookup_path(path) {
+        Ok(inode) => Ok((
+            if inode.is_dir() { Presence::Directory } else { Presence::File },
+            inode.ino,
+        )),
+        // A name that is not there is a state, not a failure.
+        Err(Error::NotFound) => Ok((Presence::Missing, 0)),
+        Err(error) => Err(map_error(error)),
+    }
+}
+
+/// The parent path and the last component of an F2FS path.
+///
+/// `"/a/b"` is `("/a", "b")`; `"/b"` and `"b"` are both `("/", "b")`.  The volume root has no last
+/// component and no parent, which is why it returns `None`.
+#[must_use]
+pub fn split(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        // The root itself: nothing to create under a name.
+        return None;
+    }
+    match trimmed.rfind('/') {
+        Some(0) => Some(("/", &trimmed[1..])),
+        Some(at) => Some((&trimmed[..at], &trimmed[at + 1..])),
+        None => Some(("/", trimmed)),
+    }
+}
+
+/// What a create did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome {
+    /// The inode the caller's handle names.
+    pub ino: u32,
+    /// The action for `IoStatus.Information`, decided by [`crate::create::decide`].
+    pub action: u32,
+}
+
+/// Carries out a create decision against the mounted volume.
+///
+/// `action` and `step` come from [`crate::create::decide`], which is the authority on what the
+/// disposition means; this function is the authority on how to do it.
+///
+/// # Errors
+/// `STATUS_OBJECT_PATH_NOT_FOUND` when the parent is missing, `STATUS_NOT_A_DIRECTORY` when a
+/// component of the parent is not one, `STATUS_NAME_TOO_LONG` for a name F2FS cannot hold,
+/// `STATUS_DIRECTORY_NOT_EMPTY` when a replace targets a non-empty directory, and the mapped status
+/// of whatever the volume reports.
+pub fn create(
+    volume: &VolumeContext,
+    path: &str,
+    action: u32,
+    step: Step,
+    options: u32,
+) -> core::result::Result<Outcome, i32> {
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let (parent_path, name) = split(path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
+    let name = name.as_bytes();
+    if name.is_empty() {
+        return Err(status::STATUS_OBJECT_NAME_INVALID);
+    }
+    if name.len() > f2fs_core::layout::F2FS_NAME_LEN {
+        return Err(status::STATUS_NAME_TOO_LONG);
+    }
+    let directory_requested = (options & create::FILE_DIRECTORY_FILE) != 0;
+    let device = mount.device();
+
+    // The parent, which must be a directory and must exist.
+    let parent = {
+        let fs = mount.open()?;
+        let parent = match fs.lookup_path(parent_path) {
+            Ok(inode) => inode,
+            Err(Error::NotFound) => return Err(status::STATUS_OBJECT_PATH_NOT_FOUND),
+            Err(error) => return Err(map_error(error)),
+        };
+        if !parent.is_dir() {
+            return Err(status::STATUS_NOT_A_DIRECTORY);
+        }
+        parent.ino
+    };
+
+    // Opening needs no write at all, and must not take the write path.
+    if step == Step::Open {
+        let ino = {
+            let fs = mount.open()?;
+            fs.lookup_path(path).map_err(map_error)?.ino
+        };
+        return Ok(Outcome { ino, action });
+    }
+
+    let mut writer = Writer::open(device).map_err(map_error)?;
+    let ino = match step {
+        Step::Open => unreachable!("handled above"),
+        Step::Create => {
+            if directory_requested {
+                writer.mkdir(parent, name)
+            } else {
+                writer.create_file(parent, name, &[])
+            }
+        }
+        Step::Replace => {
+            let existing = {
+                let fs = mount.open()?;
+                fs.lookup_path(path).map_err(map_error)?.ino
+            };
+            if directory_requested {
+                // **Unreachable through `create::decide`, and that is the point.**  The I/O
+                // manager's rule -- `FILE_DIRECTORY_FILE` only with CREATE, OPEN or OPEN_IF -- means
+                // no *replace* disposition can carry it, which is another way of saying NT never
+                // replaces a directory: it creates one or opens one.  A caller that skipped the
+                // decision layer is refused rather than served a truncation of something that is
+                // not a file.
+                return Err(status::STATUS_INVALID_PARAMETER);
+            } else {
+                // A file is replaced by becoming empty, which is what overwrite means.
+                writer.truncate(existing, 0).map(|()| existing)
+            }
+        }
+    }
+    .map_err(map_error)?;
+    writer.commit().map_err(map_error)?;
+    Ok(Outcome { ino, action })
+}
+
+/// The volume facts a mount reads once, from the superblock, the checkpoint and the SIT.
+///
+/// The same three reads the oracle suite checks against a real image, so the numbers a driver
+/// publishes are the ones the reference tools agree with.
+///
+/// # Errors
+/// The mapped status for a volume that cannot be read.
+pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::VolumeFacts, i32> {
+    use f2fs_core::checkpoint::Checkpoint;
+    use f2fs_core::sit::Sit;
+    use f2fs_core::superblock::Superblock;
+
+    let sb = Superblock::read(device).map_err(map_error)?;
+    let ck = Checkpoint::read(device, &sb).map_err(map_error)?;
+    let sit = Sit::load(device, &sb.geometry, &ck).map_err(map_error)?;
+    let label: Vec<u16> = sb
+        .raw
+        .volume_name
+        .iter()
+        .copied()
+        .take_while(|unit| *unit != 0)
+        .collect();
+    Ok(crate::serve::VolumeFacts {
+        // F2FS has no volume creation time of its own; the mount manager supplies one, and zero is
+        // the honest value until it does.
+        creation_time: 0,
+        // The serial is the mount manager's to assign, not the volume's.
+        serial: 0,
+        label,
+        file_system_name: "F2FS".encode_utf16().collect(),
+        // Case-sensitive and case-preserving, and it carries extended attributes -- which this
+        // project writes and verifies.  `FILE_NAMED_STREAMS` and `FILE_PERSISTENT_ACLS` are
+        // deliberately absent; see the volume-information section of docs/verification.md.
+        attributes: 0x0000_0001 | 0x0000_0002 | 0x0080_0000,
+        component_name_limit: f2fs_core::layout::F2FS_NAME_LEN as u32,
+        total_units: sb.geometry.block_count,
+        available_units: u64::from(sit.free_segment_count())
+            * u64::from(sb.geometry.blocks_per_seg),
+        sectors_per_unit: 8,
+        bytes_per_sector: 512,
+        // A disk device type, supplied by the driver rather than read from a header -- the one
+        // constant in this module that no test asserts a value for, because none is grounded.
+        device_type: 7,
+        characteristics: 0,
+    })
+}
+
+/// The facts a file context answers from, for the inode a create resolved.
+///
+/// # Errors
+/// The mapped status for an inode that cannot be read, or
+/// [`status::STATUS_NOT_IMPLEMENTED`] without a mount.
+pub fn file_facts(
+    mount: &Mount,
+    ino: u32,
+) -> core::result::Result<crate::serve::FileFacts, i32> {
+    let fs = mount.open()?;
+    let inode = fs.inode(ino).map_err(map_error)?;
+    let name = {
+        let mut bytes = Vec::new();
+        if inode.ino != mount.root_ino {
+            // The name the inode carries, which F2FS stores with the inode.
+            bytes.extend_from_slice(&inode.i.i_name[..inode.i.i_namelen as usize]);
+        }
+        crate::dirquery::name_utf16(&bytes)
+    };
+    let ea_size = match fs.xattr_stream(&inode) {
+        Ok(Some(stream)) => stream.entries().map(|e| e.len()).unwrap_or(0) as u32,
+        _ => 0,
+    };
+    Ok(crate::serve::FileFacts {
+        basic: crate::query::basic(&inode),
+        standard: crate::query::standard(&inode),
+        index: u64::from(inode.ino),
+        ea_size: crate::query::ea(Some(ea_size as usize)).ea_size,
+        access: 0,
+        mode: 0,
+        alignment: 0,
+        position: 0,
+        name,
+    })
+}
+
+/// A `VolumeContext` with a mount, for tests and for the mount path itself.
+#[must_use]
+pub fn with_mount(facts: crate::serve::VolumeFacts, mount: Mount) -> VolumeContext {
+    VolumeContext { facts, mount: Some(mount), ..Default::default() }
+}
+
+/// Leaks a device into a mount, which is what a driver does with the device it owns.
+///
+/// # Errors
+/// The mapped status if the volume's superblock cannot be read -- a mount that cannot say what it
+/// mounted is not a mount.
+pub fn leak(device: Box<dyn BlockDevice>, root_ino: u32) -> core::result::Result<Mount, i32> {
+    let uuid = {
+        let device: &dyn BlockDevice = &*device;
+        f2fs_core::superblock::Superblock::read(device).map_err(map_error)?.raw.uuid
+    };
+    // SAFETY: the box is leaked on purpose, so the pointer is valid for the process's lifetime --
+    // which is what "the driver owns the device for the volume's lifetime" means here.
+    Ok(unsafe { Mount::new(Box::into_raw(device), root_ino, uuid) })
+}
+
+/// Verifies that the volume under a mount is still the one that was mounted.
+///
+/// `IRP_MN_VERIFY_VOLUME` asks a filesystem exactly this, and the reason is media: the device
+/// object is the same, the volume behind it may not be, and every structure a mount cached then
+/// describes a volume that is not there.  The comparison is the superblock's UUID.
+///
+/// # Errors
+/// `STATUS_WRONG_VOLUME` when the volume differs, and the mapped status when the device cannot be
+/// read at all.
+pub fn verify(mount: &Mount) -> core::result::Result<(), i32> {
+    let device = mount.device();
+    let now = f2fs_core::superblock::Superblock::read(device).map_err(map_error)?.raw.uuid;
+    if now == mount.uuid {
+        Ok(())
+    } else {
+        Err(status::STATUS_WRONG_VOLUME)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::create::{FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OVERWRITE_IF};
+    use f2fs_core::blockdev::VecDevice;
+    use f2fs_core::{format, FormatOptions};
+
+    /// A formatted volume, mounted, with a directory to create in.
+    fn volume() -> VolumeContext {
+        let device = VecDevice::zeroed(16384);
+        format(&device, &FormatOptions::default()).expect("format");
+        let mut writer = Writer::open(&device).expect("open");
+        writer.mkdir(3, b"dir").expect("mkdir");
+        writer.commit().expect("commit");
+        with_mount(
+            crate::serve::VolumeFacts::default(),
+            leak(Box::new(device), 3).expect("a mount with a UUID"),
+        )
+    }
+
+    /// The path splitter, which every create depends on for its parent.
+    #[test]
+    fn a_path_splits_into_a_parent_and_a_name() {
+        assert_eq!(split("/a/b"), Some(("/a", "b")));
+        assert_eq!(split("/b"), Some(("/", "b")));
+        assert_eq!(split("b"), Some(("/", "b")));
+        assert_eq!(split("/a/b/"), Some(("/a", "b")), "a trailing separator is not a component");
+        assert_eq!(split("/"), None, "the root has no name of its own");
+        assert_eq!(split(""), None);
+    }
+
+    /// Resolving reports the three states a create decision needs, and a missing name is not an
+    /// error.
+    #[test]
+    fn resolving_reports_the_three_states() {
+        let volume = volume();
+        assert_eq!(resolve(&volume, "/").expect("the root"), (Presence::Directory, 3));
+        assert_eq!(resolve(&volume, "/dir").expect("a directory"), (Presence::Directory, resolve(&volume, "/dir").unwrap().1));
+        assert_eq!(resolve(&volume, "/nope").expect("missing"), (Presence::Missing, 0));
+        assert!(matches!(resolve(&volume, "/dir").unwrap().0, Presence::Directory));
+    }
+
+    /// Creating a file, a directory, and opening what is there.
+    #[test]
+    fn a_create_carries_out_what_the_decision_said() {
+        let volume = volume();
+        // `FILE_OPEN_IF` with nothing there: create.
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&volume, "/new.txt").unwrap().0)
+            .expect("a decision");
+        assert_eq!(action, create::FILE_CREATED);
+        let outcome = create(&volume, "/new.txt", action, step, 0).expect("create");
+        assert_eq!(outcome.action, create::FILE_CREATED);
+        assert_eq!(
+            resolve(&volume, "/new.txt").expect("resolve").0,
+            Presence::File,
+            "and it is really there"
+        );
+
+        // A directory.
+        let (action, step) = create::decide(FILE_OPEN_IF, FILE_DIRECTORY_FILE, resolve(&volume, "/sub").unwrap().0)
+            .expect("a decision");
+        create(&volume, "/sub", action, step, FILE_DIRECTORY_FILE).expect("mkdir");
+        assert_eq!(resolve(&volume, "/sub").unwrap().0, Presence::Directory);
+
+        // `FILE_OPEN_IF` with something there: open, and nothing is written.
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&volume, "/new.txt").unwrap().0)
+            .expect("a decision");
+        assert_eq!(action, create::FILE_OPENED);
+        let opened = create(&volume, "/new.txt", action, step, 0).expect("open");
+        assert_ne!(opened.ino, 0, "and it names the file that was there");
+    }
+
+    /// Overwriting a file truncates it; overwriting a *directory* that is not empty is refused with
+    /// the status a caller expects, rather than truncating something that is not a file.
+    #[test]
+    fn a_replace_truncates_a_file_and_refuses_a_directory() {
+        let volume = volume();
+        // A file with content, then an overwrite.
+        {
+            let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+            create(&volume, "/data.bin", action, step, 0).expect("create");
+        }
+        let (action, step) =
+            create::decide(FILE_OVERWRITE_IF, 0, Presence::File).expect("a decision");
+        assert_eq!(action, create::FILE_OVERWRITTEN);
+        create(&volume, "/data.bin", action, step, 0).expect("overwrite a file");
+
+        // **A directory cannot be replaced at all**, and the validation rule is what says so:
+        // `FILE_DIRECTORY_FILE` is legal only with CREATE, OPEN or OPEN_IF, so no replace
+        // disposition can carry it.  That is the rule's meaning, and it is worth an assertion of
+        // its own.
+        for disposition in [FILE_OVERWRITE_IF, create::FILE_SUPERSEDE, create::FILE_OVERWRITE] {
+            assert_eq!(
+                create::decide(disposition, FILE_DIRECTORY_FILE, Presence::Directory),
+                Err(status::STATUS_INVALID_PARAMETER),
+                "disposition {disposition} must not replace a directory"
+            );
+        }
+        // And the branch inside `perform` that a caller skipping the decision would reach is a
+        // refusal rather than an attempt, because there is no legal request that produces it.
+        assert_eq!(
+            create(
+                &volume,
+                "/dir",
+                create::FILE_OVERWRITTEN,
+                Step::Replace,
+                FILE_DIRECTORY_FILE
+            ),
+            Err(status::STATUS_INVALID_PARAMETER)
+        );
+    }
+
+    /// A parent that is not there, a parent that is not a directory, and a name too long are all
+    /// refused before anything is written.
+    #[test]
+    fn impossible_parents_and_names_are_refused() {
+        let volume = volume();
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+        assert_eq!(
+            create(&volume, "/nowhere/file", action, step, 0),
+            Err(status::STATUS_OBJECT_PATH_NOT_FOUND)
+        );
+        // `/new.txt` is created first, so a create *under* it has a parent that is not a directory.
+        create(&volume, "/new.txt", action, step, 0).expect("create");
+        assert_eq!(
+            create(&volume, "/new.txt/child", action, step, 0),
+            Err(status::STATUS_NOT_A_DIRECTORY)
+        );
+        // The root has no name, so there is nothing to create.
+        assert_eq!(
+            create(&volume, "/", action, step, 0),
+            Err(status::STATUS_OBJECT_NAME_INVALID)
+        );
+        let long = alloc::format!("/{}", "x".repeat(300));
+        assert_eq!(
+            create(&volume, &long, action, step, 0),
+            Err(status::STATUS_NAME_TOO_LONG)
+        );
+    }
+
+    /// A volume with no mount refuses rather than answering about a volume nobody attached.
+    #[test]
+    fn an_unmounted_volume_refuses() {
+        let bare = VolumeContext::default();
+        assert_eq!(resolve(&bare, "/"), Err(status::STATUS_NOT_IMPLEMENTED));
+        assert_eq!(
+            create(&bare, "/x", create::FILE_CREATED, Step::Create, 0),
+            Err(status::STATUS_NOT_IMPLEMENTED)
+        );
+    }
+    /// The facts a mount publishes come from the superblock, and the unit is the block.
+    #[test]
+    fn the_volume_facts_come_from_the_superblock() {
+        let device = VecDevice::zeroed(16384);
+        format(&device, &FormatOptions::default()).expect("format");
+        let facts = facts_of(&device).expect("facts");
+        assert_eq!(facts.total_units, 16384, "the volume is the image");
+        assert_eq!(facts.total_units * 4096, 16384 * 4096, "and a unit is a 4096-byte block");
+        assert!(facts.available_units > 0, "a fresh volume has free space");
+        assert!(facts.available_units <= facts.total_units);
+        assert_eq!(
+            facts.file_system_name,
+            "F2FS".encode_utf16().collect::<Vec<u16>>(),
+            "the name a caller sees"
+        );
+        assert_eq!(facts.component_name_limit, 255, "F2FS's name limit");
+    }
+
+    /// A file's facts come from its inode, and a file that was just created has them.
+    #[test]
+    fn a_files_facts_come_from_its_inode() {
+        let volume = volume();
+        let mount = volume.mount.as_ref().expect("mounted");
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+        let outcome = create(&volume, "/facts.bin", action, step, 0).expect("create");
+        let facts = file_facts(mount, outcome.ino).expect("facts");
+        assert_eq!(facts.index, u64::from(outcome.ino), "the file id is the inode number");
+        assert_eq!(facts.standard.end_of_file, 0, "a new file is empty");
+        assert_eq!(facts.standard.number_of_links, 1);
+        assert_eq!(facts.standard.directory, 0, "and it is not a directory");
+        assert_eq!(
+            facts.name,
+            crate::dirquery::name_utf16(b"facts.bin"),
+            "the name travels with the inode"
+        );
+    }
+
+    /// Verification compares the volume's UUID, which is what media changes.
+    #[test]
+    fn verification_notices_a_different_volume() {
+        // Two volumes, each with its own UUID.
+        // Explicit UUIDs, because the default is all zeroes -- which is itself a finding: two
+        // volumes formatted by this project share an identity, and `verify` exists to notice when
+        // the volume under a device is *not* the one mounted.  See the uuid note in
+        // docs/verification.md.
+        let one = VecDevice::zeroed(16384);
+        format(&one, &FormatOptions { uuid: [1u8; 16], ..FormatOptions::default() }).expect("format");
+        let two = VecDevice::zeroed(16384);
+        format(&two, &FormatOptions { uuid: [2u8; 16], ..FormatOptions::default() }).expect("format");
+        let uuid_of = |device: &VecDevice| {
+            f2fs_core::superblock::Superblock::read(device)
+                .expect("a superblock")
+                .raw
+                .uuid
+        };
+        assert_ne!(uuid_of(&one), uuid_of(&two), "two formats differ in their UUID");
+
+        let first_uuid = uuid_of(&one);
+        let mounted = leak(Box::new(one), 3).expect("a mount");
+        assert_eq!(verify(&mounted), Ok(()), "the volume under it is the one mounted");
+
+        // A mount carrying the *first* volume's UUID while the device holds the second is what a
+        // media change looks like: the same device object, a different volume behind it.
+        // SAFETY: leaked on purpose, exactly as the mount path does.
+        let stale = unsafe { Mount::new(Box::into_raw(Box::new(two)), 3, first_uuid) };
+        assert_eq!(verify(&stale), Err(status::STATUS_WRONG_VOLUME));
+    }
+
+}
