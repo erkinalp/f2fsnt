@@ -107,25 +107,52 @@ pub enum BitmapKind {
 impl F2fsCheckpoint {
     /// `f2fs_checkpoint_chksum()`: CRC over the head plus the tail, skipping the
     /// four stored CRC bytes.
-    #[must_use]
-    pub fn checksum(block: &[u8]) -> u32 {
-        let raw = F2fsCheckpoint::read(block);
-        let ofs = raw.checksum_offset as usize;
+    /// The offset a checkpoint's CRC can be stored at, checked against the block.
+    ///
+    /// Both functions below are `pub` and take a block that may have come off a corrupt volume,
+    /// so the offset -- a field **read from that block** -- is validated here rather than
+    /// trusted.  It was trusted: `block[ofs..]` with `ofs` from disk panics on a volume whose
+    /// checkpoint says something absurd, and in a kernel driver a panic is a bugcheck rather
+    /// than a failed mount.  The mount path happens to validate first, which is what made this
+    /// latent rather than live; a `pub` function cannot depend on its callers' order.
+    ///
+    /// # Errors
+    /// [`Error::BadCheckpoint`] for an offset outside `CP_MIN_CHKSUM_OFFSET..=CP_CHKSUM_OFFSET`
+    /// or a block shorter than a block.
+    fn checksum_offset_of(block: &[u8]) -> Result<usize> {
+        if block.len() < BLK_SIZE {
+            return Err(Error::bad_checkpoint("a checkpoint block shorter than a block"));
+        }
+        let ofs = F2fsCheckpoint::read(block).checksum_offset as usize;
+        if !(CP_MIN_CHKSUM_OFFSET..=CP_CHKSUM_OFFSET).contains(&ofs) {
+            return Err(Error::bad_checkpoint("invalid checksum_offset"));
+        }
+        Ok(ofs)
+    }
+
+    /// The CRC over a checkpoint block.
+    ///
+    /// # Errors
+    /// [`Error::BadCheckpoint`] as [`Self::checksum_offset_of`].
+    pub fn checksum(block: &[u8]) -> Result<u32> {
+        let ofs = Self::checksum_offset_of(block)?;
         let mut c = crate::crc32::f2fs_crc32(&block[..ofs]);
         if ofs < CP_CHKSUM_OFFSET {
             let next = ofs + 4;
             c = crate::crc32::f2fs_chksum(c, &block[next..BLK_SIZE]);
         }
-        c
+        Ok(c)
     }
 
     /// The CRC stored at `checksum_offset`.
-    #[must_use]
-    pub fn stored_checksum(block: &[u8]) -> u32 {
-        let ofs = F2fsCheckpoint::read(block).checksum_offset as usize;
-        u32::from_le_bytes(
-            block[ofs..ofs + 4].try_into().expect("checksum_offset is bounds checked"),
-        )
+    ///
+    /// # Errors
+    /// [`Error::BadCheckpoint`] as [`Self::checksum_offset_of`].
+    pub fn stored_checksum(block: &[u8]) -> Result<u32> {
+        let ofs = Self::checksum_offset_of(block)?;
+        Ok(u32::from_le_bytes(
+            block[ofs..ofs + 4].try_into().expect("four bytes, the offset is validated"),
+        ))
     }
 
 }
@@ -299,7 +326,7 @@ impl Checkpoint {
         if !(CP_MIN_CHKSUM_OFFSET..=CP_CHKSUM_OFFSET).contains(&ofs) {
             return Err(Error::bad_checkpoint("invalid checksum_offset"));
         }
-        if F2fsCheckpoint::checksum(&block) != F2fsCheckpoint::stored_checksum(&block) {
+        if F2fsCheckpoint::checksum(&block)? != F2fsCheckpoint::stored_checksum(&block)? {
             return Err(Error::ChecksumMismatch { what: "checkpoint" });
         }
         Ok((raw, raw.checkpoint_ver))
@@ -698,7 +725,7 @@ pub(crate) mod tests {
         ck.write(&mut block);
         let end = F2fsCheckpoint::SIZE + tail_bitmap.len();
         block[F2fsCheckpoint::SIZE..end].copy_from_slice(tail_bitmap);
-        let crc = F2fsCheckpoint::checksum(&block);
+        let crc = F2fsCheckpoint::checksum(&block).unwrap();
         let ofs = ck.checksum_offset as usize;
         block[ofs..ofs + 4].copy_from_slice(&crc.to_le_bytes());
         block
@@ -826,7 +853,7 @@ pub(crate) mod tests {
         // checksum_offset (4092) < CP_CHKSUM_OFFSET is false, so the CRC is over
         // the first 4092 bytes only... verify the actual covered range instead.
         block[BLK_SIZE - 1] ^= 0xFF;
-        assert_ne!(F2fsCheckpoint::checksum(&block), 0);
+        assert_ne!(F2fsCheckpoint::checksum(&block).unwrap(), 0);
     }
 
     #[test]

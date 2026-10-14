@@ -680,7 +680,7 @@ pub(crate) fn write_pack(
     }
     cp_block[F2fsCheckpoint::SIZE..F2fsCheckpoint::SIZE + version_bitmap.len()]
         .copy_from_slice(version_bitmap);
-    let crc = F2fsCheckpoint::checksum(&cp_block);
+    let crc = F2fsCheckpoint::checksum(&cp_block)?;
     let ofs = ck.checksum_offset as usize;
     cp_block[ofs..ofs + 4].copy_from_slice(&crc.to_le_bytes());
 
