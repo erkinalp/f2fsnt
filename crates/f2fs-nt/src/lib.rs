@@ -67,6 +67,7 @@ pub mod info;
 pub mod irp;
 pub mod path;
 pub mod perform;
+pub mod pool;
 pub mod query;
 pub mod serve;
 pub mod status;

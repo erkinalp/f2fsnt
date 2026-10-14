@@ -21,31 +21,61 @@ pub struct PoolAllocator;
 
 // SAFETY: `ExAllocatePoolWithTag` returns a pointer valid until the matching
 // `ExFreePoolWithTag`, which is exactly the contract `GlobalAlloc` requires, and
-// non-paged pool may be touched at any IRQL.  The alignment guard is necessary
-// because the pool only guarantees `MEMORY_ALLOCATION_ALIGNMENT` (8 on x86-64
-// for these sizes) and `GlobalAlloc::alloc` must honour the requested layout
-// rather than assume it.
+// non-paged pool may be touched at any IRQL.  Alignment is handled rather than
+// assumed: the pool guarantees `MEMORY_ALLOCATION_ALIGNMENT`, which is 16 on
+// x86-64 -- measured, not taken from a comment -- and a layout asking for more is
+// served by over-allocating and writing the base pointer immediately before the
+// aligned one, which `dealloc` reads back.  The earlier version refused anything
+// above 8, so a `Layout` for an ordinary type like `u128` got a null pointer and
+// stopped the driver; the measurement is what surfaced it.
 unsafe impl GlobalAlloc for PoolAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.align() > 8 || layout.size() == 0 {
-            return core::ptr::null_mut();
+        let size = layout.size().max(1);
+        if layout.align() <= crate::pool::POOL_ALIGNMENT {
+            OUTSTANDING.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: called with a non-zero size and a constant tag.  The block
+            // is owned by the caller until the matching `dealloc`, and the pool's
+            // guarantee satisfies the layout.
+            return unsafe { ffi::ExAllocatePoolWithTag(ffi::NON_PAGED_POOL, size, POOL_TAG) }
+                .cast::<u8>();
         }
+        let Some(total) = crate::pool::block_size(size, layout.align()) else {
+            return core::ptr::null_mut();
+        };
         OUTSTANDING.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: called with the requested size and a constant tag.  The block
-        // is owned by the caller until the matching `dealloc`, and the alignment
-        // guard above ensures the pool's guarantee satisfies the layout.
-        unsafe { ffi::ExAllocatePoolWithTag(ffi::NON_PAGED_POOL, layout.size(), POOL_TAG) }
-            .cast::<u8>()
+        // SAFETY: as above, with a strictly larger non-zero size.
+        let base = unsafe { ffi::ExAllocatePoolWithTag(ffi::NON_PAGED_POOL, total, POOL_TAG) }
+            .cast::<u8>();
+        if base.is_null() {
+            OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+            return base;
+        }
+        // SAFETY: `block_size` reserved the base slot and one alignment of slack,
+        // so both the slot before the aligned pointer and `size` bytes after it
+        // are inside the block.
+        unsafe {
+            let start = base.add(core::mem::size_of::<*mut core::ffi::c_void>()) as usize;
+            let at = crate::pool::aligned_offset(start, layout.align());
+            (at as *mut *mut u8).sub(1).write(base);
+            at as *mut u8
+        }
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if ptr.is_null() {
             return;
         }
         OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
-        // SAFETY: `ptr` came from `alloc` with the same tag and has not yet been
-        // freed, because `GlobalAlloc` callers free exactly once.
-        unsafe { ffi::ExFreePoolWithTag(ptr.cast(), POOL_TAG) };
+        if layout.align() <= crate::pool::POOL_ALIGNMENT {
+            // SAFETY: `ptr` came from `alloc` with the same tag and has not yet
+            // been freed, because `GlobalAlloc` callers free exactly once.
+            unsafe { ffi::ExFreePoolWithTag(ptr.cast(), POOL_TAG) };
+            return;
+        }
+        // SAFETY: the over-aligned path stored the base immediately before the
+        // pointer it returned, and that block has not been freed.
+        let base = unsafe { (ptr as *mut *mut u8).sub(1).read() };
+        unsafe { ffi::ExFreePoolWithTag(base.cast(), POOL_TAG) };
     }
 }
 
@@ -64,8 +94,14 @@ static GLOBAL: PoolAllocator = PoolAllocator;
 /// than silently spin.
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    // A real driver would call KeBugCheckEx here.  Looping is the honest scaffold:
-    // it does not pretend to recover, and it does not lie about what happened.
+    // A real driver would call `KeBugCheckEx` with a code its family allocates; choosing one from
+    // memory is the kind of guess this project refuses elsewhere, and it is recorded as an open item
+    // in `docs/nt-integration.md`.
+    //
+    // Printing first matters: the kernel debug log is this driver's only observability, and a panic
+    // that spins silently is indistinguishable from a hang for anybody reading it.
+    // SAFETY: a static NUL-terminated byte string with no arguments.
+    unsafe { ffi::DbgPrint(c"f2fs.sys: PANIC -- stopping".as_ptr().cast()) };
     loop {
         core::hint::spin_loop();
     }

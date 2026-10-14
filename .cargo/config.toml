@@ -1,0 +1,12 @@
+# The driver is a PE image, not a program.
+#
+# `cargo check` never needed a linker, which is why the driver was compile-verified for many rounds
+# and had never once been *linked*.  These are the arguments that decide what the image is: no CRT
+# startup, `DriverEntry` as the entry point, and the native subsystem -- the shape the kernel loader
+# expects, as opposed to the console or GUI shape a Rust cdylib gets by default.
+[target.x86_64-pc-windows-gnullvm]
+rustflags = [
+  "-C", "link-arg=/NODEFAULTLIB",
+  "-C", "link-arg=/ENTRY:DriverEntry",
+  "-C", "link-arg=/SUBSYSTEM:NATIVE",
+]

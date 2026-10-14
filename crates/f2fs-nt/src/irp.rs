@@ -17,9 +17,19 @@
 //! twin would be a transcription whose correctness rested on my arithmetic.  Offsets read as
 //! bytes cannot disagree with the compiler, and the test says which compiler it was.
 //!
-//! The alignment is stated as 72-byte for `IO_STACK_LOCATION` and 208-byte for `IRP`... in fact both are multiples of
-//! eight because both contain pointers, so `[u8; N]` with `align(8)` reproduces their size and
-//! alignment exactly.
+//! Both structures are multiples of eight bytes -- they contain pointers -- so `[u8; N]` with
+//! `align(8)` reproduces their size and alignment exactly.
+
+//! **x86-64 only.**  Every offset here was measured on x86-64, and the structures are held as
+//! fixed-size byte arrays, so on a 32-bit target they would still *compile* and still be the wrong
+//! size: `CurrentStackLocation` is not at 184 there, because there is no 184.  The refusal below
+//! makes that impossible rather than merely unlikely.  A 32-bit port has to re-measure with a
+//! 32-bit compiler -- a mechanical change to the probe, and a real one to the numbers.
+
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "crates/f2fs-nt measures the NT structures on x86-64; a 32-bit build must re-measure every offset in this module rather than reuse these"
+);
 
 use core::ffi::c_void;
 
