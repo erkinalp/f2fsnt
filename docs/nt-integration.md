@@ -549,3 +549,37 @@ which the superblock uuid plus the live checkpoint version are the natural pair 
 none of this is functional yet, because the IRP-based `BlockDevice` does not exist:
 `VolumeDevice` deliberately does not implement `BlockDevice`, so today the probe is
 architecturally the recogniser and compile-verified, but cannot read a volume.
+
+## The IRP structures, measured rather than remembered
+
+A ReactOS checkout is at `/var/tmp/reactos` (a sparse, shallow clone: `sdk/include`,
+`ntoskrnl/include`, `ntoskrnl/io/iomgr`, `ntoskrnl/fsrtl` -- deliberately outside `/home`).  It
+settles what an earlier round refused to guess, and the refusal was worth it: **`QueryFile` is
+`{ ULONG Length; FILE_INFORMATION_CLASS FileInformationClass; }`**, with the length *first*, which
+is the opposite of the order I would have written from memory.  From
+`sdk/include/xdk/iotypes.h`:
+
+```c
+struct { ULONG Length; FILE_INFORMATION_CLASS POINTER_ALIGNMENT FileInformationClass; } QueryFile;
+struct { ULONG Length; PUNICODE_STRING FileName; FILE_INFORMATION_CLASS FileInformationClass;
+         ULONG POINTER_ALIGNMENT FileIndex; } QueryDirectory;          /* line 3143 */
+struct { ULONG Length; FS_INFORMATION_CLASS POINTER_ALIGNMENT FsInformationClass; } QueryVolume;
+                                                                       /* line 3191 */
+```
+
+and the stack location itself is `sdk/include/xdk/iotypes.h:3112`, reached from an `IRP` by
+`Tail.Overlay.CurrentStackLocation` (`ntoskrnl/include/internal/io.h:286`).
+
+**Why these are still not transcribed into Rust here.**  The headers use per-field alignment
+attributes -- `POINTER_ALIGNMENT`, and SAL annotations throughout the `xdk` set, which does not
+even preprocess under `gcc` -- and Rust can only align a whole structure, not a single field.  A
+faithful `#[repr(C)]` twin is therefore possible but must be *checked*, not written: field order
+plus explicit padding is only correct if the offsets match, and the way to know is to compile the
+header and print them.  `sdk/include/ndk/iotypes.h` *does* preprocess under
+`gcc -fsyntax-only` with `-I sdk/include/ndk -I sdk/include/psdk -I sdk/include/xdk`, so that
+check is available in this environment and is the next step, ahead of any handler that reads
+`Parameters.QueryFile`.
+
+The alternatives are worse and are the reason this is written down rather than guessed: an `IRP`
+offset that is wrong by eight bytes does not return a wrong answer, it reads a caller's buffer
+pointer out of the middle of a status block, and nothing here could catch it.

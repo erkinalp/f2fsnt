@@ -144,6 +144,22 @@ pub fn byte_offset(block: u64) -> Option<i64> {
 /// The size of a block, and the unit every `BlockDevice` is addressed in.
 pub const BLOCK_SIZE: u64 = 4096;
 
+/// The length of a request, as the I/O manager takes it.
+///
+/// `IoBuildSynchronousFsdRequest` takes a `ULONG`, so a transfer larger than 4 GiB cannot be
+/// expressed in one request -- and casting the length to it truncates silently, turning a large
+/// request into a small one that reports success.  A caller that gets that wrong writes part of
+/// a block range and believes it wrote all of it.  Every caller today passes one block, which is
+/// why this is a guard rather than a fix to a live bug: it is here so that a caller who does not
+/// is refused rather than misled.
+///
+/// # Errors
+/// [`IoError`] carrying `STATUS_INVALID_PARAMETER`.
+pub fn request_length(len: usize) -> core::result::Result<u32, IoError> {
+    u32::try_from(len)
+        .map_err(|_| IoError::other(i64::from(ffi::STATUS_INVALID_PARAMETER as u32)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +260,24 @@ mod tests {
         // One block further overflows, and must not wrap into a negative offset.
         assert_eq!(byte_offset(last + 1), None);
         assert_eq!(byte_offset(u64::MAX), None);
+    }
+
+    /// A length the I/O manager cannot express is refused rather than truncated.
+    #[test]
+    fn a_length_above_four_gigabytes_is_refused() {
+        assert_eq!(request_length(0), Ok(0));
+        assert_eq!(request_length(4096), Ok(4096));
+        assert_eq!(request_length(u32::MAX as usize), Ok(u32::MAX));
+        // One byte more than a `ULONG` holds: truncating would ask for four bytes and be told
+        // the transfer had succeeded.
+        assert_eq!(
+            request_length(u32::MAX as usize + 1).unwrap_err().code as u32,
+            ffi::STATUS_INVALID_PARAMETER as u32
+        );
+        assert_eq!(
+            request_length(u64::MAX as usize).unwrap_err().code as u32,
+            ffi::STATUS_INVALID_PARAMETER as u32
+        );
     }
 
 }

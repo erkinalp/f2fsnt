@@ -95,12 +95,15 @@ impl IrpBlockDevice {
 
         // SAFETY: all the pointers point at live locals or the caller's buffer, which the
         // caller guarantees is `length` bytes and, for a read or write, block-aligned.
+        // A length the I/O manager cannot express is refused, not truncated: casting would ask
+        // for the low 32 bits of a larger transfer and be told it succeeded.
+        let length = crate::volume::request_length(length)?;
         let irp = unsafe {
             ffi::IoBuildSynchronousFsdRequest(
                 major,
                 self.target,
                 buffer,
-                length as u32,
+                length,
                 starting_ptr,
                 &mut event,
                 &mut iosb,
@@ -137,7 +140,7 @@ impl IrpBlockDevice {
         if iosb.Status != status::STATUS_SUCCESS {
             return Err(IoError::other(i64::from(iosb.Status as u32)));
         }
-        if length != 0 && iosb.Information != length {
+        if length != 0 && iosb.Information != length as usize {
             // A short transfer leaves the caller's buffer partly stale; say so rather than
             // return data the device did not write.
             return Err(IoError::other(i64::from(
