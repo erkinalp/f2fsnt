@@ -272,6 +272,39 @@ pub fn read_directory(
     })
 }
 
+/// Reads from a file, at the byte offset a request carries.
+///
+/// The offset is a byte offset into the file rather than a block number, because that is what a read
+/// request holds, and `f2fs-core`'s read takes the same thing -- so nothing here has to translate
+/// between two notions of position.
+///
+/// A read at or past the end of the file is **`Ok(0)`**, not an error: that is what NT's read path
+/// reports for the end of a file, and a caller distinguishes "nothing left" from "something failed"
+/// by exactly that.  A read of a **directory** is refused, and the status is a choice rather than a
+/// claim about NT: a directory's bytes are not a byte stream, its contents are reached through
+/// `IRP_MN_QUERY_DIRECTORY`, and returning dentry bytes to a caller that asked for a file read would
+/// be worse than refusing.
+///
+/// # Errors
+/// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, the mapped status of an inode that cannot be
+/// read, and [`status::STATUS_INVALID_DEVICE_REQUEST`] for a directory.
+pub fn read(
+    volume: &VolumeContext,
+    ino: u32,
+    offset: u64,
+    buffer: &mut [u8],
+) -> core::result::Result<usize, i32> {
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let fs = mount.open()?;
+    let inode = fs.inode(ino).map_err(map_error)?;
+    if inode.is_dir() {
+        return Err(status::STATUS_INVALID_DEVICE_REQUEST);
+    }
+    fs.read(&inode, offset, buffer).map_err(map_error)
+}
+
 /// What a create did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
@@ -733,6 +766,54 @@ mod tests {
         // A pattern that is not a wildcard is an ordinary comparison.
         assert!(matches("name", "name"));
         assert!(!matches("name", "name2"));
+    }
+
+    /// Reading a file: the whole thing, a window into it, past its end, and the two refusals.
+    #[test]
+    fn reading_a_file_follows_its_offsets_and_its_end() {
+        let volume = volume();
+        // Long enough to leave the inline and single-block paths: the CLI's own test uses this size
+        // for the same reason.
+        let content: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        // Written through the same writer the create handler uses, so the read is tested against
+        // data this project produced rather than against a fixture's.
+        let ino = {
+            let mount = volume.mount.as_ref().expect("mounted");
+            let mut writer = Writer::open(mount.device()).expect("writer");
+            let ino = writer
+                .create_file(3, b"payload.bin", &content)
+                .expect("create with content");
+            writer.commit().expect("commit");
+            ino
+        };
+
+        // The whole file.
+        let mut buffer = vec![0u8; content.len()];
+        let got = read(&volume, ino, 0, &mut buffer).expect("read");
+        assert_eq!(got, content.len(), "a whole-file read returns its length");
+        assert_eq!(buffer, content, "and its bytes");
+
+        // A window into it, at an offset that is not a block boundary.
+        let mut window = vec![0u8; 100];
+        assert_eq!(read(&volume, ino, 4097, &mut window).expect("read"), 100);
+        assert_eq!(window, content[4097..4197]);
+
+        // At the end: nothing left is not a failure.
+        assert_eq!(read(&volume, ino, content.len() as u64, &mut window).expect("at eof"), 0);
+        assert_eq!(read(&volume, ino, 999_999, &mut window).expect("past eof"), 0);
+
+        // A directory is not a byte stream.
+        assert_eq!(
+            read(&volume, 3, 0, &mut window),
+            Err(status::STATUS_INVALID_DEVICE_REQUEST)
+        );
+    }
+
+    /// A volume with no mount refuses, as everywhere else.
+    #[test]
+    fn reading_without_a_mount_refuses() {
+        let bare = VolumeContext::default();
+        assert_eq!(read(&bare, 1, 0, &mut [0u8; 4]), Err(status::STATUS_NOT_IMPLEMENTED));
     }
 
 }

@@ -246,6 +246,96 @@ unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
 static DRIVER_OBJECT: core::sync::atomic::AtomicPtr<c_void> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// Serves `IRP_MJ_READ`.
+///
+/// The volume device is created with `DO_BUFFERED_IO`, so the I/O manager puts the caller's buffer in
+/// `AssociatedIrp.SystemBuffer` and this needs no MDL work at all.  That is a deliberate trade, not
+/// an oversight: a production filesystem uses `METHOD_NEITHER` with an MDL so a read does not copy
+/// through a system buffer, and this one takes the copy over an MDL path it has not written.  A
+/// correct slow read is worth more than an unexercised fast one, and the choice is recorded rather
+/// than left for whoever wonders where the second copy is.
+///
+/// A read of zero bytes is legal and succeeds with nothing transferred; a read at or past the end of
+/// the file completes with `STATUS_END_OF_FILE`, which is how a caller tells "nothing left" from
+/// "something failed".
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a read request.
+unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let length = stack.read_length() as usize;
+    let offset = stack.read_offset();
+    let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    if length == 0 {
+        // Nothing asked for, nothing transferred, and no buffer to find.
+        irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+        // SAFETY: completing is the last thing a handler does with its IRP.
+        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+        return ffi::STATUS_SUCCESS;
+    }
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    match crate::perform::read(volume, context.ino, offset, buffer) {
+        Ok(0) => {
+            irp::finish(irp, ffi::STATUS_END_OF_FILE, 0);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_END_OF_FILE
+        }
+        Ok(read) => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, read);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
+}
+
+/// Serves `IRP_MJ_CLOSE`: the handle is finished, so its context is freed.
+///
+/// `IRP_MJ_CREATE` allocates a `FileContext` per open handle and gives it to the I/O manager through
+/// `FileObject::FsContext`.  Something has to free it, and this is the last request made for a file
+/// object.  Without it a driver leaks one context per file opened -- a defect that surfaces hours
+/// later as an allocation failure inside a filesystem that has done nothing wrong.
+///
+/// The pointer is **cleared** as well as freed, so a second close, or any later request that still
+/// holds the file object, cannot see a freed address.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for the handle being closed.
+unsafe extern "system" fn close(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let raw = unsafe { file_context_of(stack) };
+    if !raw.is_null() {
+        let file = stack.file_object();
+        if !file.is_null() {
+            // Clear before freeing: nothing may observe the address after this point.
+            // SAFETY: the I/O manager owns the file object for the request.
+            unsafe { (*file).set_fs_context(core::ptr::null_mut()) };
+        }
+        // SAFETY: `create` boxed this value and stored it in `FsContext`, this is the final request
+        // for the file object, and the pointer has just been cleared from it.
+        drop(unsafe { alloc::boxed::Box::from_raw(raw.cast::<FileContext>()) });
+    }
+    irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+    // SAFETY: completing is the last thing a handler does with its IRP.
+    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    ffi::STATUS_SUCCESS
+}
+
 /// Serves `IRP_MJ_DIRECTORY_CONTROL`, which is how a directory is listed.
 ///
 /// Only `IRP_MN_QUERY_DIRECTORY` is answered.  `IRP_MN_NOTIFY_CHANGE_DIRECTORY` is not, and that is
@@ -427,6 +517,10 @@ unsafe extern "system" fn mount_volume(_control: Pvoid, irp_ptr: Pvoid) -> NTSTA
         (*vpb).set_device_object(volume);
         (*vpb).set_serial_number(0x1234_5678);
         (*vpb).set_flags(crate::irp::VPB_MOUNTED);
+        // Buffered I/O for this volume: the I/O manager then places a caller's buffer in
+        // `SystemBuffer` and the read and write paths need no MDL handling.  See `read`, which
+        // records the trade as the deliberate one it is.
+        (*(volume.cast::<crate::irp::DeviceObject>())).or_flags(ffi::DO_BUFFERED_IO);
     }
     irp::finish(irp, ffi::STATUS_SUCCESS, 0);
     // SAFETY: completing is the last thing a handler does with its IRP.
@@ -551,8 +645,10 @@ pub unsafe extern "system" fn DriverEntry(
         *slot = Some(stub);
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 5] = [
+    let implemented: [(u8, IrpHandler); 7] = [
         (majors::IRP_MJ_CREATE, create),
+        (majors::IRP_MJ_CLOSE, close),
+        (majors::IRP_MJ_READ, read),
         (majors::IRP_MJ_QUERY_INFORMATION, query_information),
         (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
         (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),

@@ -104,6 +104,18 @@ impl IoStackLocation {
         u16::from_le_bytes(self.bytes[offset..offset + 2].try_into().expect("two bytes"))
     }
 
+    /// `Parameters.Read.Length`, in bytes.
+    #[must_use]
+    pub fn read_length(&self) -> u32 {
+        self.u32_at(8)
+    }
+
+    /// `Parameters.Read.ByteOffset`, a `LARGE_INTEGER`: the position in the file, in bytes.
+    #[must_use]
+    pub fn read_offset(&self) -> u64 {
+        u64::from_le_bytes(self.bytes[24..32].try_into().expect("eight bytes"))
+    }
+
     /// `Parameters.Create.SecurityContext`, the first member of the create block.
     #[must_use]
     pub fn create_security_context(&self) -> *mut c_void {
@@ -407,6 +419,18 @@ impl FileObject {
 }
 
 impl DeviceObject {
+    /// Sets bits in `Flags`, which is how a volume device declares that its requests are buffered.
+    pub fn or_flags(&mut self, bits: u32) {
+        let current = u32::from_le_bytes(self.bytes[48..52].try_into().expect("four bytes"));
+        self.bytes[48..52].copy_from_slice(&(current | bits).to_le_bytes());
+    }
+
+    /// `Flags`, read back.  Measured at 48, with `DO_BUFFERED_IO` 4 and `DO_DIRECT_IO` 16.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        u32::from_le_bytes(self.bytes[48..52].try_into().expect("four bytes"))
+    }
+
     /// `DeviceExtension`, where a driver keeps its own per-device state -- here, the mounted
     /// volume.  Measured at 64 in a 328-byte structure.
     #[must_use]

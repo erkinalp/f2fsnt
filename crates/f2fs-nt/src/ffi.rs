@@ -174,6 +174,10 @@ pub const KERNEL_MODE: u8 = 0;
 /// `NotificationEvent`: what a driver's own event should be.
 pub const NOTIFICATION_EVENT: u32 = 0;
 
+/// `DO_BUFFERED_IO`, measured: the volume's requests are buffered, so a caller's buffer arrives in
+/// `AssociatedIrp.SystemBuffer` and a filesystem needs no MDL work.
+pub const DO_BUFFERED_IO: u32 = 4;
+
 /// `IO_NO_INCREMENT`: the priority boost a filesystem passes for a request that has no thread
 /// waiting on it, which is every query.
 pub const IO_NO_INCREMENT: i8 = 0;
