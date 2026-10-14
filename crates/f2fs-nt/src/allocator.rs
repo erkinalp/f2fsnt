@@ -106,3 +106,33 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// The allocation-failure handler, which the default one routes through `abort`.
+///
+/// `alloc` needs `__rust_alloc_error_handler`, and Rust's default for a `no_std` crate calls
+/// `abort` -- which on this target lives in `msvcrt.dll`, a user-mode DLL a kernel image must not
+/// import.  Defining it here keeps the image's imports to the kernel and makes the failure
+/// behaviour explicit: an allocation failure inside a filesystem is not something this driver can
+/// recover from, so it says so in the debug log and stops.
+///
+/// The companion `__rust_alloc_error_handler_should_panic` is how the release note describes the
+/// two supported shapes of this hook; zero means "do not panic, call the handler", which is what
+/// this is.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub static __rust_alloc_error_handler_should_panic: u8 = 0;
+
+/// See [`__rust_alloc_error_handler_should_panic`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub fn __rust_alloc_error_handler(size: usize, align: usize) -> ! {
+    // SAFETY: a static NUL-terminated byte string with no arguments; `DbgPrint` takes a format and
+    // no varargs are passed for it to read.
+    unsafe {
+        ffi::DbgPrint(c"f2fs.sys: allocation failed (%lu bytes, align %lu)".as_ptr().cast());
+    }
+    let _ = (size, align);
+    loop {
+        core::hint::spin_loop();
+    }
+}

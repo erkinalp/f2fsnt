@@ -58,7 +58,19 @@ if [ "$msvc_errors" -ne 0 ]; then
     echo "GATE FAIL: the Windows check reported $msvc_errors errors"
     fail=1
 else
-    echo "windows check: clean"
+    echo "windows check: clean (the Windows-only code compiles for a second target)"
+fi
+
+# And the thing the check cannot do: build the driver, which is the only step that proves it is an
+# *image*.  `check` does not link, so for many rounds this driver compiled and was not loadable at
+# all.  This links it, renames it to `f2fs.sys`, and asserts the properties a kernel loader cares
+# about -- native subsystem, `DriverEntry` as the entry point, and no import but `ntoskrnl.exe`.
+if ! "$(dirname "$0")/build-driver.sh" >/tmp/driver-build.log 2>&1; then
+    echo "GATE FAIL: the driver image could not be built"
+    tail -20 /tmp/driver-build.log
+    fail=1
+else
+    grep -E '^  |^DRIVER' /tmp/driver-build.log | sed 's/^/  /'
 fi
 
 echo "TOTAL=$total HOST=${per_crate[f2fs-host]} CLI=${per_crate[f2fs-cli]} NT=${per_crate[f2fs-nt]}"

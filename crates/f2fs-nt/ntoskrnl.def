@@ -1,0 +1,18 @@
+; The kernel functions this driver imports, generated from the declarations in `ffi.rs`.
+; A driver does not link a kernel library: the loader resolves these against `ntoskrnl.exe`,
+; which is in the loaded-module list because it is the kernel.  `ntdll` and `kernel32` are
+; deliberately absent -- a kernel-mode image must import neither.
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgPrint
+    ExAllocatePoolWithTag
+    ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest
+    IoCallDriver
+    IoCompleteRequest
+    IoCreateDevice
+    IoFreeIrp
+    IoRegisterFileSystem
+    KeGetCurrentIrql
+    KeInitializeEvent
+    KeWaitForSingleObject
