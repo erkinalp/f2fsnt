@@ -29,6 +29,12 @@ rustflags = [
 [target.i686-pc-windows-gnu]
 linker = "i686-w64-mingw32-gcc"
 rustflags = [
+  # No self-contained CRT startup.  rustc links mingw's `rsbegin.o` and `rsend.o` for a normal
+  # program, and on i386 the startup object calls `__main`, which lives in the CRT, which pulls
+  # KERNEL32 and msvcrt into the image.  A kernel driver has an explicit entry point and no CRT
+  # startup at all, so these are the thing that was linking a user-mode DLL into a driver.
+  # x86-64 does not need this: its startup object does not reference `__main`.
+  "-C", "link-self-contained=no",
   "-C", "link-arg=-Wl,--as-needed",
   "-C", "link-arg=-nostdlib",
   "-C", "link-arg=-Wl,--entry,DriverEntry@8",
