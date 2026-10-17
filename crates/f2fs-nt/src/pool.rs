@@ -13,7 +13,7 @@
 //! allocator, stopped the driver.  The measurement is what surfaced it.
 
 /// `MEMORY_ALLOCATION_ALIGNMENT`, measured: what the kernel pool guarantees.
-pub const POOL_ALIGNMENT: usize = 16;
+pub const POOL_ALIGNMENT: usize = crate::measured::MEMORY_ALIGNMENT;
 
 /// Where a pointer aligned to `align` first sits at or after `base`.
 ///

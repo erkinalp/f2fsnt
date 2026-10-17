@@ -17,16 +17,37 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 export CARGO_INCREMENTAL=0
-export RUST_MIN_STACK=16777216   # rustc segfaults on this crate without a larger stack
+export RUST_MIN_STACK=67108864   # rustc segfaults compiling this workspace below this; 16 MiB was still too little under build-std
 
-cargo +nightly build -j "${JOBS:-2}" --release -p f2fs-nt --target x86_64-pc-windows-gnu \
+# The architecture is an argument because the driver is built for two: x86-64, whose offsets this
+# project measured first, and i386, which is what ReactOS's official releases run.
+arch=${1:-x86_64}
+target="$arch-pc-windows-gnu"
+
+# The ntoskrnl import library is generated per architecture: an import library names its thunks for
+# one machine, and a 32-bit image cannot be linked against the 64-bit one.
+importdir=".cargo/importlibs-$arch"
+mkdir -p "$importdir"
+# The names differ per architecture: x86-64 exports are undecorated, i386 stdcall ones carry `@N`.
+if [ "$arch" = i686 ]; then
+    def=crates/f2fs-nt/ntoskrnl-i386.def; machine=i386
+else
+    def=crates/f2fs-nt/ntoskrnl-x64.def; machine=i386:x86-64
+fi
+python3 scripts/make-ntoskrnl-def.py "$([ "$arch" = i686 ] && echo i386 || echo x86_64)" "$def"
+"$arch-w64-mingw32-dlltool" -m "$machine" -d "$def" -l "$importdir/libntoskrnl.a"
+
+# The import library path comes from `.cargo/config.toml`, per target; putting it on `RUSTFLAGS`
+# here would apply it to every crate including `core`, which is not a link and does not want it.
+cargo +nightly build -j "${JOBS:-2}" --release -p f2fs-nt --target "$target" \
     -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
 
-built=target/x86_64-pc-windows-gnu/release/f2fs_nt.dll
-install -D -m 0644 "$built" target/x86_64-pc-windows-gnu/release/f2fs.sys
-echo "built $(stat -c%s target/x86_64-pc-windows-gnu/release/f2fs.sys) bytes -> f2fs.sys"
+built="target/$target/release/f2fs_nt.dll"
+out="target/$target/release/f2fs.sys"
+install -D -m 0644 "$built" "$out"
+echo "built $(stat -c%s "$out") bytes -> $out"
 
-python3 scripts/check-driver-image.py target/x86_64-pc-windows-gnu/release/f2fs.sys \
+python3 scripts/check-driver-image.py "$out" \
     symbol:DbgPrint symbol:ExAllocatePoolWithTag symbol:ExFreePoolWithTag \
     symbol:IoCompleteRequest symbol:IoCreateDevice symbol:IoRegisterFileSystem \
     defines:DriverEntry defines:__rust_alloc_error_handler

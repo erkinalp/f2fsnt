@@ -39,10 +39,14 @@ def cstring(data, offset):
     return data[offset:end].decode("ascii", "replace")
 
 
+MACHINES = {0x8664: "x86_64", 0x014C: "i686"}
+
+
 def parse(data):
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     assert data[pe:pe + 4] == b"PE\0\0", "not a PE image"
     coff = pe + 4
+    machine, = struct.unpack_from("<H", data, coff)
     n_sections, = struct.unpack_from("<H", data, coff + 2)
     opt_size, = struct.unpack_from("<H", data, coff + 16)
     opt = coff + 20
@@ -58,7 +62,7 @@ def parse(data):
         base = sec + i * 40
         vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", data, base + 8)
         sections.append((vaddr, max(vsize, rawsize), rawptr))
-    return dict(plus=plus, entry=entry, subsystem=subsystem,
+    return dict(plus=plus, entry=entry, subsystem=subsystem, machine=machine,
                 imports_dir=(import_rva, import_size), sections=sections)
 
 
@@ -107,8 +111,12 @@ def main():
     data = load(path)
     info = parse(data)
     problems = []
-    if not info["plus"]:
-        problems.append("not a PE32+ image")
+    # PE32 for i386 and PE32+ for x86-64; either is a valid image, and the *machine* field is what
+    # says which.  The first version demanded PE32+ and so called a correct i386 image broken.
+    if info["machine"] not in MACHINES:
+        problems.append(f"unexpected machine {info['machine']:#x}")
+    if info["plus"] != (info["machine"] == 0x8664):
+        problems.append(f"machine {info['machine']:#x} with PE32+={info['plus']}")
     if info["subsystem"] != IMAGE_SUBSYSTEM_NATIVE:
         problems.append(f"subsystem is {info['subsystem']}, not native (1)")
     if info["entry"] == 0:
@@ -122,7 +130,13 @@ def main():
     if missing:
         problems.append("kernel imports missing: " + ", ".join(missing))
     if defined:
-        nm = subprocess.run(["x86_64-w64-mingw32-nm", "--defined-only", path],
+        # The tools are per-architecture, and the image is the authority on which one it is: the
+        # COFF machine field, not the file name and not a flag.
+        tool = MACHINES.get(info["machine"])
+        if tool is None:
+            problems.append(f"unknown PE machine {info['machine']:#x}")
+            tool = "x86_64"
+        nm = subprocess.run([f"{tool}-w64-mingw32-nm", "--defined-only", path],
                             capture_output=True, text=True).stdout
         absent = [d for d in defined if not any(parts[-1] == d for parts in
                                                 (l.split() for l in nm.split("\n") if l.strip()))]
@@ -130,7 +144,8 @@ def main():
             problems.append("symbols the crate must define are absent: " + ", ".join(absent))
 
     print(f"image: {path}")
-    print(f"  PE32+={info['plus']} subsystem={info['subsystem']} entry={info['entry']:#x}")
+    print(f"  machine={info['machine']:#x} PE32+={info['plus']} "
+          f"subsystem={info['subsystem']} entry={info['entry']:#x}")
     print(f"  ntoskrnl.exe imports: {len(kernel)} -> {' '.join(sorted(kernel))}")
     for dll, names in sorted(table.items()):
         if dll.lower() != "ntoskrnl.exe":

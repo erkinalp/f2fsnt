@@ -74,7 +74,7 @@ unsafe extern "system" {
     /// Frees a pool allocation.
     pub fn ExFreePoolWithTag(P: PVOID, Tag: ULONG);
     /// Writes to the kernel debugger.
-    pub fn DbgPrint(Format: *const u8, ...) -> ULONG;
+
     pub fn IoBuildSynchronousFsdRequest(
         MajorFunction: ULONG,
         DeviceObject: PVOID,
@@ -177,6 +177,16 @@ pub const NOTIFICATION_EVENT: u32 = 0;
 /// `DO_BUFFERED_IO`, measured: the volume's requests are buffered, so a caller's buffer arrives in
 /// `AssociatedIrp.SystemBuffer` and a filesystem needs no MDL work.
 pub const DO_BUFFERED_IO: u32 = 4;
+
+// The variadic exports, which are cdecl on i386 while `extern "system"` is stdcall there.
+//
+// `DbgPrint` is the only one this driver uses.  Declaring it in the `system` block above was
+// harmless on x86-64 -- where `system` and `C` are the same convention -- and wrong on i386, where a
+// variadic function cannot be stdcall at all.  The link is what surfaced it: this symbol has no
+// `@N` in the i386 import list, because a cdecl symbol is not decorated.
+unsafe extern "C" {
+    pub fn DbgPrint(Format: *const u8, ...) -> ULONG;
+}
 
 /// `IO_NO_INCREMENT`: the priority boost a filesystem passes for a request that has no thread
 /// waiting on it, which is every query.

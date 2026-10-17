@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # The whole point of `f2fs-core` being `no_std` + `alloc` with zero dependencies
 # is that a kernel driver can link it.  This crate is where that claim is tested.
-f2fs-core = { path = "../f2fs-core" }
+f2fs-core = { default-features = false, path = "../f2fs-core" }
 
 # Overrides the workspace lints on purpose: FFI to ntoskrnl cannot avoid
 # `unsafe`, and the workspace forbids it for the format parser, where it is

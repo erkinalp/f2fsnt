@@ -26,17 +26,18 @@
 //! makes that impossible rather than merely unlikely.  A 32-bit port has to re-measure with a
 //! 32-bit compiler -- a mechanical change to the probe, and a real one to the numbers.
 
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
 compile_error!(
-    "crates/f2fs-nt measures the NT structures on x86-64; a 32-bit build must re-measure every offset in this module rather than reuse these"
+    "crates/f2fs-nt has measured NT layouts for 32- and 64-bit only; any other width must \
+     re-measure with tools/nt-offsets before this module can be used"
 );
 
 use core::ffi::c_void;
 
 /// `IO_STACK_LOCATION`'s size, from `ntddk.h`.
-pub const IO_STACK_LOCATION_SIZE: usize = 72;
+pub const IO_STACK_LOCATION_SIZE: usize = crate::measured::IOSL_SIZE;
 /// `IRP`'s size, from `ntddk.h`.
-pub const IRP_SIZE: usize = 208;
+pub const IRP_SIZE: usize = crate::measured::IRP_SIZE;
 
 /// `IRP_MJ_*` reaches a handler as a byte here.
 pub const C_IO_STACK_LOCATION: usize = core::mem::size_of::<IoStackLocation>();
@@ -107,50 +108,50 @@ impl IoStackLocation {
     /// `Parameters.Read.Length`, in bytes.
     #[must_use]
     pub fn read_length(&self) -> u32 {
-        self.u32_at(8)
+        self.u32_at(crate::measured::READ_LENGTH)
     }
 
     /// `Parameters.Read.ByteOffset`, a `LARGE_INTEGER`: the position in the file, in bytes.
     #[must_use]
     pub fn read_offset(&self) -> u64 {
-        u64::from_le_bytes(self.bytes[24..32].try_into().expect("eight bytes"))
+        u64::from_le_bytes(self.bytes[crate::measured::READ_OFFSET..32].try_into().expect("eight bytes"))
     }
 
     /// `Parameters.Create.SecurityContext`, the first member of the create block.
     #[must_use]
     pub fn create_security_context(&self) -> *mut c_void {
-        self.ptr_at(8)
+        self.ptr_at(crate::measured::CREATE_SECURITY)
     }
 
     /// `Parameters.Create.Options`, the create options a decision reads.
     #[must_use]
     pub fn create_options(&self) -> u32 {
-        self.u32_at(16)
+        self.u32_at(crate::measured::CREATE_OPTIONS)
     }
 
     /// `Parameters.Create.FileAttributes`, a `USHORT`.
     #[must_use]
     pub fn create_file_attributes(&self) -> u16 {
-        self.u16_at(24)
+        self.u16_at(crate::measured::CREATE_ATTRS)
     }
 
     /// `Parameters.Create.ShareAccess`, a `USHORT` at `FileAttributes + 2` -- packed, so the two
     /// are adjacent rather than four apart.
     #[must_use]
     pub fn create_share_access(&self) -> u16 {
-        self.u16_at(26)
+        self.u16_at(crate::measured::CREATE_SHARE)
     }
 
     /// `Parameters.MountVolume.Vpb`, the volume parameter block being offered.
     #[must_use]
     pub fn mount_vpb(&self) -> *mut Vpb {
-        self.ptr_at(8).cast::<Vpb>()
+        self.ptr_at(crate::measured::MOUNT_VPB).cast::<Vpb>()
     }
 
     /// `Parameters.MountVolume.DeviceObject`, the device the volume lives on.
     #[must_use]
     pub fn mount_device(&self) -> *mut c_void {
-        self.ptr_at(16)
+        self.ptr_at(crate::measured::MOUNT_DEVICE)
     }
 
     /// `Parameters.QueryFile.Length`.
@@ -223,19 +224,19 @@ impl Irp {
     /// `AssociatedIrp.SystemBuffer`, the buffer of a buffered request.
     #[must_use]
     pub fn system_buffer(&self) -> *mut c_void {
-        self.usize_at(24) as *mut c_void
+        self.usize_at(crate::measured::IRP_SYSBUF) as *mut c_void
     }
 
     /// `UserBuffer`, which a driver uses when the request is not buffered.
     #[must_use]
     pub fn user_buffer(&self) -> *mut c_void {
-        self.usize_at(112) as *mut c_void
+        self.usize_at(crate::measured::IRP_USRBUF) as *mut c_void
     }
 
     /// The stack location this IRP is currently at.
     #[must_use]
     pub fn current_stack_location(&self) -> *mut IoStackLocation {
-        self.usize_at(184) as *mut IoStackLocation
+        self.usize_at(crate::measured::IRP_STACK) as *mut IoStackLocation
     }
 
     /// `IoStatus.Status`, which a handler completes with.
@@ -274,29 +275,29 @@ pub struct Vpb {
 }
 
 /// `VPB`'s size, as measured.
-pub const VPB_SIZE: usize = 96;
+pub const VPB_SIZE: usize = crate::measured::VPB_SIZE;
 
 impl Vpb {
     /// Sets `DeviceObject`, which is what a filesystem tells the I/O manager it created.
     pub fn set_device_object(&mut self, device: *mut c_void) {
-        self.bytes[8..16].copy_from_slice(&(device as usize).to_le_bytes());
+        self.bytes[crate::measured::VPB_DEVICEOBJECT..crate::measured::VPB_DEVICEOBJECT + 8].copy_from_slice(&(device as usize).to_le_bytes());
     }
 
     /// `RealDevice`, the device the volume lives on.
     #[must_use]
     pub fn real_device(&self) -> *mut c_void {
-        let raw = usize::from_le_bytes(self.bytes[16..24].try_into().expect("eight bytes"));
+        let raw = usize::from_le_bytes(self.bytes[crate::measured::VPB_REALDEVICE..crate::measured::VPB_REALDEVICE + 8].try_into().expect("eight bytes"));
         raw as *mut c_void
     }
 
     /// Sets `SerialNumber`, the volume's identity as the mount manager sees it.
     pub fn set_serial_number(&mut self, serial: u32) {
-        self.bytes[24..28].copy_from_slice(&serial.to_le_bytes());
+        self.bytes[crate::measured::VPB_SERIAL..crate::measured::VPB_SERIAL + 4].copy_from_slice(&serial.to_le_bytes());
     }
 
     /// Sets `Flags`.  `VPB_MOUNTED` is what says the volume is in use.
     pub fn set_flags(&mut self, flags: u16) {
-        self.bytes[4..6].copy_from_slice(&flags.to_le_bytes());
+        self.bytes[crate::measured::VPB_FLAGS..crate::measured::VPB_FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
     }
 }
 
@@ -311,7 +312,7 @@ pub const VPB_MOUNTED: u16 = 0x0001;
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct UnicodeString {
-    bytes: [u8; 16],
+    bytes: [u8; crate::measured::US_SIZE],
 }
 
 impl UnicodeString {
@@ -370,20 +371,21 @@ impl FileObject {
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct DeviceObject {
-    bytes: [u8; 328],
+    bytes: [u8; crate::measured::DO_SIZE],
 }
 
 /// A `FILE_OBJECT`, held as bytes: its `FsContext` holds the driver's own per-file state.
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct FileObject {
-    bytes: [u8; 216],
+    bytes: [u8; crate::measured::FO_SIZE],
 }
 
 impl FileObject {
     /// Sets `FsContext`, which is how a create hands the file's state to every later request.
     pub fn set_fs_context(&mut self, context: *mut c_void) {
-        self.bytes[24..32].copy_from_slice(&(context as usize).to_le_bytes());
+        self.bytes[crate::measured::FO_FSCONTEXT..crate::measured::FO_FSCONTEXT + 8]
+            .copy_from_slice(&(context as usize).to_le_bytes());
     }
 
     /// `RelatedFileObject`, which a *relative* name is resolved against.  Measured at 64.
@@ -401,7 +403,9 @@ impl FileObject {
     #[must_use]
     pub fn fs_context(&self) -> *mut c_void {
         let raw = usize::from_le_bytes(
-            self.bytes[24..32].try_into().expect("eight bytes"),
+            self.bytes[crate::measured::FO_FSCONTEXT..crate::measured::FO_FSCONTEXT + 8]
+                .try_into()
+                .expect("eight bytes"),
         );
         raw as *mut c_void
     }
@@ -421,14 +425,14 @@ impl FileObject {
 impl DeviceObject {
     /// Sets bits in `Flags`, which is how a volume device declares that its requests are buffered.
     pub fn or_flags(&mut self, bits: u32) {
-        let current = u32::from_le_bytes(self.bytes[48..52].try_into().expect("four bytes"));
-        self.bytes[48..52].copy_from_slice(&(current | bits).to_le_bytes());
+        let current = u32::from_le_bytes(self.bytes[crate::measured::DEV_FLAGS..crate::measured::DEV_FLAGS + 4].try_into().expect("four bytes"));
+        self.bytes[crate::measured::DEV_FLAGS..crate::measured::DEV_FLAGS + 4].copy_from_slice(&(current | bits).to_le_bytes());
     }
 
     /// `Flags`, read back.  Measured at 48, with `DO_BUFFERED_IO` 4 and `DO_DIRECT_IO` 16.
     #[must_use]
     pub fn flags(&self) -> u32 {
-        u32::from_le_bytes(self.bytes[48..52].try_into().expect("four bytes"))
+        u32::from_le_bytes(self.bytes[crate::measured::DEV_FLAGS..crate::measured::DEV_FLAGS + 4].try_into().expect("four bytes"))
     }
 
     /// `DeviceExtension`, where a driver keeps its own per-device state -- here, the mounted

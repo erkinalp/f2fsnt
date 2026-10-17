@@ -67,6 +67,17 @@ pub mod info;
 pub mod irp;
 pub mod path;
 pub mod perform;
+/// The measured NT structures, one module per architecture.
+///
+/// `#[path]` rather than a `#[cfg]` inside one file, so each architecture's numbers live together
+/// and a diff of one cannot be mistaken for the other's.
+#[cfg(target_pointer_width = "64")]
+#[path = "measured_x64.rs"]
+pub mod measured;
+#[cfg(target_pointer_width = "32")]
+#[path = "measured_i386.rs"]
+pub mod measured;
+
 pub mod pool;
 pub mod query;
 pub mod serve;

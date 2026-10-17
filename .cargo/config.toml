@@ -9,23 +9,31 @@
 # package; `-gnullvm`'s default linker is a `clang` wrapper that is not present, and the msvc target
 # needs `link.exe`.  `-nostdlib` is the part that matters for a driver: without it mingw would link
 # its C runtime into the image, and a kernel-mode image must not carry one.
+# The link arguments are the same for both Windows targets and the import library is *not*: an
+# import library names its thunks for one machine, and the two are separate `.a` files, so each
+# target gets its own list.  A single `[target.'cfg(windows)']` block cannot serve both, because
+# cargo does not merge `cfg` rustflags with a triple's -- and putting the library on `RUSTFLAGS`
+# instead applies it to *every* crate, including `core`, which rustc answered with a segfault.
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
 rustflags = [
-  # `--as-needed` makes every library *after* it conditional on satisfying a symbol that is still
-  # undefined.  With `-Z build-std` there is nothing left for the user-mode import libraries to
-  # satisfy, so they drop out of the import table -- the difference between an image the loader
-  # accepts and one it refuses, since a boot-start driver cannot import a user-mode DLL.  The flag
-  # stays because it is the reason they drop, and because duplicate detection is left *on*: the
-  # earlier `--allow-multiple-definition` workaround is gone with the reason for it.
   "-C", "link-arg=-Wl,--as-needed",
   "-C", "link-arg=-nostdlib",
   "-C", "link-arg=-Wl,--entry,DriverEntry",
   "-C", "link-arg=-Wl,--subsystem,native",
   "-C", "link-arg=-Wl,--disable-dynamicbase",
-  # The kernel imports: a driver is linked against an import library for `ntoskrnl.exe` rather
-  # than against a library of stubs, so the image's import table names the kernel and the loader
-  # resolves each function from the module that is already loaded.
-  "-C", "link-arg=-L.cargo/importlibs",
+  "-C", "link-arg=-L.cargo/importlibs-x86_64",
+  "-C", "link-arg=-lntoskrnl",
+]
+
+[target.i686-pc-windows-gnu]
+linker = "i686-w64-mingw32-gcc"
+rustflags = [
+  "-C", "link-arg=-Wl,--as-needed",
+  "-C", "link-arg=-nostdlib",
+  "-C", "link-arg=-Wl,--entry,DriverEntry@8",
+  "-C", "link-arg=-Wl,--subsystem,native",
+  "-C", "link-arg=-Wl,--disable-dynamicbase",
+  "-C", "link-arg=-L.cargo/importlibs-i686",
   "-C", "link-arg=-lntoskrnl",
 ]
