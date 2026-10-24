@@ -890,3 +890,30 @@ driver mounts one volume, where several volumes would need one per device extens
 
 The image is the evidence that it is wired: the x86-64 import table grew from twelve kernel imports to
 thirteen, and the new one is `KeSetEvent`.
+
+### The i386 build only links at `-O3`, and that is where the missing import comes from
+
+Two measurements, both from building the real crate:
+
+* at `-C opt-level=0` the object **does** reference `_IoCompleteRequest@8`;
+* at `-O3` it does not, and the image imports eleven kernel functions instead of twelve;
+* at `-O1` and `-O2` the build **fails at the link**, and the failing link line is the interesting
+  part: it carries `-lgcc_eh`, `-lmsvcrt`, `-lmingwex`, `-lmingw32`, `-luser32` and `-lkernel32`
+  before `-Wl,--as-needed`.  rustc puts a target's late link arguments **ahead of** a crate's
+  `link-arg`s, so `--as-needed` arrives too late to drop them, and `-O3` is the only level where
+  nothing in the graph reaches into them.
+
+So the three observations are one phenomenon: the CRT libraries are in the link at `-O1` and `-O2`
+because something references them, and at `-O3` they are either dropped or their references are
+resolved without a surviving import -- and the symbol that *should* be an import, `IoCompleteRequest`,
+is not.  `--as-needed` cannot be moved earlier from a `link-arg`, which is why the flag did not help.
+
+That leaves two honest options and no third.  Either the i386 image is built at `-O3` and shipped
+without a completion path -- which is not an option -- or the CRT libraries are kept out of the link
+by construction, which is what `-Z build-std` was supposed to do and does at `-O3` only.  The next
+probe is the one that separates those: `-Wl,--trace-symbol=__register_frame_info` on the `-O1` link,
+which names whatever keeps pulling `libgcc_eh` in at that level but not at `-O3`.
+
+This is written down because the failure mode is misleading: an i386 image *does* build, *does* pass
+the image check, and would hang every request rather than fail loudly -- which is exactly the shape of
+defect the driver-side image check was added to prevent, and it was not enough.
