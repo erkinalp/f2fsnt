@@ -315,6 +315,54 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     }
 }
 
+/// Serves `IRP_MJ_CLEANUP`: the handle is closing, and this is the last chance to act on it.
+///
+/// It has **nothing to do here**, and that is a consequence of two choices made earlier rather than an
+/// omission.  `FileDispositionInformation` deletes *immediately* -- NT's "delete on close" is satisfied
+/// the moment the name goes, because the open handle holds the inode rather than the dentry -- so no
+/// deletion is pending at cleanup.  And share access is not tracked, so there is nothing to release.
+/// Both are recorded in `docs/nt-integration.md` as the things a share-aware create would change; when
+/// either exists, this is the handler that would grow.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn cleanup(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, _stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+    // SAFETY: completing is the last thing a handler does with its IRP.
+    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    ffi::STATUS_SUCCESS
+}
+
+/// Serves `IRP_MJ_FLUSH_BUFFERS`: make what has been written durable.
+///
+/// The filesystem caches nothing -- every operation commits before returning -- but the *device* may,
+/// so this goes down to it rather than answering from the filesystem's own (empty) buffers.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn flush_buffers(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, _stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    match crate::perform::flush(volume) {
+        Ok(()) => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
+}
+
 /// Serves `IRP_MJ_SET_INFORMATION`.
 ///
 /// Two classes are served.  `FileEndOfFileInformation` is the core's `truncate` when it shrinks, and a
@@ -772,12 +820,14 @@ pub unsafe extern "system" fn DriverEntry(
         *slot = Some(stub);
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 9] = [
+    let implemented: [(u8, IrpHandler); 11] = [
         (majors::IRP_MJ_CREATE, create),
         (majors::IRP_MJ_CLOSE, close),
         (majors::IRP_MJ_READ, read),
         (majors::IRP_MJ_WRITE, write),
         (majors::IRP_MJ_SET_INFORMATION, set_information),
+        (majors::IRP_MJ_CLEANUP, cleanup),
+        (majors::IRP_MJ_FLUSH_BUFFERS, flush_buffers),
         (majors::IRP_MJ_QUERY_INFORMATION, query_information),
         (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
         (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),

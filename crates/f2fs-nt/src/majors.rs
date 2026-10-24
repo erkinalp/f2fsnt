@@ -14,18 +14,24 @@ pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 /// The majors `dispatch.rs` installs handlers for.  This is the code's side of the
 /// correspondence that `nothing_claims_to_be_implemented_that_is_not` checks against the table's
 /// documented states, so neither can drift ahead of the other.
-pub const INSTALLED_MAJORS: [u8; 9] = [
+pub const INSTALLED_MAJORS: [u8; 11] = [
     IRP_MJ_CREATE,
     IRP_MJ_CLOSE,
     IRP_MJ_READ,
     IRP_MJ_WRITE,
     IRP_MJ_SET_INFORMATION,
+    IRP_MJ_CLEANUP,
+    IRP_MJ_FLUSH_BUFFERS,
     IRP_MJ_QUERY_INFORMATION,
     IRP_MJ_QUERY_VOLUME_INFORMATION,
     IRP_MJ_DIRECTORY_CONTROL,
     IRP_MJ_FILE_SYSTEM_CONTROL,
 ];
 
+/// `IRP_MJ_CLEANUP`: the handle is closing.
+pub const IRP_MJ_CLEANUP: u8 = 0x12;
+/// `IRP_MJ_FLUSH_BUFFERS`: make what has been written durable.
+pub const IRP_MJ_FLUSH_BUFFERS: u8 = 0x09;
 /// `IRP_MJ_SET_INFORMATION`: truncate and delete, from `Parameters.SetFile`.
 pub const IRP_MJ_SET_INFORMATION: u8 = 0x06;
 /// `IRP_MJ_WRITE`: a write, at the byte offset in `Parameters.Write.ByteOffset`.
@@ -96,8 +102,8 @@ pub const MAJORS: &[Major] = &[
         why: "answers from the generated class dispatch and the tested query protocol, using the file context IRP_MJ_CREATE fills in" },
     Major { code: 0x06, name: "IRP_MJ_SET_INFORMATION", state: Dispatch::Implemented,
         why: "serves FileEndOfFileInformation and FileDispositionInformation; a rename is refused because FILE_RENAME_INFORMATION is not declared in the headers this project measures against" },
-    Major { code: 0x09, name: "IRP_MJ_FLUSH_BUFFERS", state: Dispatch::Scaffold,
-        why: "flush; a no-op until writes exist, but must not be missing" },
+    Major { code: 0x09, name: "IRP_MJ_FLUSH_BUFFERS", state: Dispatch::Implemented,
+        why: "flushes the volume's device, because the filesystem caches nothing but the device may -- a flush that stopped at the filesystem would be a durability claim it cannot make" },
     Major { code: 0x0a, name: "IRP_MJ_QUERY_VOLUME_INFORMATION", state: Dispatch::Implemented,
         why: "answers from the volume-information layer, using the device extension IRP_MN_MOUNT_VOLUME fills" },
     Major { code: 0x0c, name: "IRP_MJ_DIRECTORY_CONTROL", state: Dispatch::Implemented,
@@ -110,8 +116,8 @@ pub const MAJORS: &[Major] = &[
         why: "flush and checkpoint so the volume is cleanly unmounted" },
     Major { code: 0x11, name: "IRP_MJ_LOCK_CONTROL", state: Dispatch::Scaffold,
         why: "FsRtlProcessFileLock; NT byte-range locks" },
-    Major { code: 0x12, name: "IRP_MJ_CLEANUP", state: Dispatch::Scaffold,
-        why: "release per-handle state; delete-on-close happens here" },
+    Major { code: 0x12, name: "IRP_MJ_CLEANUP", state: Dispatch::Implemented,
+        why: "completes without doing anything, and the why matters: a delete is immediate, so nothing is pending, and share access is not tracked, so nothing is released" },
     Major { code: 0x14, name: "IRP_MJ_QUERY_SECURITY", state: Dispatch::Scaffold,
         why: "synthesise a DACL from i_mode, i_uid and i_gid" },
     Major { code: 0x15, name: "IRP_MJ_SET_SECURITY", state: Dispatch::Scaffold,
@@ -208,8 +214,8 @@ mod tests {
         }
         assert_eq!(
             MAJORS.iter().filter(|m| m.state == Dispatch::Implemented).count(),
-            8,
-            "create, close, read, write, set-information, the two query majors and directory control"
+            10,
+            "everything that reaches the volume: create, close, read, write, set-information, cleanup, flush, the two query majors and directory control"
         );
         // The policy that *is* implemented lives in f2fs-core and is tested
         // there against real images: volume probing, attributes and volume flags.
@@ -232,7 +238,7 @@ mod tests {
     fn the_states_match_what_the_driver_installs() {
         let count = |state: Dispatch| MAJORS.iter().filter(|m| m.state == state).count();
         assert_eq!(count(Dispatch::Delegating), 1, "file-system control");
-        assert_eq!(count(Dispatch::Implemented), 8, "and read, write, set-information and close");
+        assert_eq!(count(Dispatch::Implemented), 10, "and read, write, set-information, cleanup, flush and close");
         assert_eq!(count(Dispatch::Delegated), 0, "no major is delegated to the I/O manager");
         // The states partition the table, so a new entry cannot be added without landing in one.
         assert_eq!(
@@ -249,6 +255,8 @@ mod tests {
             IRP_MJ_READ,
             IRP_MJ_WRITE,
             IRP_MJ_SET_INFORMATION,
+            IRP_MJ_CLEANUP,
+            IRP_MJ_FLUSH_BUFFERS,
             IRP_MJ_QUERY_INFORMATION,
             IRP_MJ_QUERY_VOLUME_INFORMATION,
         ] {

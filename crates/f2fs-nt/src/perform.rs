@@ -427,6 +427,29 @@ pub fn remove(
     Ok(())
 }
 
+/// Flushes the volume's device.
+///
+/// This is `IRP_MJ_FLUSH_BUFFERS`, and it is a *real* flush even though this driver caches nothing:
+/// every operation mounts afresh and commits before returning, so there is no dirty state above the
+/// device -- but the device itself may hold its own write cache, and a flush that stops at the
+/// filesystem would be a durability claim the filesystem cannot make.  So it goes down to
+/// `BlockDevice::flush`, which `IrpBlockDevice` answers with `IRP_MJ_FLUSH_BUFFERS` to the disk.
+///
+/// # Errors
+/// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, and the mapped status of a device that fails.
+pub fn flush(volume: &VolumeContext) -> core::result::Result<(), i32> {
+    let _held = crate::gate::enter();
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    // `BlockDevice::flush` reports `IoError`, and the crate's error type wraps it -- so it goes
+    // through the same tested NTSTATUS mapping as every other device failure rather than getting a
+    // status invented for this one call.
+    Mount::device_of(mount)
+        .flush()
+        .map_err(|error| map_error(f2fs_core::Error::Io(error)))
+}
+
 /// What a create did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
@@ -1039,6 +1062,15 @@ mod tests {
             Err(status::STATUS_OBJECT_NAME_NOT_FOUND),
             "the inode the name referred to is gone"
         );
+    }
+
+    /// A flush reaches the device, and refuses without a mount.
+    #[test]
+    fn flushing_reaches_the_volume() {
+        let volume = volume();
+        flush(&volume).expect("flush a mounted volume");
+        let bare = VolumeContext::default();
+        assert_eq!(flush(&bare), Err(status::STATUS_NOT_IMPLEMENTED));
     }
 
 }
