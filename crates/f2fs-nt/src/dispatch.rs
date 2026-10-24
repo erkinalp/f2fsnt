@@ -301,6 +301,53 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     }
 }
 
+/// Serves `IRP_MJ_WRITE`.
+///
+/// `Parameters.Write` is measured **identical** to `Parameters.Read` -- 8/16/24 on x86-64 and 4/8/12
+/// on i386 for `Length`/`Key`/`ByteOffset` -- so the accessors the read path uses read this one too.
+/// That is a measurement by `tools/nt-offsets`, not an assumption about the DDK.
+///
+/// The volume device is buffered like every other request on it, so the caller's bytes arrive in
+/// `AssociatedIrp.SystemBuffer`.  Completion reports the byte count; unlike a read there is no
+/// end-of-file status, because a write always writes the bytes it was given.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a write request.
+unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    // `Parameters.Write` and `Parameters.Read` share their layout, measured, so these are the read
+    // path's accessors.
+    let length = stack.read_length() as usize;
+    let offset = stack.read_offset();
+    let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    if length == 0 {
+        irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+        // SAFETY: completing is the last thing a handler does with its IRP.
+        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+        return ffi::STATUS_SUCCESS;
+    }
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    match crate::perform::write(volume, context.ino, offset, buffer) {
+        Ok(written) => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, written);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
+}
+
 /// Serves `IRP_MJ_CLOSE`: the handle is finished, so its context is freed.
 ///
 /// `IRP_MJ_CREATE` allocates a `FileContext` per open handle and gives it to the I/O manager through
@@ -645,10 +692,11 @@ pub unsafe extern "system" fn DriverEntry(
         *slot = Some(stub);
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 7] = [
+    let implemented: [(u8, IrpHandler); 8] = [
         (majors::IRP_MJ_CREATE, create),
         (majors::IRP_MJ_CLOSE, close),
         (majors::IRP_MJ_READ, read),
+        (majors::IRP_MJ_WRITE, write),
         (majors::IRP_MJ_QUERY_INFORMATION, query_information),
         (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
         (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),

@@ -314,6 +314,45 @@ pub fn read(
     fs.read(&inode, offset, buffer).map_err(map_error)
 }
 
+/// Writes into a file at the byte offset a request carries.
+///
+/// `Parameters.Write` and `Parameters.Read` are the **same shape** -- `Length`, `Key`, `ByteOffset` --
+/// and `tools/nt-offsets` measures both, so the accessors the read path uses read this one too; that
+/// is a measurement rather than an assumption about the DDK.
+///
+/// The commit is part of the write.  A write that is not committed lives in the writer's buffers and
+/// would be invisible to the next mount -- and the driver mounts afresh per operation, deliberately,
+/// so an uncommitted write would simply vanish.  Every write therefore ends in `Writer::commit`, and
+/// the price is a checkpoint per write until there is a caching layer above this one.
+///
+/// # Errors
+/// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, and the mapped status of whatever the write
+/// path refuses -- a directory, or a position past what this driver's write path reaches.
+pub fn write(
+    volume: &VolumeContext,
+    ino: u32,
+    offset: u64,
+    buffer: &[u8],
+) -> core::result::Result<usize, i32> {
+    // Serialised against every other request on this volume, like the read path.
+    let _held = crate::gate::enter();
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    // A directory is refused here, as the read path refuses it, rather than left to the core's
+    // "unsupported": both handlers should agree on what a directory is not.
+    {
+        let fs = mount.open()?;
+        if fs.inode(ino).map_err(map_error)?.is_dir() {
+            return Err(status::STATUS_INVALID_DEVICE_REQUEST);
+        }
+    }
+    let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+    let written = writer.write_at(ino, offset, buffer).map_err(map_error)?;
+    writer.commit().map_err(map_error)?;
+    Ok(written)
+}
+
 /// What a create did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
@@ -826,6 +865,53 @@ mod tests {
     fn reading_without_a_mount_refuses() {
         let bare = VolumeContext::default();
         assert_eq!(read(&bare, 1, 0, &mut [0u8; 4]), Err(status::STATUS_NOT_IMPLEMENTED));
+    }
+
+    /// A write round-trips through the read path, extends a file, and leaves a hole where one is
+    /// asked for -- the three cases a caller distinguishes.
+    #[test]
+    fn writing_a_file_round_trips_and_extends() {
+        let volume = volume();
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+        let outcome = create(&volume, "/w.bin", action, step, 0).expect("create");
+
+        // A write into the empty file.
+        assert_eq!(write(&volume, outcome.ino, 0, b"hello").expect("write"), 5);
+        // An extending write, past the end, which leaves a hole between.
+        assert_eq!(
+            write(&volume, outcome.ino, 5 + 4096, b"tail").expect("extend"),
+            4
+        );
+
+        let mut buf = [0u8; 5];
+        assert_eq!(read(&volume, outcome.ino, 0, &mut buf).expect("read"), 5);
+        assert_eq!(&buf, b"hello");
+        let mut tail = [0u8; 4];
+        assert_eq!(read(&volume, outcome.ino, 5 + 4096, &mut tail).expect("read tail"), 4);
+        assert_eq!(&tail, b"tail");
+        // The hole reads as zeros rather than failing.  It lies between the five bytes written at
+        // offset 0 and the four written at 4101, so it is read *where it is* -- reading at 4096
+        // runs into the tail, which is what a first version of this test did.
+        let mut gap = [0xFFu8; 16];
+        read(&volume, outcome.ino, 100, &mut gap).expect("read hole");
+        assert!(gap.iter().all(|b| *b == 0), "the hole reads as zeros: {gap:?}");
+    }
+
+    /// The two refusals: a directory, and a volume with no mount.
+    #[test]
+    fn writing_refuses_what_it_cannot_write() {
+        let volume = volume();
+        assert_eq!(
+            write(&volume, 3, 0, b"x"),
+            Err(status::STATUS_INVALID_DEVICE_REQUEST),
+            "a directory is not a byte stream"
+        );
+        let bare = VolumeContext::default();
+        assert_eq!(
+            write(&bare, 1, 0, b"x"),
+            Err(status::STATUS_NOT_IMPLEMENTED),
+            "no mount, no write"
+        );
     }
 
 }

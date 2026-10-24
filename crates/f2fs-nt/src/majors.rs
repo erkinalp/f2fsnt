@@ -14,16 +14,19 @@ pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 /// The majors `dispatch.rs` installs handlers for.  This is the code's side of the
 /// correspondence that `nothing_claims_to_be_implemented_that_is_not` checks against the table's
 /// documented states, so neither can drift ahead of the other.
-pub const INSTALLED_MAJORS: [u8; 7] = [
+pub const INSTALLED_MAJORS: [u8; 8] = [
     IRP_MJ_CREATE,
     IRP_MJ_CLOSE,
     IRP_MJ_READ,
+    IRP_MJ_WRITE,
     IRP_MJ_QUERY_INFORMATION,
     IRP_MJ_QUERY_VOLUME_INFORMATION,
     IRP_MJ_DIRECTORY_CONTROL,
     IRP_MJ_FILE_SYSTEM_CONTROL,
 ];
 
+/// `IRP_MJ_WRITE`: a write, at the byte offset in `Parameters.Write.ByteOffset`.
+pub const IRP_MJ_WRITE: u8 = 0x04;
 /// `IRP_MJ_CLOSE`: the last request for a file object, and where its context is freed.
 pub const IRP_MJ_CLOSE: u8 = 0x02;
 /// `IRP_MJ_READ`: a read, at the byte offset in `Parameters.Read.ByteOffset`.
@@ -84,8 +87,8 @@ pub const MAJORS: &[Major] = &[
         why: "frees the FileContext that IRP_MJ_CREATE allocated and clears the pointer from FsContext.  Without it the driver leaks a context per file opened" },
     Major { code: 0x03, name: "IRP_MJ_READ", state: Dispatch::Implemented,
         why: "reads through the tested read path, with the volume device buffered so a caller's buffer arrives in SystemBuffer; a read at the end of the file completes with STATUS_END_OF_FILE, which is how a caller tells an exhausted file from a failure" },
-    Major { code: 0x04, name: "IRP_MJ_WRITE", state: Dispatch::Scaffold,
-        why: "needs the mutation write path, which does not exist yet" },
+    Major { code: 0x04, name: "IRP_MJ_WRITE", state: Dispatch::Implemented,
+        why: "writes through the tested write path, which commits so the bytes survive to the next mount.  `Parameters.Write` is measured identical to `Parameters.Read`, and a directory is refused the way the read path refuses it" },
     Major { code: 0x05, name: "IRP_MJ_QUERY_INFORMATION", state: Dispatch::Implemented,
         why: "answers from the generated class dispatch and the tested query protocol, using the file context IRP_MJ_CREATE fills in" },
     Major { code: 0x06, name: "IRP_MJ_SET_INFORMATION", state: Dispatch::Scaffold,
@@ -202,8 +205,8 @@ mod tests {
         }
         assert_eq!(
             MAJORS.iter().filter(|m| m.state == Dispatch::Implemented).count(),
-            6,
-            "create, close, read, the two query majors and directory control"
+            7,
+            "create, close, read, write, the two query majors and directory control"
         );
         // The policy that *is* implemented lives in f2fs-core and is tested
         // there against real images: volume probing, attributes and volume flags.
@@ -226,7 +229,7 @@ mod tests {
     fn the_states_match_what_the_driver_installs() {
         let count = |state: Dispatch| MAJORS.iter().filter(|m| m.state == state).count();
         assert_eq!(count(Dispatch::Delegating), 1, "file-system control");
-        assert_eq!(count(Dispatch::Implemented), 6, "and read and close");
+        assert_eq!(count(Dispatch::Implemented), 7, "and read, write and close");
         assert_eq!(count(Dispatch::Delegated), 0, "no major is delegated to the I/O manager");
         // The states partition the table, so a new entry cannot be added without landing in one.
         assert_eq!(
@@ -241,6 +244,7 @@ mod tests {
             IRP_MJ_CREATE,
             IRP_MJ_CLOSE,
             IRP_MJ_READ,
+            IRP_MJ_WRITE,
             IRP_MJ_QUERY_INFORMATION,
             IRP_MJ_QUERY_VOLUME_INFORMATION,
         ] {

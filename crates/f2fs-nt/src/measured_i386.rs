@@ -169,6 +169,15 @@ pub const VPB_SERIAL: usize = 16;
 /// Measured: `vpb_size`.
 pub const VPB_SIZE: usize = 88;
 
+/// Measured: `write_key`.
+pub const WRITE_KEY: usize = 8;
+
+/// Measured: `write_length`.
+pub const WRITE_LENGTH: usize = 4;
+
+/// Measured: `write_offset`.
+pub const WRITE_OFFSET: usize = 12;
+
 /// Measured by position: `Length` is the first member, and a zero-valued label is elided by
 /// the compiler.  `MAXIMUM_LENGTH` at 2 in both architectures confirms it.
 pub const US_LENGTH: usize = 0;
