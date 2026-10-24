@@ -2816,3 +2816,86 @@ fn the_volume_facts_come_from_the_reference_superblock() {
     assert_eq!(served.information, want);
     assert!(short.iter().all(|b| *b == 0xAA));
 }
+
+/// A file written **after** creation -- patched, extended past its end so a hole is left, and read
+/// back through a fresh mount -- is still a volume the reference tools accept.
+///
+/// This is the claim the write path exists to make.  The internal tests check that bytes come back;
+/// this one checks that `fsck.f2fs` recomputes the same accounting: the SIT bit and its segment
+/// count, the checkpoint's `valid_block_count`, and the SSA entry that says which inode owns the
+/// block -- all of which move when a block is written out of place.
+#[test]
+fn fsck_f2fs_accepts_a_file_written_after_creation() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-written.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(256 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // Block-backed from the start, so the writes land on addresses rather than inline bytes.
+    let content: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let ino = {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        let ino = w.create_file(3, b"written.bin", &content).expect("create");
+        w.commit().expect("commit");
+        ino
+    };
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        w.write_at(ino, 100, b"PATCHED").expect("patch in place");
+        w.write_at(ino, 5000 + 8192, b"TAIL").expect("extend past the end");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    let total = 5000 + 8192 + 4;
+    {
+        let fs = f2fs_core::F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        let mut all = vec![0u8; total];
+        let n = fs.read(&inode, 0, &mut all).expect("read back");
+        assert_eq!(n, total, "the read reaches the tail the write appended");
+        assert_eq!(&all[100..107], b"PATCHED");
+        assert_eq!(&all[7..100], &content[7..100], "around the patch");
+        assert_eq!(&all[107..5000], &content[107..5000], "and the rest of the original");
+        assert!(all[5000..total - 4].iter().all(|b| *b == 0), "the hole reads as zeros");
+        assert_eq!(&all[total - 4..], b"TAIL");
+    }
+
+    let fsck = std::process::Command::new("fsck.f2fs")
+        .arg("-f")
+        .arg(&image)
+        .output()
+        .expect("run fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+    // `fsck.f2fs -f` prints "Info: Force to fix corruption" as its flag banner whatever the volume
+    // looks like, so a substring search for "corrupt" matched harmless text and this test failed
+    // against a volume the tools had just accepted.  What fsck actually *reports* is `[ASSERT]`
+    // (something it dislikes) and `[FIX]` (something it corrected) -- the first version of this
+    // assertion passed while the accounting was wrong, and these are the lines that caught it.
+    assert!(
+        !text.contains("[ASSERT]") && !text.contains("[FIX]"),
+        "fsck.f2fs had to correct a volume written after creation:\n{text}"
+    );
+    assert!(text.contains("[Ok..]"), "fsck never reached its verdict:\n{text}");
+
+    let dump = std::process::Command::new("dump.f2fs")
+        .arg("-d")
+        .arg("1")
+        .arg(&image)
+        .output()
+        .expect("run dump.f2fs");
+    assert!(
+        dump.status.success(),
+        "dump.f2fs: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+}

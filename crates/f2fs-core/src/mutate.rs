@@ -1035,9 +1035,147 @@ impl<'d> Writer<'d> {
             inode.i.i_addr[i as usize] = NULL_ADDR;
         }
         inode.i.i_size = new_size;
-        // Its own node block plus its data blocks.
-        inode.i.i_blocks = new_blocks + 1;
+        // Its own node block plus the data blocks that still name one.  This was `new_blocks + 1`,
+        // which was right only while a file could not have holes; the write path makes them.
+        inode.i.i_blocks = Self::allocated_blocks(&inode.i, direct);
         self.rewrite_inode(ino, &inode.i)
+    }
+
+    /// How many blocks the inode accounts for: its own node block, plus one per data address that
+    /// actually names a block.
+    ///
+    /// **Not `size.div_ceil(BLK_SIZE)`.**  A file can have holes -- a write past the end leaves the
+    /// skipped blocks absent -- and `fsck.f2fs` recomputes this count from the tree, so a size-derived
+    /// number is wrong exactly when the file is sparse.  It said so:
+    /// `has i_blocks: 00000005, but has 4 blocks`, for a 13196-byte file with three data blocks.
+    fn allocated_blocks(inode: &F2fsInode, direct: u64) -> u64 {
+        let mut blocks = 1; // its own node block
+        for i in 0..direct as usize {
+            let addr = inode.i_addr[i];
+            if addr != NULL_ADDR && addr != 0 {
+                blocks += 1;
+            }
+        }
+        blocks
+    }
+
+    /// Writes into an existing file, at a byte offset, and returns how many bytes were written.
+    ///
+    /// Three things make this different from `create_file`, and each of them is a place a filesystem
+    /// gets it wrong:
+    ///
+    /// * **it is log-structured, so nothing is overwritten.**  A touched block gets a *fresh* block,
+    ///   the pointer moves, and the old block is released afterwards.  That is why a partial write
+    ///   reads the old block, patches it and writes the result somewhere else;
+    /// * **an extending write has to zero the inline tail.**  `truncate` leaves the bytes past the
+    ///   end alone and says so, with the reason: extension was refused there, so nothing could expose
+    ///   them.  This is the path that refuses no longer, so this is where the tail is cleared;
+    /// * **a write past the end leaves a hole, not zeros on disk.**  Blocks between the old end and
+    ///   the write are simply absent (`NULL_ADDR`), which is F2FS's sparse file and which a reader
+    ///   already reports as zeros.
+    ///
+    /// The SSA entry names the **inode** as the holder of each pointer, with the index of the address
+    /// inside it -- the same attribution `create_block_file` makes, and the thing `fsck.f2fs`
+    /// recomputes when it checks that every live block belongs to somebody.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for a directory, for growing an inline file past its inline capacity
+    /// (conversion to block-backed storage is a separate step), and for a write past the inode's own
+    /// addresses (the direct-node path, likewise); plus I/O and corruption errors.
+    pub fn write_at(&mut self, ino: u32, offset: u64, data: &[u8]) -> Result<usize> {
+        let mut inode = self.read_inode(ino)?;
+        if inode.is_dir() {
+            return Err(Error::unsupported("writing to a directory"));
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(Error::OutOfRange)?;
+        let old_size = inode.size();
+
+        // ---- an inline file: the content is bytes inside the node body --------------------
+        if inode.i.has_inline_data() {
+            let cap = inode.layout.max_inline_data();
+            let end_at = usize::try_from(end).unwrap_or(usize::MAX);
+            if end_at > cap {
+                return Err(Error::unsupported(
+                    "growing an inline file past its inline capacity: converting it to \
+                     block-backed storage is not written yet",
+                ));
+            }
+            let base = inode.layout.inline_data_offset();
+            let mut body = inode.node.bytes.clone();
+            if base + end_at > body.len() {
+                return Err(Error::Corrupt(FsError::CorruptedInode));
+            }
+            let at = usize::try_from(offset).unwrap_or(usize::MAX);
+            body[base + at..base + end_at].copy_from_slice(data);
+            // The tail, when this write extends the file.  `truncate` left it alone on purpose and
+            // named this path as the one that must clear it; see its comment.
+            if end > old_size {
+                body[base + end_at..base + cap].fill(0);
+            }
+            let mut updated = F2fsInode::read(&body);
+            updated.i_size = end.max(old_size);
+            // An inline file with content sets `F2FS_DATA_EXIST`; a reader treats its absence as
+            // "allocated but empty".
+            updated.i_flags |= u32::from(crate::layout::DATA_EXIST);
+            updated.i_mtime = CREATE_TIMESTAMP;
+            self.rewrite_inode(ino, &updated)?;
+            return Ok(data.len());
+        }
+
+        // ---- a block-backed file ---------------------------------------------------------
+        let direct = u64::from(InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode());
+        let first = offset / BLK_SIZE as u64;
+        let last = (end - 1) / BLK_SIZE as u64;
+        if last >= direct {
+            return Err(Error::unsupported(
+                "writing past the inode's own addresses: that block's pointer lives in a direct \
+                 node, which has to be rewritten and carry a new version",
+            ));
+        }
+        let mut released = Vec::new();
+        for n in first..=last {
+            let old = inode.i.i_addr[n as usize];
+            let mut block = if old != NULL_ADDR && old != 0 {
+                let mut existing = alloc::vec![0u8; BLK_SIZE];
+                self.dev
+                    .read_block(u64::from(old), &mut existing)
+                    .map_err(Error::Io)?;
+                existing
+            } else {
+                alloc::vec![0u8; BLK_SIZE]
+            };
+            let block_start = n * BLK_SIZE as u64;
+            let from = offset.max(block_start);
+            let to = end.min(block_start + BLK_SIZE as u64);
+            let at = usize::try_from(from - block_start).unwrap_or(0);
+            let src = &data[(from - offset) as usize..(to - offset) as usize];
+            block[at..at + src.len()].copy_from_slice(src);
+
+            let (addr, blkoff) = self.alloc_data_block()?;
+            self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)?;
+            let segno = self.geo.segno_of(addr);
+            self.mark_sit_live(segno, usize::from(blkoff))?;
+            self.write_ssa_entry(segno, usize::from(blkoff), ino, n as u16, SUM_TYPE_DATA)?;
+            inode.i.i_addr[n as usize] = addr;
+            if old != NULL_ADDR && old != 0 {
+                released.push(old);
+            }
+        }
+        // Released *after* the pointer moved: a crash in between leaks a block rather than losing
+        // one, and there is no journal here to make the pair atomic.
+        for old in released {
+            self.free_block(old)?;
+        }
+        inode.i.i_size = end.max(old_size);
+        inode.i.i_blocks = Self::allocated_blocks(&inode.i, direct);
+        inode.i.i_mtime = CREATE_TIMESTAMP;
+        self.rewrite_inode(ino, &inode.i)?;
+        Ok(data.len())
     }
 
     /// Removes a name from a directory and releases what it referred to.
@@ -3720,6 +3858,121 @@ mod tests {
         assert_eq!(inode.i.i_xattr_nid, 0, "and need no node for it");
         let stream = fs.xattr_stream(&inode).unwrap().expect("a stream");
         assert_eq!(stream.get(b"security.selinux").unwrap(), Some(&b"a:b:c"[..]));
+    }
+
+    fn fresh_volume() -> VecDevice {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).expect("format");
+        dev
+    }
+
+    /// A write into an inline file patches it in place, and the file reads back exactly.
+    #[test]
+    fn a_write_patches_an_inline_file() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"inline.txt", b"hello").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.write_at(ino, 2, b"LLO").unwrap();
+        w.commit().unwrap();
+
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert!(inode.i.has_inline_data(), "still inline");
+        let mut buf = [0u8; 8];
+        let n = fs.read(&inode, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"heLLO");
+    }
+
+    /// **The load-bearing case.**  `truncate` leaves the inline bytes past the new end alone on
+    /// purpose, saying a write path must clear them.  This truncates five bytes to two and writes
+    /// one byte back, which extends to three: the two stale bytes must be zero, not `ll`.
+    #[test]
+    fn extending_an_inline_file_clears_the_stale_tail() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"tail.txt", b"hello").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.truncate(ino, 2).unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.write_at(ino, 2, b"X").unwrap();
+        w.commit().unwrap();
+
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        assert_eq!(inode.size(), 3, "the write extends the file");
+        let base = inode.layout.inline_data_offset();
+        let cap = inode.layout.max_inline_data();
+        assert_eq!(&inode.node.bytes[base..base + 3], b"heX");
+        assert!(
+            inode.node.bytes[base + 3..base + cap].iter().all(|b| *b == 0),
+            "the bytes left by the truncation must be cleared, not exposed: {:?}",
+            &inode.node.bytes[base + 3..base + cap]
+        );
+    }
+
+    /// A partial-block write into a block-backed file is a read-modify-write: everything around the
+    /// patched bytes survives.
+    #[test]
+    fn a_partial_block_write_keeps_its_neighbours() {
+        let dev = fresh_volume();
+        let content: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"payload.bin", &content).unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.write_at(ino, 4097, b"ZZZZ").unwrap();
+        w.commit().unwrap();
+
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        let mut buf = vec![0u8; content.len()];
+        let n = fs.read(&inode, 0, &mut buf).unwrap();
+        assert_eq!(n, content.len());
+        assert_eq!(&buf[4093..4097], &content[4093..4097], "before the patch");
+        assert_eq!(&buf[4097..4101], b"ZZZZ", "the patch");
+        assert_eq!(&buf[4101..4105], &content[4101..4105], "after it");
+        assert!(buf[..4093] == content[..4093], "and everything before the block");
+    }
+
+    /// A write past the end leaves a hole: the blocks in between are absent, and a reader reports
+    /// them as zeros without any having been written.
+    #[test]
+    fn a_write_past_the_end_leaves_a_hole() {
+        let dev = fresh_volume();
+        // Block-backed, so that the write lands on addresses rather than inline bytes.
+        let content = vec![0x5Au8; 5000];
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"sparse.bin", &content).unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.write_at(ino, 5000 + 8192, b"end").unwrap();
+        w.commit().unwrap();
+
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        // The block at index 2 is the hole the write skipped over.
+        assert_eq!(
+            inode.i.i_addr[2], crate::layout::NULL_ADDR,
+            "the skipped block must have no address at all"
+        );
+        // The hole is block 2 -- the one *between* the old end and the write.  (Block 1 holds the
+        // file's real content up to 5000, so reading there would prove nothing.)
+        let mut buf = vec![0u8; 8];
+        let n = fs.read(&inode, 8192, &mut buf).unwrap();
+        assert_eq!(n, 8);
+        assert!(buf.iter().all(|b| *b == 0), "a hole reads as zeros: {buf:?}");
+        let mut tail = vec![0u8; 3];
+        fs.read(&inode, 5000 + 8192, &mut tail).unwrap();
+        assert_eq!(&tail, b"end");
     }
 
 }
