@@ -95,7 +95,6 @@ unsafe extern "system" {
         Alertable: bool,
         Timeout: *const LargeInteger,
     ) -> NTSTATUS;
-    pub fn KeGetCurrentIrql() -> u8;
     pub fn IoCompleteRequest(Irp: PVOID, PriorityBoost: i8);
     /// The prototype is `wdm.h`'s, read rather than recalled: driver object, extension size,
     /// optional name, device type, characteristics, exclusivity, and where the new device goes.
@@ -207,3 +206,36 @@ pub const IRP_MJ_WRITE: ULONG = 0x04;
 pub const IRP_MJ_FLUSH_BUFFERS: ULONG = 0x09;
 /// `STATUS_PENDING`.
 pub const STATUS_PENDING: NTSTATUS = 0x0000_0103;
+
+/// The current IRQL.
+///
+/// **Not an import.**  `KeGetCurrentIrql` is a `wdm.h` *macro* over the processor control region --
+/// `fs:[0x24]` on x86, `gs:[0x24]` on x86-64 -- and Windows happens to also export a function of that
+/// name while **ReactOS does not**.  Importing it made the i386 image unloadable against ReactOS with
+/// `MiResolveImageReferences failed ... missing API 'KeGetCurrentIrql'`, which is a property of the
+/// host, not of the driver, so the read is done here instead and the import disappears.
+///
+/// # Safety
+/// Reads the current processor's KPCR, which exists in kernel mode at any IRQL.  Callable from user
+/// mode it would fault, which is the same contract the exported function has.
+#[must_use]
+pub unsafe fn current_irql() -> u8 {
+    #[cfg(target_arch = "x86")]
+    {
+        let value: u32;
+        // SAFETY: see above -- the KPCR is mapped in kernel mode.
+        unsafe { core::arch::asm!("mov {0:e}, dword ptr fs:[0x24]", out(reg) value, options(nostack, readonly, preserves_flags)) };
+        (value & 0xff) as u8
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let value: u32;
+        // SAFETY: as above.
+        unsafe { core::arch::asm!("mov {0:e}, dword ptr gs:[0x24]", out(reg) value, options(nostack, readonly, preserves_flags)) };
+        (value & 0xff) as u8
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        compile_error!("the KPCR offset is architecture-specific")
+    }
+}

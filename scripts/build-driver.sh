@@ -39,7 +39,12 @@ else
     def=crates/f2fs-nt/ntoskrnl-x64.def; machine=i386:x86-64
 fi
 python3 scripts/make-ntoskrnl-def.py "$([ "$arch" = i686 ] && echo i386 || echo x86_64)" "$def"
-"$arch-w64-mingw32-dlltool" -m "$machine" -d "$def" -l "$importdir/libntoskrnl.a"
+# `-k` (--kill-at) is load-bearing: it strips the stdcall `@N` from the name the import table
+    # carries, while the symbol the linker resolves stays decorated.  Without it the image imports
+    # `ExAllocatePoolWithTag@12`, which nothing exports -- ntoskrnl exports the undecorated name --
+    # and the loader refuses the driver with `MiResolveImageReferences failed`, which on ReactOS reads
+    # "Missing driver 'ntoskrnl.exe', missing API 'ExAllocatePoolWithTag@12'".
+    "$arch-w64-mingw32-dlltool" -m "$machine" -k -d "$def" -l "$importdir/libntoskrnl.a"
 
 # The import library path comes from `.cargo/config.toml`, per target; putting it on `RUSTFLAGS`
 # here would apply it to every crate including `core`, which is not a link and does not want it.

@@ -72,7 +72,7 @@ impl IrpBlockDevice {
     ) -> core::result::Result<(), IoError> {
         // SAFETY: `KeGetCurrentIrql` reads a per-processor value; it has no preconditions and
         // is callable at any IRQL.
-        let irql = unsafe { ffi::KeGetCurrentIrql() };
+        let irql = unsafe { ffi::current_irql() };
         if irql != ffi::PASSIVE_LEVEL {
             // A wait above PASSIVE_LEVEL faults, so refuse instead.
             return Err(IoError::other(i64::from(

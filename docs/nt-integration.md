@@ -872,3 +872,42 @@ an *optimized i386* image, which was never the plan.  The general lesson stands 
 check verifies what an image *contains* and cannot know what the code *should have called* -- it caught
 this only because it was told to require a symbol.
 
+### The driver loads on ReactOS: two bugs the kernel found that nothing else could
+
+`f2fs.sys` now loads on ReactOS 0.4.16 and registers as a filesystem -- its own `DbgPrint` banner
+appears in the kernel log:
+
+```
+(ntoskrnl/mm/ARM3/sysldr.c:170) Loading: \SystemRoot\System32\drivers\f2fs.sys at AE887000 with ab pages
+f2fs.sys: registered as a filesystem; majors=17 handlers=11
+```
+
+Getting there took two fixes, and **neither was visible from this host**.
+
+**1. The import table carried stdcall-decorated names.**  `dlltool` was given a `.def` whose `EXPORTS`
+list held `ExAllocatePoolWithTag@12`, and without `--kill-at` the *import name* in the image is that
+same decorated string.  `ntoskrnl.exe` exports the **undecorated** name, so the loader answered:
+
+```
+MiResolveImageReferences failed with status 0xc0000262
+ Missing driver 'ntoskrnl.exe', missing API 'ExAllocatePoolWithTag@12'
+```
+
+The fix is the combination, and only that combination works: the `.def` keeps the **decorated** names,
+so `dlltool` produces decorated *symbols* (`_KeSetEvent@12`) which is what the crate references, and
+`dlltool -k` (`--kill-at`) strips the decoration from the **import name**, which is what the kernel
+exports.  Measured: decorated def **without** `-k` gives a decorated import name; an **undecorated**
+def gives an undecorated *symbol* and so fails to link; decorated def **with** `-k` gives both right.
+
+**2. `KeGetCurrentIrql` is not exported by ReactOS.**  It is a `wdm.h` *macro* over the KPCR --
+`fs:[0x24]` on x86, `gs:[0x24]` on x86-64 -- and Windows happens to also export a function of that name
+while ReactOS does not.  The image was unloadable for that alone.  It is now read inline, which removes
+an import rather than adding one, and drops the i386 image to twelve imports.
+
+Both were found only because the VM had a **kernel debug log on COM1** (`ReactOS (Emergency Management
+Services)` in the boot menu sets `/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200`): `sc start` reports only
+"Error 182, The operating system cannot run %1", and `NtLoadDriver` only `STATUS_DRIVER_UNABLE_TO_LOAD`
+(0xC000026C).  Neither names the missing API; the log does.
+
+What is *not* proved yet: the driver registers but has not been given a volume, so `IRP_MN_MOUNT_VOLUME`
+has not run and no file has been read through it. That is the next step.

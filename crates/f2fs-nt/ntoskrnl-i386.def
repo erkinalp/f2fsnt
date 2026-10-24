@@ -11,7 +11,6 @@ EXPORTS
     IoCreateDevice@28
     IoFreeIrp@4
     IoRegisterFileSystem@4
-    KeGetCurrentIrql@0
     KeInitializeEvent@12
     KeSetEvent@12
     KeWaitForSingleObject@20
