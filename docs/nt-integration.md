@@ -939,3 +939,29 @@ this host can see this**: the host is x86-64, where eight is correct.
 After those three, the failure changed from a panic to a **page fault inside the driver** with
 `IopMountVolume` still in the stack -- so the mount is genuinely being processed and something in the
 block-device path is wrong. That is where it stands.
+
+### The mount path overflows the kernel stack, and that is structural
+
+After the width fixes the mount got further and faulted with a **page fault whose innermost frame is
+`__alloca`**, called from `Superblock::read` inside `mount_volume`.  `__alloca` is what a function with a
+large frame calls to touch its stack pages, so a fault there is a **stack overflow**, not a bad pointer.
+
+Measured from the image itself (largest `sub $N,%esp` per function):
+
+| function | frame |
+| --- | --- |
+| `f2fs_core::mutate::max_inline_content` | 4080 |
+| `f2fs_core::mutate::Writer::create_file` | 4080 |
+| `f2fs_core::node::Node::inode` | 4072 |
+| `f2fs_core::vfs::probe_volume` | 3432 |
+
+An i386 kernel stack is **12 KB**, and `IopParseDevice -> ... -> IopMountVolume -> f2fs.sys` has already
+spent several kilobytes of it before the driver is entered.  The core was written for a host process
+with a megabyte of stack and holds `Superblock` and `F2fsCheckpoint` **by value**; the driver inherits
+those frames unchanged.
+
+This is a real architectural constraint of the target rather than a typo, and the fix has to be either
+those structures living behind a `Box` on the paths a dispatch handler reaches, or the heavy work moving
+off the dispatch stack.  **Nothing on this host can see it**: 4 KB frames are free in a user process, so
+every test passes and the driver faults on the first real mount.  It is recorded here as the next task
+rather than guessed at.
