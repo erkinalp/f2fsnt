@@ -216,6 +216,15 @@ pub fn max_inline_content(geo: &Geometry) -> usize {
         .map_or(0, |l| l.max_inline_data())
 }
 
+/// The part of a write that every block it touches shares: where it starts, where it ends, and the
+/// bytes.  Bundled because passing them separately to the per-block writer made eight arguments, and
+/// because an `end` that disagreed with `offset + data.len()` would be a silent truncation.
+struct BlockWrite<'a> {
+    offset: u64,
+    end: u64,
+    data: &'a [u8],
+}
+
 impl<'d> Writer<'d> {
     /// Opens a formatted volume for writing.
     ///
@@ -1172,6 +1181,7 @@ impl<'d> Writer<'d> {
         Ok(written)
     }
 
+
     /// Writes one data block out of place: read-modify-write into a **fresh** block, with the SSA
     /// entry naming whoever holds the pointer.
     ///
@@ -1181,13 +1191,12 @@ impl<'d> Writer<'d> {
     fn write_one_block(
         &mut self,
         block: u64,
-        offset: u64,
-        end: u64,
-        data: &[u8],
+        write: &BlockWrite<'_>,
         old: u32,
         holder: u32,
         ofs: u16,
     ) -> Result<u32> {
+        let BlockWrite { offset, end, data } = *write;
         let mut content = if old != NULL_ADDR && old != 0 {
             let mut existing = alloc::vec![0u8; BLK_SIZE];
             self.dev.read_block(u64::from(old), &mut existing).map_err(Error::Io)?;
@@ -1230,6 +1239,7 @@ impl<'d> Writer<'d> {
             return Ok(0);
         }
         let end = offset.checked_add(data.len() as u64).ok_or(Error::OutOfRange)?;
+        let write = BlockWrite { offset, end, data };
         let first = offset / BLK_SIZE as u64;
         let last = (end - 1) / BLK_SIZE as u64;
         let per = crate::layout::DEF_ADDRS_PER_BLOCK as u64;
@@ -1246,7 +1256,7 @@ impl<'d> Writer<'d> {
         for block in first..=direct_last {
             let i = block as usize;
             let old = inode.i_addr[i];
-            let addr = self.write_one_block(block, offset, end, data, old, ino, block as u16)?;
+            let addr = self.write_one_block(block, &write, old, ino, block as u16)?;
             inode.i_addr[i] = addr;
             if old != NULL_ADDR && old != 0 {
                 released.push(old);
@@ -1276,8 +1286,7 @@ impl<'d> Writer<'d> {
                 for block in first.max(base)..=last.min(base + per - 1) {
                     let ofs = usize::try_from(block - base).unwrap_or(0);
                     let old = entries[ofs];
-                    let addr =
-                        self.write_one_block(block, offset, end, data, old, nid, ofs as u16)?;
+                    let addr = self.write_one_block(block, &write, old, nid, ofs as u16)?;
                     entries[ofs] = addr;
                     if old != NULL_ADDR && old != 0 {
                         released.push(old);
