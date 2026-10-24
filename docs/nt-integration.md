@@ -862,3 +862,31 @@ and the next probe is the one that has not been run: build the i686 object *with
 and compare its undefined list, which separates "the std rebuild drops it" from "the i386 backend
 drops it". That is a question, not an answer, and it is written here so the next attempt starts from
 the evidence instead of from the summary.
+
+### One request at a time: the gate this driver was missing
+
+NT gives a driver **no** serialisation.  Two threads can be inside `IRP_MJ_CREATE` on the same volume
+at once, and this driver's mutating path opens a writer, allocates blocks, writes the checkpoint and
+commits.  Nothing about that is reentrant, and nothing about it fails loudly: two interleaved commits
+produce a volume that `fsck.f2fs` calls corrupt, hours later, with no error at the time.  A review
+pass over everything *except* the i386 codegen question found that, and it was the most serious thing
+in the driver after the missing write path.
+
+`gate.rs` closes it with a **synchronisation event** used as a binary gate: `KeInitializeEvent` with
+`SynchronizationEvent` and an initial state of one -- so the first wait consumes it and returns, and
+every later one waits until `KeSetEvent` restores it.  It is auto-resetting, which is what makes it a
+gate rather than a signal.  `KEVENT` is **24 bytes on x86-64 and 16 on i386**, measured by
+`tools/nt-offsets` like every other structure here, because it is a kernel-defined type whose size
+cannot be guessed.
+
+`resolve`, `read`, `read_directory` and `create` all hold it for their duration, through a `Held` value
+that releases on drop -- so an early return cannot leak it, which is the failure mode a hand-written
+acquire/release pair invites.
+
+Two things are deliberately not done, both stated in the module rather than left implied: the gate is
+**exclusive**, where a real filesystem would use an `ERESOURCE` so readers could proceed in parallel
+(narrowing that is a follow-up with a measurement behind it); and there is **one** gate, because this
+driver mounts one volume, where several volumes would need one per device extension.
+
+The image is the evidence that it is wired: the x86-64 import table grew from twelve kernel imports to
+thirteen, and the new one is `KeSetEvent`.

@@ -86,6 +86,7 @@ unsafe extern "system" {
     ) -> PVOID;
     pub fn IoCallDriver(DeviceObject: PVOID, Irp: PVOID) -> NTSTATUS;
     pub fn IoFreeIrp(Irp: PVOID);
+    pub fn KeSetEvent(Event: PVOID, Increment: i32, Wait: bool) -> i32;
     pub fn KeInitializeEvent(Event: *mut KEvent, Type: ULONG, State: bool);
     pub fn KeWaitForSingleObject(
         Object: PVOID,
@@ -187,6 +188,9 @@ pub const DO_BUFFERED_IO: u32 = 4;
 unsafe extern "C" {
     pub fn DbgPrint(Format: *const u8, ...) -> ULONG;
 }
+
+/// `SynchronizationEvent`, measured: 1.  An auto-resetting event, which is a binary gate.
+pub const SYNCHRONIZATION_EVENT: u32 = 1;
 
 /// `IO_NO_INCREMENT`: the priority boost a filesystem passes for a request that has no thread
 /// waiting on it, which is every query.

@@ -124,6 +124,9 @@ pub fn map_error(error: Error) -> i32 {
 /// [`status::STATUS_NOT_IMPLEMENTED`] if the volume has no mount yet, and the mapped status for a
 /// volume that cannot be read.
 pub fn resolve(volume: &VolumeContext, path: &str) -> core::result::Result<(Presence, u32), i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
@@ -226,6 +229,9 @@ pub fn read_directory(
     pattern: Option<&str>,
     buffer: &mut [u8],
 ) -> core::result::Result<Listing, i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
@@ -294,6 +300,9 @@ pub fn read(
     offset: u64,
     buffer: &mut [u8],
 ) -> core::result::Result<usize, i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
@@ -331,6 +340,9 @@ pub fn create(
     step: Step,
     options: u32,
 ) -> core::result::Result<Outcome, i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };

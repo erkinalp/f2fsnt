@@ -63,6 +63,7 @@ pub mod classes;
 pub mod context;
 pub mod create;
 pub mod dirquery;
+pub mod gate;
 pub mod info;
 pub mod irp;
 pub mod path;

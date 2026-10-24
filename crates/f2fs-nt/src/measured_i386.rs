@@ -94,6 +94,9 @@ pub const IRP_SYSBUF: usize = 12;
 /// Measured: `irp_usrbuf`.
 pub const IRP_USRBUF: usize = 60;
 
+/// Measured: `kevent_size`.
+pub const KEVENT_SIZE: usize = 16;
+
 /// Measured: `memory_alignment`.
 pub const MEMORY_ALIGNMENT: usize = 8;
 
@@ -139,6 +142,9 @@ pub const READ_LENGTH: usize = 4;
 /// Measured: `read_offset`.
 pub const READ_OFFSET: usize = 12;
 
+/// Measured: `synchronization_event`.
+pub const SYNCHRONIZATION_EVENT: usize = 1;
+
 /// Measured: `us_buffer`.
 pub const US_BUFFER: usize = 4;
 
@@ -162,6 +168,7 @@ pub const VPB_SERIAL: usize = 16;
 
 /// Measured: `vpb_size`.
 pub const VPB_SIZE: usize = 88;
+
 /// Measured by position: `Length` is the first member, and a zero-valued label is elided by
 /// the compiler.  `MAXIMUM_LENGTH` at 2 in both architectures confirms it.
 pub const US_LENGTH: usize = 0;

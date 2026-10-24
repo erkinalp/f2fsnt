@@ -13,4 +13,5 @@ EXPORTS
     IoRegisterFileSystem
     KeGetCurrentIrql
     KeInitializeEvent
+    KeSetEvent
     KeWaitForSingleObject
