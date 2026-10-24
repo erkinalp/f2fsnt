@@ -891,29 +891,33 @@ driver mounts one volume, where several volumes would need one per device extens
 The image is the evidence that it is wired: the x86-64 import table grew from twelve kernel imports to
 thirteen, and the new one is `KeSetEvent`.
 
-### The i386 build only links at `-O3`, and that is where the missing import comes from
+### The i386 `cdylib` object does not reference `IoCompleteRequest`; the `rlib` one does
 
-Two measurements, both from building the real crate:
+An earlier version of this section blamed the CRT libraries and `--as-needed`.  That was **wrong**, and
+the measurements that corrected it are worth keeping because the wrong version was plausible and
+survived a commit.
 
-* at `-C opt-level=0` the object **does** reference `_IoCompleteRequest@8`;
-* at `-O3` it does not, and the image imports eleven kernel functions instead of twelve;
-* at `-O1` and `-O2` the build **fails at the link**, and the failing link line is the interesting
-  part: it carries `-lgcc_eh`, `-lmsvcrt`, `-lmingwex`, `-lmingw32`, `-luser32` and `-lkernel32`
-  before `-Wl,--as-needed`.  rustc puts a target's late link arguments **ahead of** a crate's
-  `link-arg`s, so `--as-needed` arrives too late to drop them, and `-O3` is the only level where
-  nothing in the graph reaches into them.
+What is actually true, from building the real crate both ways:
 
-So the three observations are one phenomenon: the CRT libraries are in the link at `-O1` and `-O2`
-because something references them, and at `-O3` they are either dropped or their references are
-resolved without a surviving import -- and the symbol that *should* be an import, `IoCompleteRequest`,
-is not.  `--as-needed` cannot be moved earlier from a `link-arg`, which is why the flag did not help.
+* the crate is declared `crate-type = ["cdylib", "rlib"]`, so cargo compiles it **twice**, and
+  `-C save-temps` leaves both sets of objects on disk.  `nm -u` over the union shows
+  `_IoCompleteRequest@8` at `-O0` -- but the reference belongs to the **rlib's** object;
+* the **`cdylib`** object, which is the one linked into the image, does not reference it at any
+  optimisation level: `-O0`, `-O1`, `-O2` and `-O3` all give zero;
+* `-Wl,--trace-symbol=IoCompleteRequest` on the link prints **nothing**, which is the decisive form of
+  that statement: the linker is not dropping the symbol, it is never asked for it;
+* the `.def` does declare `IoCompleteRequest@8`, and the import library is regenerated per architecture
+  by `scripts/build-driver.sh`, so neither of those is the problem.
 
-That leaves two honest options and no third.  Either the i386 image is built at `-O3` and shipped
-without a completion path -- which is not an option -- or the CRT libraries are kept out of the link
-by construction, which is what `-Z build-std` was supposed to do and does at `-O3` only.  The next
-probe is the one that separates those: `-Wl,--trace-symbol=__register_frame_info` on the `-O1` link,
-which names whatever keeps pulling `libgcc_eh` in at that level but not at `-O3`.
+So the i386 image has twelve kernel imports where x86-64 has thirteen, and the missing one is the
+completion call.  An image without it does not fail to load -- it would **hang every request**, which is
+the worst shape of defect this project has met: it builds, it passes the image check, and it is wrong.
 
-This is written down because the failure mode is misleading: an i386 image *does* build, *does* pass
-the image check, and would hang every request rather than fail loudly -- which is exactly the shape of
-defect the driver-side image check was added to prevent, and it was not enough.
+Two things the earlier version got right and are worth keeping: the `-O1` and `-O2` builds *failing to
+link* was a **stale import library** (from before the event gate added `KeSetEvent`), not a CRT
+problem, and `--as-needed` could not have helped either way.
+
+The next probe is now exact: `nm -u` on the **rlib's** object and on the **cdylib's** side by side, and
+a minimal crate with the same shape -- `crate-type = ["cdylib", "rlib"]`, a table of `extern "system"`
+functions, and one `extern` call inside them -- to see whether the cdylib half loses the call on i386
+with none of this project's code in the way.
