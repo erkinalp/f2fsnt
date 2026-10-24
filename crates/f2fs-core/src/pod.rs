@@ -27,6 +27,13 @@ pub trait LeField: Sized {
     /// Encoded width in bytes.
     const SIZE: usize;
 
+    /// The all-zero value, as a constant.
+    ///
+    /// It exists so a caller can have a destination to parse *into* without a by-value temporary:
+    /// the on-disk structures are kilobytes wide, and a kernel dispatch handler has a 12 KB stack in
+    /// total (see `docs/nt-integration.md`).
+    const ZERO: Self;
+
     /// Decodes a value from the start of `b`.
     ///
     /// # Panics
@@ -44,6 +51,7 @@ macro_rules! le_scalar {
     ($($t:ty),*) => {$(
         impl LeField for $t {
             const SIZE: usize = core::mem::size_of::<$t>();
+            const ZERO: Self = 0;
 
             #[inline]
             fn read_le(b: &[u8]) -> Self {
@@ -64,6 +72,7 @@ le_scalar!(u8, u16, u32, u64, i8, i16, i32, i64);
 
 impl<T: LeField, const N: usize> LeField for [T; N] {
     const SIZE: usize = T::SIZE * N;
+    const ZERO: Self = [T::ZERO; N];
 
     #[inline]
     fn read_le(b: &[u8]) -> Self {
@@ -127,6 +136,30 @@ macro_rules! on_disk {
             pub const FIELD_OFFSETS: &'static [(&'static str, usize)] =
                 $crate::pod::field_offsets!(@acc [], 0usize, [ $( $f : $t ),* ]);
 
+            /// The all-zero structure, as a constant.
+            ///
+            /// A destination to parse into without a by-value temporary -- see [`Self::read_into`].
+            pub const ZERO: Self = Self { $( $f: <$t as $crate::pod::LeField>::ZERO ),* };
+
+            /// Decodes into an existing structure, field by field.
+            ///
+            /// [`Self::read`] returns by value, so a caller reserves a `Self`-sized slot and the value
+            /// is copied again along every return edge.  For a 3 KB on-disk structure that is three or
+            /// four kilobytes of stack per level of the parse, which is free in a host process and
+            /// fatal in a kernel dispatch handler whose whole stack is 12 KB.
+            ///
+            /// # Panics
+            /// Panics if `b.len() < Self::SIZE`.
+            #[inline]
+            #[allow(unused_mut, unused_assignments)]
+            pub fn read_into(b: &[u8], out: &mut Self) {
+                let mut off = 0usize;
+                $(
+                    out.$f = <$t as $crate::pod::LeField>::read_le(&b[off..]);
+                    off += <$t as $crate::pod::LeField>::SIZE;
+                )*
+            }
+
             /// Decodes the structure from the start of `b`.
             ///
             /// # Panics
@@ -176,6 +209,9 @@ macro_rules! on_disk {
 
         impl $crate::pod::LeField for $name {
             const SIZE: usize = $name::SIZE;
+            // Spelled out rather than `$name::ZERO`, which would be the same name resolving to
+            // itself inside this impl.
+            const ZERO: Self = Self { $( $f: <$t as $crate::pod::LeField>::ZERO ),* };
 
             #[inline]
             fn read_le(b: &[u8]) -> Self {

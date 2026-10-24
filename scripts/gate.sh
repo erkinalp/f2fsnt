@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# The driver build runs at JOBS=1 unless told otherwise: on this machine a parallel `rustc`
+# can be killed by the OOM pressure and take the gate down with a SIGSEGV that looks like a code
+# failure.  Reproducing that once was enough.
+export JOBS="${JOBS:-1}"
 # The project's gate: every test suite, clippy, and the Windows check.
 #
 # Written after two rounds where an ad-hoc `awk` summed "test result: ok" lines and reported a number

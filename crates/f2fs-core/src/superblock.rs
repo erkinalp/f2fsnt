@@ -179,10 +179,17 @@ impl Superblock {
     /// Returns [`Error::NoValidSuperblock`] if neither copy has the magic, or
     /// the first structural [`Error`] from the copy that did.
     pub fn read(dev: &dyn BlockDevice) -> Result<Self> {
+        // One 3 KB destination, filled in place, instead of a by-value temporary per level of the
+        // parse.  The difference matters to a kernel driver, whose whole stack is 12 KB: see
+        // `docs/nt-integration.md` and `scripts/stack-budget.py`.
+        let mut raw = F2fsSuperBlock::ZERO;
         let mut first_err: Option<Error> = None;
         for copy in 0..2u8 {
-            match Self::read_copy(dev, copy) {
-                Ok(sb) => return Ok(sb),
+            match Self::read_raw_into(dev, u64::from(copy), &mut raw) {
+                Ok(()) => {
+                    let geometry = validate(&raw, dev.block_count())?;
+                    return Ok(Self { raw, copy, geometry });
+                }
                 Err(Error::NoValidSuperblock) => {}
                 Err(e) => {
                     // A device too small to *hold* the second copy is not a
@@ -211,9 +218,10 @@ impl Superblock {
     /// [`Error::NoValidSuperblock`] if the magic is absent, otherwise the
     /// structural failure from [`Superblock::validate`].
     pub fn read_copy(dev: &dyn BlockDevice, copy: u8) -> Result<Self> {
-        let sb = Self::read_raw(dev, u64::from(copy))?;
-        let geometry = validate(&sb, dev.block_count())?;
-        Ok(Self { raw: sb, copy, geometry })
+        let mut raw = F2fsSuperBlock::ZERO;
+        Self::read_raw_into(dev, u64::from(copy), &mut raw)?;
+        let geometry = validate(&raw, dev.block_count())?;
+        Ok(Self { raw, copy, geometry })
     }
 
     /// Reads a raw superblock from the copy stored in `block` (0 or 1).
@@ -224,13 +232,33 @@ impl Superblock {
     /// # Errors
     /// [`Error::NoValidSuperblock`] if the magic is absent.
     pub fn read_raw(dev: &dyn BlockDevice, block: u64) -> Result<F2fsSuperBlock> {
+        let mut raw = F2fsSuperBlock::ZERO;
+        Self::read_raw_into(dev, block, &mut raw)?;
+        Ok(raw)
+    }
+
+    /// Reads a raw superblock **into** an existing structure.
+    ///
+    /// This is what [`Self::read`] and [`Self::read_copy`] use, so that a 3 KB on-disk structure is
+    /// never a by-value return on the way to them.  The block itself is already a heap buffer.
+    ///
+    /// # Errors
+    /// As [`Self::read_raw`].
+    pub fn read_raw_into(
+        dev: &dyn BlockDevice,
+        block: u64,
+        out: &mut F2fsSuperBlock,
+    ) -> Result<()> {
         let mut buf = alloc::vec![0u8; crate::layout::BLK_SIZE];
         dev.read_block(block, &mut buf).map_err(Error::Io)?;
-        let sb = F2fsSuperBlock::read(&buf[SUPER_OFFSET..SUPER_OFFSET + F2fsSuperBlock::SIZE]);
-        if sb.magic != SUPER_MAGIC {
+        F2fsSuperBlock::read_into(
+            &buf[SUPER_OFFSET..SUPER_OFFSET + F2fsSuperBlock::SIZE],
+            out,
+        );
+        if out.magic != SUPER_MAGIC {
             return Err(Error::NoValidSuperblock);
         }
-        Ok(sb)
+        Ok(())
     }
 
     /// Feature bits set that this implementation cannot read correctly.

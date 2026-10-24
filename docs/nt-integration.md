@@ -998,3 +998,21 @@ What *does* remain is one of:
 The measurement tool is committed first so that either fix can be *shown* to work: the acceptance test
 is that no function in the image exceeds a stated budget, which is a check that runs on the host in a
 second and would have caught this before the driver ever booted.
+
+**A first attempt at option 1, and its null result.**  `on_disk!` now generates `ZERO` and
+`read_into`, and `Superblock::read` fills one `F2fsSuperBlock` destination in place instead of making a
+by-value temporary at each level (`read` -> `read_copy` -> `read_raw` -> `pod::read`).  Measured
+afterwards with `scripts/stack-budget.py`: **`probe_volume` is still 3432 bytes.**
+
+The reason is worth stating because it generalises: the callee no longer makes a temporary, but
+`probe_volume`'s *own* 3 KB local is still there, and so is the destination below it -- **two** 3 KB
+frames are live, which a 12 KB stack cannot afford once the kernel's own frames are counted.  Making the
+parse frugal removes copies, not the fundamental need to hold a 3-4 KB structure somewhere while
+working on it.
+
+So option 1, done honestly, means the *whole* driver-facing API takes destinations rather than values --
+every `Superblock`, `Node`, `Inode` and `F2fs` -- and that is a redesign of the core's interface, not a
+tidy-up.  The `ZERO`/`read_into` additions stand as the building blocks, and the null result is recorded
+so the next attempt starts from the measurement rather than the intuition.
+
+That leaves the dedicated stack as the contained fix, and it is what the next round implements.
