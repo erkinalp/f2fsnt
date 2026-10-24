@@ -108,48 +108,45 @@ int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     PFN_NtLoadDriver load = (PFN_NtLoadDriver)GetProcAddress(ntdll, "NtLoadDriver");
+    PFN_NtUnloadDriver unload = (PFN_NtUnloadDriver)GetProcAddress(ntdll, "NtUnloadDriver");
     WCHAR buf[512];
+    WCHAR path[512];
     MY_UNICODE_STRING key;
-    NTSTATUS st = 0;
-    static const char *candidates[] = {
-        "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\f2fs",
-        "\\Registry\\Machine\\SYSTEM\\ControlSet001\\Services\\f2fs",
-        "\\Registry\\Machine\\System\\ControlSet001\\Services\\f2fs",
-    };
-    /* A control: a driver service that certainly exists.  If this also answers
-     * STATUS_OBJECT_PATH_NOT_FOUND then the *path form* is wrong and the f2fs key was never the
-     * problem; if it answers something else, the path form is right and the key is. */
-    static const char *control = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Null";
+    NTSTATUS st;
+    const char *service = argc > 1 ? argv[1] : "f2fs";
 
-    printf("=== f2fs driver loader ===\n");
+    printf("=== f2fs driver loader: service \"%s\" ===\n", service);
     printf("privilege: %s\n", enable_privilege() == 0 ? "enabled" : "FAILED");
 
-    for (int i = 0; i < (int)(sizeof candidates / sizeof candidates[0]); i++)
+    /* Built here rather than with sprintf so the prefix is one buffer and the length is computed
+     * from what was actually written. */
     {
-        set_path(&key, buf, candidates[i]);
-        st = load(&key);
-        printf("NtLoadDriver(%s) -> %#010lx%s\n", candidates[i], (unsigned long)st,
-               st == 0 ? "  <-- LOADED" :
-               st == (NTSTATUS)0xC000010E ? "  (already loaded)" : "");
-        if (st == 0 || st == (NTSTATUS)0xC000010E)
-            break;
+        static const WCHAR prefix[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\";
+        size_t i = 0;
+        while (prefix[i]) { path[i] = prefix[i]; i++; }
+        int n = MultiByteToWideChar(CP_ACP, 0, service, -1, path + i, 400);
+        if (n <= 0) { printf("bad service name\n"); return 2; }
+        i += (size_t)(n - 1);
+        path[i] = 0;
+        key.Buffer = path;
+        key.Length = (USHORT)(i * sizeof(WCHAR));
+        key.MaximumLength = (USHORT)(key.Length + sizeof(WCHAR));
+        printf("key: %ls\n", path);
     }
 
-    {
-        NTSTATUS cs;
-        set_path(&key, buf, control);
-        cs = load(&key);
-        printf("control NtLoadDriver(...\\Services\\Null) -> %#010lx%s\n", (unsigned long)cs,
-               cs == (NTSTATUS)0xC000003A ? "  (same status: path form is the problem)" : "");
-    }
+    st = load(&key);
+    printf("NtLoadDriver -> %#010lx%s\n", (unsigned long)st,
+           st == 0 ? "  <-- LOADED" :
+           st == (NTSTATUS)0xC000010E ? "  (already loaded)" :
+           st == (NTSTATUS)0xC000003A ? "  (STATUS_OBJECT_PATH_NOT_FOUND)" :
+           st == (NTSTATUS)0xC0000034 ? "  (STATUS_OBJECT_NAME_NOT_FOUND)" : "");
 
-    if (argc > 1 && strcmp(argv[1], "unload") == 0)
+    if (argc > 2 && strcmp(argv[2], "unload") == 0)
     {
-        PFN_NtUnloadDriver unload = (PFN_NtUnloadDriver)GetProcAddress(ntdll, "NtUnloadDriver");
-        set_path(&key, buf, candidates[0]);
         printf("NtUnloadDriver -> %#010lx\n", (unsigned long)unload(&key));
         return 0;
     }
-    probe();
+    if (st == 0 || st == (NTSTATUS)0xC000010E)
+        probe();
     return 0;
 }

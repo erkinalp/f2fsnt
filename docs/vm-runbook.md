@@ -41,7 +41,9 @@ and `ret`.
 ## Traps, in the order they cost time
 
 1. **`pkill -f qemu-system-i386` kills the job that launched QEMU**, because the job's own command line
-   contains the pattern.  Use `pkill -x`, or the process name will match the shell that started it.
+   contains the pattern -- and `pkill -x` does **not** solve it, because the process name is 17
+   characters and `pkill -x` matches at most 15.  Anchor the pattern instead:
+   `pkill -9 -f '^qemu-system-i386'`.  (This advice was wrong for a round before it was measured.)
 2. **Remastering the boot CD breaks FreeLoader.**  Replacing `/freeldr.ini` with `xorriso -boot_image any
    replay` produces an ISO that boots to "Error opening freeldr.ini/boot.ini" — its own reader cannot
    find the file in the rebuilt filesystem.  Boot the original CD and use the menu instead.
@@ -100,3 +102,43 @@ to the boot-time set.  That is the next step, and it needs the installer, which 
 * the F2FS disk attached as `ide0-hd0` is readable through `\\.\PhysicalDrive0`, and **its superblock
   at 1024 carries the F2FS magic** — checked by the guest, not by this host;
 * no drive letter is assigned to it, which is exactly right: nothing has claimed the volume yet.
+
+## Why the live environment cannot load a driver, and what was tried
+
+Beyond the four statuses in the table, the loader's view was probed further:
+
+* `Ext2fs` and `Cdfs` are listed by `sc query type= driver state= inactive` as
+  **TYPE 2 FILE_SYSTEM_DRIVER, STOPPED** -- services that exist in the boot database -- and pointing
+  `Ext2fs`'s `ImagePath` at `D:\f2fs.sys` and calling `NtLoadDriver(...\Services\Ext2fs)` still
+  answers `0xC000003A`.  So it is not "file system drivers are special" and not "the image path is
+  unreadable";
+* the only key that resolved was `Null`, which was already loaded.
+
+That is consistent with the loader consulting a **list of what is already running** rather than the
+registry, which is why an install is the answer and not a trick.
+
+## Installing ReactOS from the live CD
+
+The FreeLoader menu cannot be driven by `sendkey` in practice: it appears about three seconds in with a
+three-second countdown, and keys sent while the countdown is at zero are ignored, so the boot always
+takes the default (`LiveImg`).  What does work is the live desktop's own installer:
+
+```sh
+python3 vm.py type 'X:\setup.exe'      # from a command prompt on the live desktop
+```
+
+That opens the Welcome dialog; **Enter there hits Exit and closes it**, so the "Install ReactOS" row has
+to be clicked.  The wizard then runs: Install type (default is right) -> basic devices (defaults are
+VESA 800x600x32 and XT/AT) -> partition page.
+
+On the partition page, of a 2 GB QEMU disk:
+
+1. select the unpartitioned space, **Create**, accept 2047 MB / FAT / Quick format;
+2. the partition appears but its status stays **"New (Unformatted)"**, and **Next stays disabled** --
+   which is the wizard telling you the format did not take;
+3. select the partition row and use **Format** explicitly, accept the same defaults, and wait.
+
+`vm.py` drives the mouse with `mouse_move <dx> <dy>` and `mouse_button`, which are **relative** -- so
+every click is a delta from wherever the pointer happens to be, and the pointer position has to be read
+off a screenshot before each one.  That is the awkward part of the whole procedure and the reason the
+install is scripted in small steps rather than in one batch.
