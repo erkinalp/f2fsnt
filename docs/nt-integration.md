@@ -803,3 +803,42 @@ is a stack the caller controls and this is a kernel-resident path.
 oracle suite's 603-record comparison against `dump.f2fs` goes through it -- so the layout, the
 UTF-16 conversion and the timestamp conversion are exercised by the test that checks them against
 the reference tools rather than by a second copy of the same struct literal.
+
+### An uncompleted request: the i386 object has no reference to `IoCompleteRequest`
+
+Measured, on `i686-pc-windows-gnu`, with `-C save-temps` so the intermediate object survives:
+
+```
+$ i686-w64-mingw32-nm -u target/.../f2fs_nt.f2fs_nt.*.rcgu.o
+         U _IoBuildSynchronousFsdRequest@28
+         U _IoCallDriver@8
+         U _IoCreateDevice@28
+         U _IoFreeIrp@4
+         U _IoRegisterFileSystem@4
+```
+
+`_IoCompleteRequest@8` is **absent** from that list, and therefore from the image and from the linker
+map. The same source, for x86-64, imports it -- the x86-64 image lists twelve kernel imports against
+i386's eleven -- and `dispatch.rs` calls it at fourteen sites, four of them in the success paths of
+handlers whose *other* imports (`IoCreateDevice`, `IoRegisterFileSystem`) are present. The handlers
+themselves are defined in the object: `directory_control@8` and `query_information@8` appear in
+`nm --defined-only`, so their bodies are compiled.
+
+**What that means, and what it does not.** It is not a link failure: starving the import library of
+the symbol entirely still links, which is what proves there is no reference rather than a reference
+resolved elsewhere. The consequence is that on i386 a request would never be completed -- not a crash,
+a hang, which is the failure mode a filesystem driver can least afford. So the i386 image is
+kernel-only and **must not be loaded**, and `scripts/build-driver.sh` refuses it by requiring the
+symbol as an import.
+
+**What has been ruled out**, each by measurement rather than reasoning: stale artifacts (the target
+directory was deleted and rebuilt), crate features (`f2fs-core`'s `std` is off; the feature graph is
+clean), the CRT startup object (`startup.rs` broke that chain, and it *is* what removed msvcrt and
+KERNEL32), `--gc-sections` (`--no-gc-sections` changes nothing), and a missing declaration (one
+`extern "system"` entry, no shadowing, no `cfg` on the call sites).
+
+**What is left** is a codegen difference between the two i386 and x86-64 builds of the same crate,
+and the next probe is the one that has not been run: build the i686 object *without* `-Z build-std`
+and compare its undefined list, which separates "the std rebuild drops it" from "the i386 backend
+drops it". That is a question, not an answer, and it is written here so the next attempt starts from
+the evidence instead of from the summary.
