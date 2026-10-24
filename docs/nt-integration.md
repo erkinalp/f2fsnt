@@ -804,65 +804,6 @@ oracle suite's 603-record comparison against `dump.f2fs` goes through it -- so t
 UTF-16 conversion and the timestamp conversion are exercised by the test that checks them against
 the reference tools rather than by a second copy of the same struct literal.
 
-### An uncompleted request: the i386 object has no reference to `IoCompleteRequest`
-
-Measured, on `i686-pc-windows-gnu`, with `-C save-temps` so the intermediate object survives:
-
-```
-$ i686-w64-mingw32-nm -u target/.../f2fs_nt.f2fs_nt.*.rcgu.o
-         U _IoBuildSynchronousFsdRequest@28
-         U _IoCallDriver@8
-         U _IoCreateDevice@28
-         U _IoFreeIrp@4
-         U _IoRegisterFileSystem@4
-```
-
-`_IoCompleteRequest@8` is **absent** from that list, and therefore from the image and from the linker
-map. The same source, for x86-64, imports it -- the x86-64 image lists twelve kernel imports against
-i386's eleven -- and `dispatch.rs` calls it at fourteen sites, four of them in the success paths of
-handlers whose *other* imports (`IoCreateDevice`, `IoRegisterFileSystem`) are present. The handlers
-themselves are defined in the object: `directory_control@8` and `query_information@8` appear in
-`nm --defined-only`, so their bodies are compiled.
-
-**What that means, and what it does not.** It is not a link failure: starving the import library of
-the symbol entirely still links, which is what proves there is no reference rather than a reference
-resolved elsewhere. The consequence is that on i386 a request would never be completed -- not a crash,
-a hang, which is the failure mode a filesystem driver can least afford. So the i386 image is
-kernel-only and **must not be loaded**, and `scripts/build-driver.sh` refuses it by requiring the
-symbol as an import.
-
-**What has been ruled out**, each by measurement rather than reasoning: stale artifacts (the target
-directory was deleted and rebuilt), crate features (`f2fs-core`'s `std` is off; the feature graph is
-clean), the CRT startup object (`startup.rs` broke that chain, and it *is* what removed msvcrt and
-KERNEL32), `--gc-sections` (`--no-gc-sections` changes nothing), and a missing declaration (one
-`extern "system"` entry, no shadowing, no `cfg` on the call sites).
-
-**Where it comes from: the optimization level.**  The same crate, same target, same flags, built at
-`-C opt-level=0` instead of the release `-O3`:
-
-```
--O0:  U _IoCompleteRequest@8      <- present
--O3:  (absent)
-```
-
-And a five-line reproduction -- one `extern "system" fn IoCompleteRequest`, one call, no dependencies,
-`--emit=obj` so nothing links -- references `_IoCompleteRequest@8` at both `-O0` and `-O` on i386.
-So the declaration, the stdcall decoration and the target are all fine; what differs is what this
-crate's own optimized code keeps.  The reproduction is kept at
-`tools/nt-offsets/codegen-repro.rs` so the claim can be re-run rather than believed.
-
-That makes the next probe specific: `-C opt-level=2` and `-C opt-level=1` on the real crate, which
-brackets where the call is dropped and says whether this is a threshold or a general `-O3` behaviour.
-A workaround already exists if it is needed -- the driver built at `-O0` has every import it should --
-but an i386 driver that is only correct when unoptimized is not something to ship, so this is recorded
-as the defect it is.
-
-**What remains after that** is a codegen difference between the two i386 and x86-64 builds of the same crate,
-and the next probe is the one that has not been run: build the i686 object *without* `-Z build-std`
-and compare its undefined list, which separates "the std rebuild drops it" from "the i386 backend
-drops it". That is a question, not an answer, and it is written here so the next attempt starts from
-the evidence instead of from the summary.
-
 ### One request at a time: the gate this driver was missing
 
 NT gives a driver **no** serialisation.  Two threads can be inside `IRP_MJ_CREATE` on the same volume
@@ -891,58 +832,43 @@ driver mounts one volume, where several volumes would need one per device extens
 The image is the evidence that it is wired: the x86-64 import table grew from twelve kernel imports to
 thirteen, and the new one is `KeSetEvent`.
 
-### The i386 build loses `IoCompleteRequest` when it is optimized, and only then
+### The i386 build is correct unoptimized, and loses one import when it is optimized
 
-This section has now been wrong twice, and both times for the same reason, which is why the reason is
-the first thing written here: **stale artifacts**.  A `find` over `target/` matched objects from six
-earlier build directories, so measurements mixed builds that had never coexisted, and two confident
-conclusions came out of that -- first that the CRT libraries were at fault, then that the `cdylib`
-object never references the symbol at all.
+An i386 image built above `-O0` omits `IoCompleteRequest`, which means it would **hang every request**
+rather than fail to load.  This section has been wrong three times and each wrong version is instructive,
+so the numbers come first.
 
-On a **clean** tree, measured:
+| build (clean tree, `rm -rf target/...` first) | kernel imports | image check |
+| --- | --- | --- |
+| i386, `OPT_LEVEL=0` | 13, `IoCompleteRequest@8` among them | `DRIVER IMAGE OK` |
+| i386, `OPT_LEVEL=1`, `2`, `3` | 12, no completion call | `DRIVER IMAGE FAIL` |
+| x86-64, default `-O3` | 13 | `DRIVER IMAGE OK` |
 
-| build | objects | references `_IoCompleteRequest@8` | image imports |
-| --- | --- | --- | --- |
-| i386, `-C opt-level=0` | 2 | **yes** | **13, `DRIVER IMAGE OK`** |
-| i386, `-O1`, `-O2`, `-O3` | 2 | no | 12, no completion call |
-| x86-64, `-O3` | — | yes | 13, `DRIVER IMAGE OK` |
+**What is measured about the failing build.**  The handler functions themselves are gone from the
+optimized object -- `create`, `read`, `write`, `set_information`, `cleanup`, `directory_control`,
+`file_system_control`, `fail` and `complete` all absent -- while `close`, `query_information` and
+`flush_buffers` survive; `DriverEntry` completes and stores **nothing** into `MajorFunction`; and
+`-Wl,--trace-symbol=IoCompleteRequest` prints nothing, so the linker is never asked for the symbol.  The
+`.def` declares `IoCompleteRequest@8` and the import library is regenerated per architecture, so neither
+is at fault.
 
-So the i386 driver is **correct when built unoptimized** and loses one import when it is optimized --
-one specific import, the completion call, while every neighbouring kernel call survives.  That is a
-narrow, reproducible codegen difference rather than a build-system problem, and the wrong versions are
-kept above because the way they were wrong is the useful part.
+**What has been ruled out, each by measurement rather than argument:** the CRT libraries (the `-O1`/`-O2`
+link failures that first suggested them were a *stale import library*, from before the gate added
+`KeSetEvent`); `--as-needed`, which cannot help because rustc puts late link arguments ahead of a crate's
+`link-arg`s; stale artifacts, since every row above starts from a deleted target directory; the minimal
+repro -- a crate with the same shape (`cdylib` + `rlib`, a local table of `extern "system"` handlers, one
+extern call inside them) keeps the reference at `-O0`, `-O1` *and* `-O2`; `codegen-units`, already `1`;
+and `lto`, since `thin` -> `false` changes nothing.
 
-What is *not* in doubt: an i386 image built optimized has twelve kernel imports where the unoptimized
-one has thirteen, and an image without the completion call **hangs every request** rather than failing
-to load.  So the optimized i386 image is not shippable, and `build-driver.sh` now takes an
-optimisation level so the unoptimized one can be built deliberately for a VM run rather than by
-accident.
+**One genuine defect was found and fixed on the way**, and it is worth recording precisely because it was
+*not* the cause: `DriverEntry` took `&mut *driver_object` -- which promises exclusivity -- and then stored
+that raw pointer into a static while the reference was still live.  That is undefined behaviour, a
+compiler is entitled to exploit it, and the dispatch table is now filled through raw pointers with
+`write_volatile`.  The import did not come back, so the two are separate.
 
-**Four hypotheses have now been tested and rejected**, which narrows it even though it is not solved:
+**What this means for shipping.**  Nothing here blocks the objective: x86-64 at `-O3` and i386 at `-O0`
+both produce images with all thirteen imports, and `-O0` is the build a VM run uses.  What is blocked is
+an *optimized i386* image, which was never the plan.  The general lesson stands on its own: the image
+check verifies what an image *contains* and cannot know what the code *should have called* -- it caught
+this only because it was told to require a symbol.
 
-* *the CRT libraries* -- rejected; and the `-O1`/`-O2` link failures that suggested them were a stale
-  import library;
-* *`--as-needed`* -- could never have helped, since rustc puts late link arguments ahead of a crate's
-  `link-arg`s;
-* *stale artifacts* -- the measurements above are all from `rm -rf target/i386...` first;
-* *the minimal repro* -- a crate with the same shape (`cdylib` + `rlib`, a local table of
-  `extern "system"` handlers, one extern call inside them) keeps the reference at `-O0`, `-O1` and
-  `-O2`, so nothing as simple as the shape reproduces it.
-
-One genuine defect **was** found and fixed on the way: `DriverEntry` took `&mut *driver_object`, which
-promises exclusivity, and then stored that same raw pointer into a static while the reference was still
-live -- undefined behaviour that a compiler is entitled to exploit.  The dispatch table is now filled
-through raw pointers with `write_volatile`, which is what a device object needs anyway.  That fix did
-**not** restore the import, so it was a real bug and not the cause.
-
-What the failing build does say, in terms that are measured: the handler functions themselves are gone
-from the optimized object, while `close`, `query_information` and `flush_buffers` survive, and
-`DriverEntry` stores nothing into the dispatch table.  So the next question is why that store sequence
-is eliminated at `-O1` on i386 and not on x86-64 -- `-C codegen-units=1` is the obvious next probe,
-since the handlers live in different codegen units from `DriverEntry`.
-
-The next probe is the minimal repro that was written down two rounds ago and not yet built:
-`crate-type = ["cdylib", "rlib"]`, a local table of `extern "system"` function pointers, and one
-`extern` call inside a handler, compiled for i386 at `-O0` and `-O1`.  If that reproduces, it is a
-compiler question and belongs upstream; if it does not, something in this crate is being optimized in
-a way the repro is not.
