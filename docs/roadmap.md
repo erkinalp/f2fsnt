@@ -1,0 +1,94 @@
+# What is left, and in what order
+
+The driver is the hard part and it is not finished; everything below it is userland, and most of it is
+much smaller than it looks from the outside.  This is the dependency order, with what each piece is
+verified *against* -- because every part of this project has been checked against a reference tool,
+and a piece without a reference oracle is a piece that will be wrong in a way nobody notices.
+
+## 1. Finish the driver (blocks everything)
+
+| | state | verified by |
+| --- | --- | --- |
+| file content write (`Writer::write_at`) | **missing** | `dump.f2fs` + a read-back, as `create_file` is |
+| `IRP_MJ_WRITE`, `IRP_MJ_SET_INFORMATION` | missing | the ops-layer tests, then a VM |
+| `IRP_MJ_CLEANUP`, `IRP_MJ_FLUSH_BUFFERS` | missing | a flush must be a `Writer::commit` |
+| `IRP_MJ_QUERY/SET_SECURITY` | missing | the existing SD-to-ACL mapping, oracle-tested |
+| i386 vs x86-64 codegen | open | the image check on both |
+
+The write path is the gate: nothing userland is useful while a file cannot be written after creation,
+and two majors cannot exist without it.
+
+## 2. `uf2fs.dll`: the formatter *and* the checker
+
+This is the shape NT actually uses, and it is worth stating because it is not obvious from outside:
+**there is no separate formatter or checker program**.  `fmifs.dll` loads a provider DLL by name and
+decides what it is by its exports --
+
+```c
+/* ReactOS dll/win32/fmifs/init.c */
+if (GetProcAddress(hMod, "ChkdskEx"))   ...   /* a checker */
+if (GetProcAddress(hMod, "FormatEx"))   ...   /* a formatter */
+```
+
+-- so **one `uf2fs.dll` exporting `FormatEx` and `ChkdskEx`** is the formatter, the checker, and the
+thing `format`, `chkdsk` and Disk Management all reach.  That is one DLL, not three products.
+
+**`FormatEx`** reuses `f2fs-core::format`, which already exists and is oracle-tested against
+`mkfs.f2fs` and `dump.f2fs` on every run.  The interesting part is the **parameter set**: F2FS has
+**no cluster or allocation unit** -- its unit is the 4 KiB block and its layout unit is the 2 MiB
+segment -- so a format dialog or a partition-manager page must not offer one.  The real knobs are
+sector size, label, UUID, reserved and overprovision segments, and the feature flags, and all of them
+are in `FormatOptions` today.  Offering a cluster size would be worse than useless: it is the one
+control a user of FAT or NTFS will look for first.
+
+**`ChkdskEx`** is the piece that does not exist at all: `f2fs-core` refuses a corrupt volume on mount,
+but there is no repair path.  The specification is `fsck.f2fs` itself -- its source is in `recon/fsck.c`
+-- and the verification is **differential**: corrupt an image N ways, and require our verdict and
+`fsck.f2fs`'s to agree on each.  That harness is the deliverable as much as the code is.
+
+## 3. Partition manager integration
+
+On NT this is the *same* DLL: Disk Management and `format` go through `fmifs`, so `uf2fs.dll` is what
+makes F2FS appear as a formatable filesystem there.  On the Linux side it is a **libparted filesystem
+plugin** (`PedFileSystemOps`: probe, create, check, label), which is a small C shim over the same
+`f2fs-core` entry points -- and it must present the same parameter set, for the same reason.
+
+## 4. Security and group policy
+
+The mapping exists and is oracle-tested: `acl.rs`/`ntsec.rs` round-trip **NT security descriptors and
+POSIX ACLs both ways**, which is the substance of "group policy" for a filesystem -- who may read,
+write and delete, and inheritance of that.  What is missing is the *driver* half:
+`IRP_MJ_QUERY_SECURITY`/`SET_SECURITY` using the kernel's `SeAccessCheck`, and only then can the volume
+advertise `FILE_PERSISTENT_ACLS`.  It is deliberately *not* advertised today, because the attribute is
+how an application discovers the capability.
+
+**Remote** splits, and the split is worth naming: remote *policy*, management and auditing are ours;
+remote *file access* is an RDBSS redirector, which is a different driver model and out of scope here.
+
+## 5. Shadow copy over checkpoints
+
+F2FS has a natural quiesce point -- a checkpoint is a consistent state by construction -- and that is
+exactly what a VSS provider needs to *freeze* on.  The honest design follows from one fact about F2FS:
+its **two** checkpoints alternate, so an existing checkpoint cannot be pinned while the filesystem
+keeps running.  A VSS provider therefore has to take a **full** snapshot (VSS supports this) under a
+freeze, not a copy-on-write one -- COW would need a filter driver watching changed blocks, which is a
+separate project.
+
+The freeze itself is cheap here: the volume gate already serialises every operation, so "frozen" is a
+state on top of it, not new machinery.  Verified by mounting the snapshot and running `fsck.f2fs` and
+`dump.f2fs` against it, which is the same standard the rest of the project holds to.
+
+## 6. Shell and tool UI
+
+Explorer needs **no namespace extension**: with the driver mounted as a drive, Explorer works through
+it, which is the whole point of writing an FSD.  What is worth adding is a **property page**
+(`IShellPropSheetExt`) showing what is F2FS-specific -- segment and checkpoint state, atime mode,
+feature flags -- and a `dumpe2fs`-style **viewer** built on `f2fs-core`, which is small because
+`f2fs-host` can already open an image read-only.
+
+## What is not planned
+
+- **compression and encryption** (F2FS feature flags exist; the core does not implement them);
+- **multi-device volumes** (a feature of the on-disk format this project does not claim);
+- **remote file access** (an RDBSS redirector), as above;
+- **a cluster size**, because F2FS does not have one.
