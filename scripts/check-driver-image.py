@@ -22,6 +22,19 @@ import sys
 IMAGE_SUBSYSTEM_NATIVE = 1
 
 
+I386 = 0x014C
+
+
+def normalize(symbol):
+    """The name a driver source writes, for a symbol an i386 image decorates.
+
+    `IoRegisterFileSystem` is `IoRegisterFileSystem@4` in an i386 import table -- `@` plus four bytes
+    per stdcall argument -- and `DriverEntry` is defined as `_DriverEntry@8`.  Comparing the
+    undecorated names a crate declares against the decorated ones an image carries compared nothing
+    and reported every one of them missing, which is how this was found.
+    """
+    return symbol.lstrip('_').split('@')[0]
+
 def load(path):
     with open(path, "rb") as f:
         return f.read()
@@ -126,7 +139,8 @@ def main():
     user_mode = [dll for dll in table if dll.lower() != "ntoskrnl.exe"]
     if user_mode:
         problems.append("imports user-mode DLL(s): " + ", ".join(sorted(user_mode)))
-    missing = [s for s in required if s not in kernel]
+    kernel_names = {normalize(name) for name in kernel}
+    missing = [s for s in required if normalize(s) not in kernel_names]
     if missing:
         problems.append("kernel imports missing: " + ", ".join(missing))
     if defined:
@@ -138,8 +152,9 @@ def main():
             tool = "x86_64"
         nm = subprocess.run([f"{tool}-w64-mingw32-nm", "--defined-only", path],
                             capture_output=True, text=True).stdout
-        absent = [d for d in defined if not any(parts[-1] == d for parts in
-                                                (l.split() for l in nm.split("\n") if l.strip()))]
+        defined_names = {normalize(parts[-1]) for parts in
+                         (l.split() for l in nm.split("\n") if l.strip())}
+        absent = [d for d in defined if normalize(d) not in defined_names]
         if absent:
             problems.append("symbols the crate must define are absent: " + ", ".join(absent))
 
