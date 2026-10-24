@@ -57,9 +57,46 @@ and `ret`.
 6. **`X:` is the read-only live CD**, so a driver cannot be copied there; it loads from the data CD
    (`D:`) by path.  `sc` and `reg` both exist in ReactOS 0.4.16 and `sc` works when typed.
 
-## The remaining step
+## Where the load actually stands
 
-The batch never reached `sc start f2fs` — it failed on its first command (trap 3) and then blocked
-inside the probe (trap 5).  So the driver has **not** yet been loaded by ReactOS.  Next: boot with the
-CRLF installer, run `reg` and `sc` interactively first to confirm the service is created, and keep
-`f2test.exe` for last.
+The registry keys go in cleanly (`reg: The operation completed successfully`, four times) and
+`reg query` then shows `Type=2`, `Start=3`, `ErrorControl=1`, `ImagePath=D:\f2fs.sys` under **both**
+`CurrentControlSet` and `ControlSet001`.  The driver still does not load, and the reason is a property of
+ReactOS's live environment rather than of the driver:
+
+| call | result |
+| --- | --- |
+| `sc start f2fs` | `ERROR 1060: the specified service does not exist` |
+| `net start f2fs` | `ERROR 1060` |
+| `NtLoadDriver(...\CurrentControlSet\Services\f2fs)` | `0xC000003A` STATUS_OBJECT_PATH_NOT_FOUND |
+| `NtLoadDriver(...\ControlSet001\Services\f2fs)` | `0xC000003A` |
+| **`NtLoadDriver(...\CurrentControlSet\Services\Null)`** | **`0xC000010E` STATUS_IMAGE_ALREADY_LOADED** |
+
+The control is what makes this readable: a service that existed **at boot** resolves through the same
+path form and gets as far as reporting the image already loaded, while one added afterwards answers
+path-not-found.  So the path form, the privilege (`SeLoadDriverPrivilege` enables) and `NtLoadDriver`
+itself are all fine, and the service database the loader consults is the one built at boot.
+
+**The conclusion is that a driver cannot be loaded on demand into ReactOS's live environment.**  The
+fix is not a trick: install ReactOS to a disk so the service key exists before boot, or add the driver
+to the boot-time set.  That is the next step, and it needs the installer, which is interactive.
+
+`sc` cannot be used even after a correct key, because the SCM shares that boot-time view.
+
+## Two more traps found on the way
+
+7. **Rust `std` does not run on ReactOS 0.4.16.**  A `std` binary dies at startup with *"The procedure
+   entry point WaitOnAddress could not be located in api-ms-win-core-synch-l1-2-0.dll"* — ReactOS does
+   not implement that Windows-8 synchronisation primitive.  The driver under test is `no_std` and
+   unaffected, but every harness has to be **C**, or `no_std` Rust.
+8. **A raw-disk `ReadFile` needs a sector-aligned *buffer*, not just an aligned offset.**  Reading 8
+   bytes at 1024 out of a stack array failed with `ERROR_INVALID_PARAMETER`; the same read into a
+   `__attribute__((aligned(4096)))` buffer returns the F2FS magic `10 20 f5 f2`.  `\\.\PhysicalDrive0`
+   opens fine on ReactOS, which is how that was found.
+
+## What has been proved in the VM so far
+
+* ReactOS 0.4.16 boots the live environment under QEMU/KVM and runs a command prompt;
+* the F2FS disk attached as `ide0-hd0` is readable through `\\.\PhysicalDrive0`, and **its superblock
+  at 1024 carries the F2FS magic** — checked by the guest, not by this host;
+* no drive letter is assigned to it, which is exactly right: nothing has claimed the volume yet.
