@@ -2899,3 +2899,120 @@ fn fsck_f2fs_accepts_a_file_written_after_creation() {
         String::from_utf8_lossy(&dump.stderr)
     );
 }
+
+/// Growing an inline file past its capacity converts it to block-backed storage in place, and the
+/// reference tools accept the result.
+///
+/// The conversion moves a file's content out of the inode's own address array and into blocks, which
+/// changes `i_inline`, every entry of `i_addr` and `i_blocks` in one step.  If any of them disagrees
+/// with what the tree says, `fsck.f2fs` is what notices.
+#[test]
+fn fsck_f2fs_accepts_a_converted_inline_file() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-converted.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(256 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    let ino = {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        let ino = w.create_file(3, b"converted.bin", b"tiny").expect("create inline");
+        w.commit().expect("commit");
+        ino
+    };
+    // Well past the inline capacity, so the file stops being inline.
+    let big: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        w.write_at(ino, 0, &big).expect("grow inline file");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    {
+        let fs = f2fs_core::F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        assert!(!inode.i.has_inline_data(), "the file is block-backed now");
+        let mut buf = vec![0u8; big.len()];
+        assert_eq!(fs.read(&inode, 0, &mut buf).expect("read"), big.len());
+        assert_eq!(buf, big);
+    }
+
+    let fsck = std::process::Command::new("fsck.f2fs")
+        .arg("-f")
+        .arg(&image)
+        .output()
+        .expect("run fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+    assert!(
+        !text.contains("[ASSERT]") && !text.contains("[FIX]"),
+        "fsck.f2fs had to correct a converted inline file:\n{text}"
+    );
+}
+
+/// A write whose pointer lives in a **direct node** -- past the inode's own addresses -- is a volume
+/// the reference tools accept, hole and all.
+///
+/// This is the first write path that allocates a *node* rather than only data blocks, so it adds a
+/// NAT entry, an SSA entry of type node, and a `i_nid[0]` the tree has to agree with.  `fsck.f2fs`
+/// recomputes all of it.
+#[test]
+fn fsck_f2fs_accepts_a_write_through_a_direct_node() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-directnode.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(256 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    let ino = {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        let ino = w.create_file(3, b"direct.bin", b"").expect("create empty");
+        w.commit().expect("commit");
+        ino
+    };
+    let block = 1000u64;
+    let payload: Vec<u8> = (0..100u32).map(|i| (i % 251) as u8).collect();
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("open writer");
+        w.write_at(ino, block * 4096, &payload).expect("write through a direct node");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    {
+        let fs = f2fs_core::F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        assert_ne!(inode.i.i_nid[0], 0, "a direct node holds the pointer");
+        let mut buf = vec![0u8; payload.len()];
+        fs.read(&inode, block * 4096, &mut buf).expect("read back");
+        assert_eq!(buf, payload);
+    }
+
+    let fsck = std::process::Command::new("fsck.f2fs")
+        .arg("-f")
+        .arg(&image)
+        .output()
+        .expect("run fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+    assert!(
+        !text.contains("[ASSERT]") && !text.contains("[FIX]"),
+        "fsck.f2fs had to correct a write through a direct node:\n{text}"
+    );
+    assert!(text.contains("[Ok..]"), "fsck never reached its verdict:\n{text}");
+}
