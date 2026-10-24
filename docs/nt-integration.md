@@ -918,6 +918,29 @@ to load.  So the optimized i386 image is not shippable, and `build-driver.sh` no
 optimisation level so the unoptimized one can be built deliberately for a VM run rather than by
 accident.
 
+**Four hypotheses have now been tested and rejected**, which narrows it even though it is not solved:
+
+* *the CRT libraries* -- rejected; and the `-O1`/`-O2` link failures that suggested them were a stale
+  import library;
+* *`--as-needed`* -- could never have helped, since rustc puts late link arguments ahead of a crate's
+  `link-arg`s;
+* *stale artifacts* -- the measurements above are all from `rm -rf target/i386...` first;
+* *the minimal repro* -- a crate with the same shape (`cdylib` + `rlib`, a local table of
+  `extern "system"` handlers, one extern call inside them) keeps the reference at `-O0`, `-O1` and
+  `-O2`, so nothing as simple as the shape reproduces it.
+
+One genuine defect **was** found and fixed on the way: `DriverEntry` took `&mut *driver_object`, which
+promises exclusivity, and then stored that same raw pointer into a static while the reference was still
+live -- undefined behaviour that a compiler is entitled to exploit.  The dispatch table is now filled
+through raw pointers with `write_volatile`, which is what a device object needs anyway.  That fix did
+**not** restore the import, so it was a real bug and not the cause.
+
+What the failing build does say, in terms that are measured: the handler functions themselves are gone
+from the optimized object, while `close`, `query_information` and `flush_buffers` survive, and
+`DriverEntry` stores nothing into the dispatch table.  So the next question is why that store sequence
+is eliminated at `-O1` on i386 and not on x86-64 -- `-C codegen-units=1` is the obvious next probe,
+since the handlers live in different codegen units from `DriverEntry`.
+
 The next probe is the minimal repro that was written down two rounds ago and not yet built:
 `crate-type = ["cdylib", "rlib"]`, a local table of `extern "system"` function pointers, and one
 `extern` call inside a handler, compiled for i386 at `-O0` and `-O1`.  If that reproduces, it is a

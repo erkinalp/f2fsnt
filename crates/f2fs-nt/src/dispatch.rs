@@ -807,17 +807,26 @@ pub unsafe extern "system" fn DriverEntry(
     if driver_object.is_null() {
         return ffi::STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: checked non-null, and the loader guarantees a `DRIVER_OBJECT` for
-    // the duration of `DriverEntry`.
-    let driver = unsafe { &mut *driver_object };
+    // **No `&mut` here, deliberately.**  Earlier versions did `let driver = &mut *driver_object;`
+    // and filled `MajorFunction` through it.  A `&mut` promises exclusivity (`noalias`), and this
+    // function then stores the same raw pointer into a static while that reference is still live --
+    // which is undefined behaviour, and the compiler was entitled to assume nothing else wrote
+    // through the reference.  At `-O1` and above on i386 it did exactly that: the stores of every
+    // handler vanished, all the handlers became unreachable, and the image lost every import only
+    // they referenced -- including `IoCompleteRequest`.  There is now no reference at all, only raw
+    // pointers, and `write_volatile` because an unoptimizable store is what a device object needs.
 
     // Every major the contract requires gets a handler.  A missing slot is not a
     // graceful failure: the I/O manager calls it, and a null pointer bit-casts to
     // whatever follows.  `majors::MAJORS` is the list, and a test asserts it
     // covers the required set.
     let stub: IrpHandler = not_implemented;
-    for slot in driver.MajorFunction.iter_mut() {
-        *slot = Some(stub);
+    let slots: *mut Option<IrpHandler> =
+        unsafe { core::ptr::addr_of_mut!((*driver_object).MajorFunction[0]) };
+    for i in 0..majors::DISPATCH_TABLE_LEN {
+        // SAFETY: `slots` points at `MajorFunction[0]` of the loader's driver object, which is live
+        // for the whole of `DriverEntry`, and `i` stays inside the array.
+        unsafe { core::ptr::write_volatile(slots.add(i), Some(stub)) };
     }
     // And the ones that exist replace the stub.
     let implemented: [(u8, IrpHandler); 11] = [
@@ -837,7 +846,13 @@ pub unsafe extern "system" fn DriverEntry(
     // by a typo here.
     for (code, handler) in implemented {
         debug_assert!(majors::INSTALLED_MAJORS.contains(&code));
-        driver.MajorFunction[code as usize] = Some(handler);
+        // SAFETY: as above -- a volatile store into the driver object's own dispatch table.
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*driver_object).MajorFunction[code as usize]),
+                Some(handler),
+            );
+        }
     }
     // Remembered for `IoCreateDevice`, which a mount handler needs and this one has.
     DRIVER_OBJECT.store(driver_object.cast(), core::sync::atomic::Ordering::Release);
