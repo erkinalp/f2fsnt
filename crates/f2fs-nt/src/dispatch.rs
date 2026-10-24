@@ -687,7 +687,14 @@ unsafe extern "system" fn mount_volume(_control: Pvoid, irp_ptr: Pvoid) -> NTSTA
         let extension = &mut *(*volume.cast::<crate::irp::DeviceObject>())
             .device_extension()
             .cast::<VolumeContext>();
-        *extension = VolumeContext { facts, total_blocks: block_count, mount: Some(mount) };
+        // `core::ptr::write`, not assignment.  `*extension = ...` would *drop* the value already
+        // there -- device-extension memory the allocator handed over uninitialised -- and
+        // `VolumeContext` owns a `Box<dyn BlockDevice>`, so that drop reads a garbage data pointer
+        // and a garbage vtable.  It panicked on the first real mount.
+        core::ptr::write(
+            extension,
+            VolumeContext { facts, total_blocks: block_count, mount: Some(mount) },
+        );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.
         (*vpb).set_device_object(volume);
         (*vpb).set_serial_number(0x1234_5678);

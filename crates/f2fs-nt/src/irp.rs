@@ -78,8 +78,14 @@ impl IoStackLocation {
     }
 
     fn ptr_at(&self, offset: usize) -> *mut c_void {
+        // Pointer-width, for the same reason as `usize_at`: a hard-coded eight works on x86-64 and
+        // panics on i386, where a pointer is four bytes.  Measured offsets are the same on both, the
+        // *width* of what sits at them is not.
+        let width = core::mem::size_of::<usize>();
         let raw = usize::from_le_bytes(
-            self.bytes[offset..offset + 8].try_into().expect("eight bytes"),
+            self.bytes[offset..offset + width]
+                .try_into()
+                .expect("a pointer-sized slice"),
         );
         raw as *mut c_void
     }
@@ -223,7 +229,18 @@ impl Irp {
     }
 
     fn usize_at(&self, offset: usize) -> usize {
-        usize::from_le_bytes(self.bytes[offset..offset + 8].try_into().expect("eight bytes"))
+        // **`size_of::<usize>()`, not a hard-coded 8.**  Slicing eight bytes and converting them to a
+        // `usize` works on x86-64, where both are eight, and panics on i386, where the slice is eight
+        // bytes and the target array is four: `TryFromSliceError`.  That is a field that is
+        // `ULONG_PTR` on the target side, so four on i386 is the *correct* width -- only the slice
+        // length was wrong.  It cost a mount that panicked with `eight bytes: TryFromSliceError(())`,
+        // a message the panic handler had just been taught to print; on x86-64 no test can reach it.
+        let width = core::mem::size_of::<usize>();
+        usize::from_le_bytes(
+            self.bytes[offset..offset + width]
+                .try_into()
+                .expect("a usize-sized slice"),
+        )
     }
 
     fn set_u32_at(&mut self, offset: usize, value: u32) {
@@ -231,7 +248,8 @@ impl Irp {
     }
 
     fn set_usize_at(&mut self, offset: usize, value: usize) {
-        self.bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        let width = core::mem::size_of::<usize>();
+        self.bytes[offset..offset + width].copy_from_slice(&value.to_le_bytes());
     }
 
     /// `AssociatedIrp.SystemBuffer`, the buffer of a buffered request.
@@ -299,7 +317,14 @@ impl Vpb {
     /// `RealDevice`, the device the volume lives on.
     #[must_use]
     pub fn real_device(&self) -> *mut c_void {
-        let raw = usize::from_le_bytes(self.bytes[crate::measured::VPB_REALDEVICE..crate::measured::VPB_REALDEVICE + 8].try_into().expect("eight bytes"));
+        // A pointer, so pointer-width: eight only on x86-64.  The *offset* is measured and the same
+        // on both architectures; the width of what sits at it is not.
+        let width = core::mem::size_of::<usize>();
+        let raw = usize::from_le_bytes(
+            self.bytes[crate::measured::VPB_REALDEVICE..crate::measured::VPB_REALDEVICE + width]
+                .try_into()
+                .expect("a pointer-sized slice"),
+        );
         raw as *mut c_void
     }
 
@@ -349,8 +374,13 @@ impl UnicodeString {
     /// `Buffer`.
     #[must_use]
     pub fn buffer(&self) -> *const u16 {
+        // `US_BUFFER` is measured per architecture (8 on x86-64, 4 on i386) and so is the width.
+        let width = core::mem::size_of::<usize>();
+        let at = crate::measured::US_BUFFER;
         let raw = usize::from_le_bytes(
-            self.bytes[8..8 + 8].try_into().expect("eight bytes"),
+            self.bytes[at..at + width]
+                .try_into()
+                .expect("a pointer-sized slice"),
         );
         raw as *const u16
     }

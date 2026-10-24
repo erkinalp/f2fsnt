@@ -911,3 +911,31 @@ Services)` in the boot menu sets `/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200`): `sc
 
 What is *not* proved yet: the driver registers but has not been given a volume, so `IRP_MN_MOUNT_VOLUME`
 has not run and no file has been read through it. That is the next step.
+
+### The mount path, on a real kernel: three bugs it found
+
+`IopMountVolume` **is delivered** to this driver -- the ReactOS kernel stack in the debug log goes
+`IopParseDevice -> IopCheckVpbMounted -> IopMountVolume -> IofCallDriver -> f2fs.sys`, so the mount
+request arrives and the handler runs.  Three defects surfaced the moment it did, none of which any
+x86-64 test can reach:
+
+**1. The panic handler printed nothing useful.**  It wrote a fixed string, so the first boot-time panic
+read `f2fs.sys: PANIC -- stopping` -- enough to know the driver died, useless for finding out why. It now
+formats `PanicInfo` through a fixed buffer (the allocator may be what failed, so it must not allocate)
+and prints the message and the source location.  The very next run reported
+`panicked at crates/f2fs-nt/src/irp.rs:226:72: eight bytes: TryFromSliceError(())`, which was the bug.
+
+**2. `*extension = VolumeContext { .. }` in the mount handler was undefined behaviour.**  Assignment
+through a `&mut` into device-extension memory *drops the value already there* -- memory the I/O manager
+handed over uninitialised -- and `VolumeContext` owns a `Box<dyn BlockDevice>`, so the drop reads a
+garbage data pointer and a garbage vtable.  It is `core::ptr::write` now.
+
+**3. Pointer- and `usize`-width reads were hard-coded to eight bytes.**  `irp.rs` read eight bytes and
+converted to `usize` (`IoStatus.Information`), and did the same for three pointer fields (`RealDevice`,
+`UnicodeString.Buffer`, and the generic `ptr_at`).  Every one of those is four bytes on i386, so the
+slice was the wrong length and `try_into` panicked.  They now use `size_of::<usize>()`.  **No test on
+this host can see this**: the host is x86-64, where eight is correct.
+
+After those three, the failure changed from a panic to a **page fault inside the driver** with
+`IopMountVolume` still in the stack -- so the mount is genuinely being processed and something in the
+block-device path is wrong. That is where it stands.

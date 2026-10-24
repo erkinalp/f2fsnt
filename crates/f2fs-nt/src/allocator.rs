@@ -90,18 +90,49 @@ pub fn outstanding() -> usize {
 #[global_allocator]
 static GLOBAL: PoolAllocator = PoolAllocator;
 
+/// A `core::fmt::Write` over a fixed buffer.
+///
+/// A panic message has to reach `DbgPrint` without allocating, because the allocator is one of the
+/// things that can be what panicked.  `DbgPrint` takes a C string, so a NUL inside the message would
+/// truncate it and is replaced.
+struct PanicBuffer {
+    bytes: [u8; 320],
+    len: usize,
+}
+
+impl core::fmt::Write for PanicBuffer {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.as_bytes() {
+            if self.len + 1 >= self.bytes.len() {
+                return Err(core::fmt::Error);
+            }
+            self.bytes[self.len] = if *byte == 0 { b'?' } else { *byte };
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
 /// The kernel has no unwinding, so a panic is fatal and must be reported rather
 /// than silently spin.
+///
+/// It prints **what and where**, not just that it happened.  The first version printed a fixed string,
+/// and when the mount path panicked at boot the log said only `f2fs.sys: PANIC -- stopping` -- enough
+/// to know the driver had died and useless for finding out why.  `PanicInfo`'s `Display` carries the
+/// message and the source location, which is exactly what the next reader needs.
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     // A real driver would call `KeBugCheckEx` with a code its family allocates; choosing one from
     // memory is the kind of guess this project refuses elsewhere, and it is recorded as an open item
     // in `docs/nt-integration.md`.
     //
     // Printing first matters: the kernel debug log is this driver's only observability, and a panic
     // that spins silently is indistinguishable from a hang for anybody reading it.
-    // SAFETY: a static NUL-terminated byte string with no arguments.
-    unsafe { ffi::DbgPrint(c"f2fs.sys: PANIC -- stopping".as_ptr().cast()) };
+    let mut message = PanicBuffer { bytes: [0; 320], len: 0 };
+    let _ = core::fmt::write(&mut message, format_args!("f2fs.sys: PANIC -- {info}"));
+    message.bytes[message.len] = 0;
+    // SAFETY: the buffer is NUL-terminated above and `DbgPrint` takes a C string with no arguments.
+    unsafe { ffi::DbgPrint(message.bytes.as_ptr().cast()) };
     loop {
         core::hint::spin_loop();
     }
