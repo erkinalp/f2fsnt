@@ -965,3 +965,36 @@ those structures living behind a `Box` on the paths a dispatch handler reaches, 
 off the dispatch stack.  **Nothing on this host can see it**: 4 KB frames are free in a user process, so
 every test passes and the driver faults on the first real mount.  It is recorded here as the next task
 rather than guessed at.
+
+### The stack budget, and why the fix is not "box the structs"
+
+`scripts/stack-budget.py <image>` reports every function whose frame exceeds a limit, from the image's
+own `sub $N,%esp` instructions.  On the current build it finds **24 functions over 900 bytes**, the
+largest being 4080 (`max_inline_content`, `Writer::create_file`), 4072 (`Node::inode`) and 3432
+(`probe_volume`).
+
+My first instinct -- box the big structures -- **does not work**, and the reasons are worth writing down
+before anyone tries it again:
+
+* the big structures are `on_disk!` types whose *size is the disk layout*.  `F2fsNode` is
+  `body: [u8; NODE_BODY_SIZE]` because a node block is a node block; boxing the field would break the
+  one property that macro exists to guarantee, and the copy is the parse.
+* `f2fs-core` is `#![forbid(unsafe_code)]`, so the zero-copy ways out -- writing into
+  `MaybeUninit` slots, overlaying a block buffer with the struct -- are not available to it.
+* a worker thread does **not** help either: kernel threads get the same kernel stack, so moving the
+  work off the dispatch thread changes nothing about the budget.
+
+What *does* remain is one of:
+
+1. **a frame-frugal core** -- thread a single destination through the parse so at most one 3-4 KB value
+   is live at a time.  This is the honest fix and a large refactor: `Superblock::read` currently nests
+   four copies (`read` -> `read_copy` -> `read_raw` -> `pod::read`), which is ~12 KB of temporaries
+   before the kernel's own frames are counted.
+2. **a dedicated stack for driver entry points** -- allocate pool memory, switch the stack pointer for
+   the duration of a handler, switch back.  Contained to `f2fs-nt`, which already uses `unsafe`
+   freely, but it is raw stack manipulation in a driver and has to think about what happens if a fault
+   or an interrupt arrives while on that stack.
+
+The measurement tool is committed first so that either fix can be *shown* to work: the acceptance test
+is that no function in the image exceeds a stated budget, which is a check that runs on the host in a
+second and would have caught this before the driver ever booted.
