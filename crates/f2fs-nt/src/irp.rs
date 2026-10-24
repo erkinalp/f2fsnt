@@ -142,6 +142,19 @@ impl IoStackLocation {
         self.u16_at(crate::measured::CREATE_SHARE)
     }
 
+    /// `Parameters.SetFile.Length`.
+    #[must_use]
+    pub fn set_information_length(&self) -> u32 {
+        self.u32_at(crate::measured::SETFILE_LENGTH)
+    }
+
+    /// `Parameters.SetFile.FileInformationClass`, at the aligned offset rather than four past the
+    /// length: the headers put it at 16 on x86-64 and 8 on i386, measured.
+    #[must_use]
+    pub fn set_information_class(&self) -> u32 {
+        self.u32_at(crate::measured::SETFILE_CLASS)
+    }
+
     /// `Parameters.MountVolume.Vpb`, the volume parameter block being offered.
     #[must_use]
     pub fn mount_vpb(&self) -> *mut Vpb {

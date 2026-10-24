@@ -22,6 +22,9 @@ pub const CREATE_SHARE: usize = 26;
 /// Measured: `dev_flags`.
 pub const DEV_FLAGS: usize = 48;
 
+/// Measured: `disp_size`.
+pub const DISP_SIZE: usize = 1;
+
 /// Measured: `do_buffered_io`.
 pub const DO_BUFFERED_IO: usize = 4;
 
@@ -33,6 +36,9 @@ pub const DO_DIRECT_IO: usize = 16;
 
 /// Measured: `do_size`.
 pub const DO_SIZE: usize = 328;
+
+/// Measured: `eof_size`.
+pub const EOF_SIZE: usize = 8;
 
 /// Measured: `file_device_disk`.
 pub const FILE_DEVICE_DISK: usize = 7;
@@ -109,6 +115,9 @@ pub const MOUNT_VPB: usize = 8;
 /// Measured: `paged_pool`.
 pub const PAGED_POOL: usize = 1;
 
+/// Measured: `pos_size`.
+pub const POS_SIZE: usize = 8;
+
 /// Measured: `qd_class`.
 pub const QD_CLASS: usize = 24;
 
@@ -141,6 +150,12 @@ pub const READ_LENGTH: usize = 8;
 
 /// Measured: `read_offset`.
 pub const READ_OFFSET: usize = 24;
+
+/// Measured: `setfile_class`.
+pub const SETFILE_CLASS: usize = 16;
+
+/// Measured: `setfile_length`.
+pub const SETFILE_LENGTH: usize = 8;
 
 /// Measured: `synchronization_event`.
 pub const SYNCHRONIZATION_EVENT: usize = 1;

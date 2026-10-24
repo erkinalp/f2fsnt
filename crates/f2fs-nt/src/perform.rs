@@ -353,6 +353,80 @@ pub fn write(
     Ok(written)
 }
 
+/// Sets a file's end of file, extending it with zeros or shrinking it.
+///
+/// This is `FileEndOfFileInformation`'s operation, and the core's `truncate` is exactly it -- except
+/// that `truncate` refuses to *extend*, because extension belongs to the write path.  Extending here
+/// is done the way NT does it: write zeros, which allocates the blocks a caller asked to be reserved.
+/// A write of zeros is not free, and it is what "allocate this much" means on a filesystem with no
+/// reservation concept.
+///
+/// # Errors
+/// As [`read`] and [`write`].
+pub fn set_end_of_file(
+    volume: &VolumeContext,
+    ino: u32,
+    size: u64,
+) -> core::result::Result<(), i32> {
+    let _held = crate::gate::enter();
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    {
+        let fs = mount.open()?;
+        let inode = fs.inode(ino).map_err(map_error)?;
+        if inode.is_dir() {
+            return Err(status::STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let current = inode.size();
+        if size == current {
+            return Ok(());
+        }
+        if size < current {
+            drop(fs);
+            let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+            writer.truncate(ino, size).map_err(map_error)?;
+            writer.commit().map_err(map_error)?;
+            return Ok(());
+        }
+        drop(fs);
+        // Extending: the bytes between the old end and the new one are zeros, written for real.
+        let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+        let zeros = alloc::vec![0u8; 64 * 1024];
+        let mut at = current;
+        while at < size {
+            let n = usize::try_from((size - at).min(zeros.len() as u64)).unwrap_or(0);
+            writer.write_at(ino, at, &zeros[..n]).map_err(map_error)?;
+            at += n as u64;
+        }
+        writer.commit().map_err(map_error)?;
+    }
+    Ok(())
+}
+
+/// Removes a name from a directory and releases what it referred to.
+///
+/// `FileDispositionInformation` with `DeleteFile` set is this.  NT lets a caller delete a name while
+/// its own handle stays open, and deleting immediately does exactly that: the *name* is gone and the
+/// open handle keeps working, because it holds the inode rather than the dentry.
+///
+/// # Errors
+/// As [`create`].
+pub fn remove(
+    volume: &VolumeContext,
+    parent_ino: u32,
+    name: &[u8],
+) -> core::result::Result<(), i32> {
+    let _held = crate::gate::enter();
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+    writer.unlink(parent_ino, name).map_err(map_error)?;
+    writer.commit().map_err(map_error)?;
+    Ok(())
+}
+
 /// What a create did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
@@ -911,6 +985,59 @@ mod tests {
             write(&bare, 1, 0, b"x"),
             Err(status::STATUS_NOT_IMPLEMENTED),
             "no mount, no write"
+        );
+    }
+
+    /// Setting the end of a file shrinks it and extends it, and both are visible to a reader.
+    #[test]
+    fn setting_the_end_of_file_shrinks_and_extends() {
+        let volume = volume();
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+        let outcome = create(&volume, "/eof.bin", action, step, 0).expect("create");
+        write(&volume, outcome.ino, 0, b"hello world").expect("write 11 bytes");
+
+        // Shrink to five: the core's truncate is exactly this.
+        set_end_of_file(&volume, outcome.ino, 5).expect("shrink");
+        let mut buf = [0u8; 16];
+        assert_eq!(read(&volume, outcome.ino, 0, &mut buf).expect("read"), 5);
+        assert_eq!(&buf[..5], b"hello");
+
+        // Extend: the bytes between are zeros, written for real.
+        set_end_of_file(&volume, outcome.ino, 5000).expect("extend");
+        let mut tail = [0xFFu8; 16];
+        let n = read(&volume, outcome.ino, 4990, &mut tail).expect("read tail");
+        assert_eq!(n, 10);
+        // Only the bytes the read filled: the rest of the buffer is the sentinel, untouched.  This
+        // is the third test in this project whose assertion covered a window wider than the read.
+        assert!(tail[..n].iter().all(|b| *b == 0), "the extension is zeros: {:?}", &tail[..n]);
+
+        // And a directory cannot have its end set.
+        assert_eq!(
+            set_end_of_file(&volume, 3, 0),
+            Err(status::STATUS_INVALID_DEVICE_REQUEST)
+        );
+    }
+
+    /// Removing a name takes it out of its parent, and the filesystem says so afterwards.
+    #[test]
+    fn removing_a_name_takes_it_out_of_the_directory() {
+        let volume = volume();
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+        let outcome = create(&volume, "/gone.bin", action, step, 0).expect("create");
+        assert_eq!(resolve(&volume, "/gone.bin").expect("resolve").0, Presence::File);
+
+        remove(&volume, 3, b"gone.bin").expect("remove");
+        assert_eq!(
+            resolve(&volume, "/gone.bin").expect("resolve").0,
+            Presence::Missing,
+            "the name is gone from the root"
+        );
+        // The inode it named is gone too, which is what `unlink`'s accounting is about -- and the
+        // status says so: the inode cannot be read because there is no longer one to read.
+        assert_eq!(
+            read(&volume, outcome.ino, 0, &mut [0u8; 4]),
+            Err(status::STATUS_OBJECT_NAME_NOT_FOUND),
+            "the inode the name referred to is gone"
         );
     }
 

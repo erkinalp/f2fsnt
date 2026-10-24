@@ -13,6 +13,8 @@
 
 use core::ffi::c_void;
 
+use alloc::vec::Vec;
+
 use crate::serve::FileFacts;
 use crate::serve::VolumeFacts;
 
@@ -38,6 +40,14 @@ pub struct FileContext {
     /// Whether the inode is a directory, which decides whether a directory enumeration is
     /// answerable at all.
     pub is_directory: bool,
+    /// The directory this name was created in, and the name itself.
+    ///
+    /// A `FileContext` names an inode, and two operations need the *name* rather than the inode:
+    /// deleting (which removes a dentry from its parent) and renaming.  `IRP_MJ_CREATE` knows both, so
+    /// it is the only place they can be recorded.
+    pub parent_ino: u32,
+    /// The last component of the path this handle was opened by.
+    pub name: alloc::vec::Vec<u8>,
     /// Where the next directory enumeration on this handle resumes.
     ///
     /// NT has no per-request position for the ordinary directory classes -- a null file name means
@@ -111,7 +121,14 @@ mod tests {
     /// from it.
     #[test]
     fn a_context_comes_back_as_itself() {
-        let context = FileContext { ino: 42, facts: facts(), is_directory: false, directory_cursor: 0 };
+        let context = FileContext {
+            ino: 42,
+            facts: facts(),
+            is_directory: false,
+            parent_ino: 3,
+            name: b"name".to_vec(),
+            directory_cursor: 0,
+        };
         let leaked = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(context.clone()));
         // SAFETY: `leaked` is a `FileContext` this test owns, and it outlives the read.
         let read = unsafe { FileContext::from_fs_context(leaked.cast::<c_void>()) }.expect("a context");

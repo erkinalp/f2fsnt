@@ -213,10 +213,24 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         Err(status) => return unsafe { fail(irp, status) },
     };
     let is_directory = facts.standard.directory != 0;
+    // The parent and the last component, because deleting a name and renaming one need the *name*
+    // rather than the inode -- and create is the only request that knows it.
+    let (parent_ino, name) = match crate::perform::split(text) {
+        Some((parent_path, name)) => {
+            let parent = match crate::perform::resolve(volume, parent_path) {
+                Ok((_, ino)) => ino,
+                Err(status) => return unsafe { fail(irp, status) },
+            };
+            (parent, name.as_bytes().to_vec())
+        }
+        None => (0, alloc::vec::Vec::new()),
+    };
     let context = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(FileContext {
         ino: outcome.ino,
         facts,
         is_directory,
+        parent_ino,
+        name,
         // A fresh handle's directory scan starts at the beginning.
         directory_cursor: 0,
     }));
@@ -293,6 +307,72 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         }
         Ok(read) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, read);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
+}
+
+/// Serves `IRP_MJ_SET_INFORMATION`.
+///
+/// Two classes are served.  `FileEndOfFileInformation` is the core's `truncate` when it shrinks, and a
+/// real zero-write when it grows -- because "allocate this much" on a filesystem with no reservation
+/// concept means writing the blocks.  `FileDispositionInformation` with the byte set is `unlink`: NT
+/// lets a caller delete a *name* while its own handle stays open, and deleting immediately is exactly
+/// that, because the handle holds the inode rather than the dentry.
+///
+/// `FileRenameInformation` is **refused with a reason**: its structure, `FILE_RENAME_INFORMATION`, is
+/// not declared in the mingw DDK headers this project measures against, and every structure here is
+/// measured rather than recalled.  A rename lands when its layout can be measured from a header that
+/// declares it, which is the same standard `STATUS_WRONG_VOLUME`'s value and `i_blocks`'s rule meet.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a set-information request.
+unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let length = stack.set_information_length() as usize;
+    let class = stack.set_information_class();
+    let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let outcome = match class {
+        classes::FILE_END_OF_FILE_INFORMATION => {
+            if length < 8 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            let size = u64::from_le_bytes(buffer[..8].try_into().expect("eight bytes"));
+            crate::perform::set_end_of_file(volume, context.ino, size)
+        }
+        classes::FILE_DISPOSITION_INFORMATION => {
+            if length < 1 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            if buffer[0] == 0 {
+                // Clearing the flag is a no-op: nothing was marked.
+                Ok(())
+            } else {
+                crate::perform::remove(volume, context.parent_ino, &context.name)
+            }
+        }
+        _ => return unsafe { fail(irp, classes::unserved_class()) },
+    };
+    match outcome {
+        Ok(()) => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             // SAFETY: completing is the last thing a handler does with its IRP.
             unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_SUCCESS
@@ -692,11 +772,12 @@ pub unsafe extern "system" fn DriverEntry(
         *slot = Some(stub);
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 8] = [
+    let implemented: [(u8, IrpHandler); 9] = [
         (majors::IRP_MJ_CREATE, create),
         (majors::IRP_MJ_CLOSE, close),
         (majors::IRP_MJ_READ, read),
         (majors::IRP_MJ_WRITE, write),
+        (majors::IRP_MJ_SET_INFORMATION, set_information),
         (majors::IRP_MJ_QUERY_INFORMATION, query_information),
         (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
         (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
