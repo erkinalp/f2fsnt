@@ -86,16 +86,44 @@ remote *file access* is an RDBSS redirector, which is a different driver model a
 
 ## 5. Shadow copy over checkpoints
 
-F2FS has a natural quiesce point -- a checkpoint is a consistent state by construction -- and that is
-exactly what a VSS provider needs to *freeze* on.  The honest design follows from one fact about F2FS:
-its **two** checkpoints alternate, so an existing checkpoint cannot be pinned while the filesystem
-keeps running.  A VSS provider therefore has to take a **full** snapshot (VSS supports this) under a
-freeze, not a copy-on-write one -- COW would need a filter driver watching changed blocks, which is a
-separate project.
+F2FS is a **log-structured** filesystem: a write never edits a block, it appends to a current segment
+(`mutate.rs` says so in its own words, and its allocation is append-only).  That gives a snapshot
+something btrfs has to implement and F2FS gets for free -- **the data blocks are already
+copy-on-write**, because the old ones are never touched again.  A snapshot is therefore not a copy of
+the volume; it is a **root, plus the promise that the things that root points at are not reclaimed.**
 
-The freeze itself is cheap here: the volume gate already serialises every operation, so "frozen" is a
-state on top of it, not new machinery.  Verified by mounting the snapshot and running `fsck.f2fs` and
-`dump.f2fs` against it, which is the same standard the rest of the project holds to.
+The **root** is the checkpoint, and the alternation problem is real but cheap to solve: a checkpoint is
+two 4 KiB blocks, so the snapshot keeps its own copy of the pair rather than trying to pin one of the
+filesystem's.  What is *not* cheap, and is the part that makes this a real design rather than a
+pseudo-filesystem, is the metadata that F2FS **does** update in place:
+
+* **the NAT is updated in place.** A node's block address is rewritten in its NAT block, so an old
+  mapping is destroyed by the next write to it.  A snapshot needs a **shadow NAT**: copy-on-write of
+  the NAT blocks the live tree changes, and nothing else.
+* **the SIT is updated in place** for the same reason -- the valid-block bitmap of a segment is
+  rewritten as blocks are added and invalidated -- so a snapshot needs a **shadow SIT**.
+* **the SSA need not be shadowed**: it is written when a block is allocated and describes that block
+  for a segment's lifetime, and a pinned segment is never reused.
+* **the data segments must be pinned**: GC relocates live blocks out of a segment and then frees it,
+  and that relocation destroys the snapshot's data.  Pinning is the whole safety property.
+
+None of that is exotic: the NAT entry is four bytes and the SIT entry is a handful, so a shadow of only
+the blocks the live tree touches is small -- which is the reason this is worth doing instead of the
+full-copy provider an earlier version of this document proposed.  F2FS also already has the concept at
+file granularity (`F2FS_IOC_SET_PIN_FILE`/`GET_PIN_FILE` in `linux/f2fs.h`), so pinned things being
+exempt from relocation is native behaviour, not something invented here.
+
+**The honest cost is compatibility, and it is the whole cost.**  A pinned segment looks *free* to any
+other F2FS implementation: `fsck.f2fs` would "repair" it and the Linux kernel would reuse it, either
+of which destroys the snapshot.  So this needs a **`FEATURE_*` bit**, and the rule that a volume with
+it is only safe under a driver that understands it -- which is exactly the discipline
+`ALLOWED_WRITE_FEATURES` already enforces, refusing to write a feature bit whose code does not exist.
+An alternative that avoids the new bit is to hold the pinning outside the volume, but it has to be
+durable across a crash, which puts it back on disk.
+
+Verified the same way as everything else: mount the snapshot, and require `fsck.f2fs` and `dump.f2fs`
+to agree with it -- for a shadow-copied volume, that is the difference between a snapshot and a
+plausible-looking corruption.
 
 ## 6. Shell and tool UI
 
