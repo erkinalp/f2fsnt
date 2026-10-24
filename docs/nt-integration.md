@@ -837,7 +837,27 @@ clean), the CRT startup object (`startup.rs` broke that chain, and it *is* what 
 KERNEL32), `--gc-sections` (`--no-gc-sections` changes nothing), and a missing declaration (one
 `extern "system"` entry, no shadowing, no `cfg` on the call sites).
 
-**What is left** is a codegen difference between the two i386 and x86-64 builds of the same crate,
+**Where it comes from: the optimization level.**  The same crate, same target, same flags, built at
+`-C opt-level=0` instead of the release `-O3`:
+
+```
+-O0:  U _IoCompleteRequest@8      <- present
+-O3:  (absent)
+```
+
+And a five-line reproduction -- one `extern "system" fn IoCompleteRequest`, one call, no dependencies,
+`--emit=obj` so nothing links -- references `_IoCompleteRequest@8` at both `-O0` and `-O` on i386.
+So the declaration, the stdcall decoration and the target are all fine; what differs is what this
+crate's own optimized code keeps.  The reproduction is kept at
+`tools/nt-offsets/codegen-repro.rs` so the claim can be re-run rather than believed.
+
+That makes the next probe specific: `-C opt-level=2` and `-C opt-level=1` on the real crate, which
+brackets where the call is dropped and says whether this is a threshold or a general `-O3` behaviour.
+A workaround already exists if it is needed -- the driver built at `-O0` has every import it should --
+but an i386 driver that is only correct when unoptimized is not something to ship, so this is recorded
+as the defect it is.
+
+**What remains after that** is a codegen difference between the two i386 and x86-64 builds of the same crate,
 and the next probe is the one that has not been run: build the i686 object *without* `-Z build-std`
 and compare its undefined list, which separates "the std rebuild drops it" from "the i386 backend
 drops it". That is a question, not an answer, and it is written here so the next attempt starts from
