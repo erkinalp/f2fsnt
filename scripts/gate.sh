@@ -28,7 +28,11 @@ for crate in f2fs-core f2fs-host f2fs-cli f2fs-nt; do
     fi
     if [ "$failed_lines" -ne 0 ]; then
         echo "GATE FAIL: $crate has a failing suite"
+        # Say *which* test and *why*.  The first version of this only reported the count, so a
+        # flaky test could fail the gate and leave nothing behind to diagnose it with.
         grep -E '^test result: FAILED' <<<"$out" | head -3
+        sed -n '/^failures:$/,/^test result/p' <<<"$out" | head -20
+        grep -A6 'panicked at' <<<"$out" | head -20
         fail=1
     fi
     echo "$crate: $passed passed in $suites suites"

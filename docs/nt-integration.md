@@ -891,33 +891,35 @@ driver mounts one volume, where several volumes would need one per device extens
 The image is the evidence that it is wired: the x86-64 import table grew from twelve kernel imports to
 thirteen, and the new one is `KeSetEvent`.
 
-### The i386 `cdylib` object does not reference `IoCompleteRequest`; the `rlib` one does
+### The i386 build loses `IoCompleteRequest` when it is optimized, and only then
 
-An earlier version of this section blamed the CRT libraries and `--as-needed`.  That was **wrong**, and
-the measurements that corrected it are worth keeping because the wrong version was plausible and
-survived a commit.
+This section has now been wrong twice, and both times for the same reason, which is why the reason is
+the first thing written here: **stale artifacts**.  A `find` over `target/` matched objects from six
+earlier build directories, so measurements mixed builds that had never coexisted, and two confident
+conclusions came out of that -- first that the CRT libraries were at fault, then that the `cdylib`
+object never references the symbol at all.
 
-What is actually true, from building the real crate both ways:
+On a **clean** tree, measured:
 
-* the crate is declared `crate-type = ["cdylib", "rlib"]`, so cargo compiles it **twice**, and
-  `-C save-temps` leaves both sets of objects on disk.  `nm -u` over the union shows
-  `_IoCompleteRequest@8` at `-O0` -- but the reference belongs to the **rlib's** object;
-* the **`cdylib`** object, which is the one linked into the image, does not reference it at any
-  optimisation level: `-O0`, `-O1`, `-O2` and `-O3` all give zero;
-* `-Wl,--trace-symbol=IoCompleteRequest` on the link prints **nothing**, which is the decisive form of
-  that statement: the linker is not dropping the symbol, it is never asked for it;
-* the `.def` does declare `IoCompleteRequest@8`, and the import library is regenerated per architecture
-  by `scripts/build-driver.sh`, so neither of those is the problem.
+| build | objects | references `_IoCompleteRequest@8` | image imports |
+| --- | --- | --- | --- |
+| i386, `-C opt-level=0` | 2 | **yes** | **13, `DRIVER IMAGE OK`** |
+| i386, `-O1`, `-O2`, `-O3` | 2 | no | 12, no completion call |
+| x86-64, `-O3` | — | yes | 13, `DRIVER IMAGE OK` |
 
-So the i386 image has twelve kernel imports where x86-64 has thirteen, and the missing one is the
-completion call.  An image without it does not fail to load -- it would **hang every request**, which is
-the worst shape of defect this project has met: it builds, it passes the image check, and it is wrong.
+So the i386 driver is **correct when built unoptimized** and loses one import when it is optimized --
+one specific import, the completion call, while every neighbouring kernel call survives.  That is a
+narrow, reproducible codegen difference rather than a build-system problem, and the wrong versions are
+kept above because the way they were wrong is the useful part.
 
-Two things the earlier version got right and are worth keeping: the `-O1` and `-O2` builds *failing to
-link* was a **stale import library** (from before the event gate added `KeSetEvent`), not a CRT
-problem, and `--as-needed` could not have helped either way.
+What is *not* in doubt: an i386 image built optimized has twelve kernel imports where the unoptimized
+one has thirteen, and an image without the completion call **hangs every request** rather than failing
+to load.  So the optimized i386 image is not shippable, and `build-driver.sh` now takes an
+optimisation level so the unoptimized one can be built deliberately for a VM run rather than by
+accident.
 
-The next probe is now exact: `nm -u` on the **rlib's** object and on the **cdylib's** side by side, and
-a minimal crate with the same shape -- `crate-type = ["cdylib", "rlib"]`, a table of `extern "system"`
-functions, and one `extern` call inside them -- to see whether the cdylib half loses the call on i386
-with none of this project's code in the way.
+The next probe is the minimal repro that was written down two rounds ago and not yet built:
+`crate-type = ["cdylib", "rlib"]`, a local table of `extern "system"` function pointers, and one
+`extern` call inside a handler, compiled for i386 at `-O0` and `-O1`.  If that reproduces, it is a
+compiler question and belongs upstream; if it does not, something in this crate is being optimized in
+a way the repro is not.

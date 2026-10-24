@@ -22,6 +22,10 @@ export RUST_MIN_STACK=67108864   # rustc segfaults compiling this workspace belo
 # The architecture is an argument because the driver is built for two: x86-64, whose offsets this
 # project measured first, and i386, which is what ReactOS's official releases run.
 arch=${1:-x86_64}
+# The optimisation level is a parameter because it changes what the image contains: on i386 the
+# optimized build loses `IoCompleteRequest` (see docs/nt-integration.md), so the unoptimized one is
+# what a VM run needs, and it should be asked for rather than arrived at by accident.
+opt=${OPT_LEVEL:-3}
 target="$arch-pc-windows-gnu"
 
 # The ntoskrnl import library is generated per architecture: an import library names its thunks for
@@ -39,8 +43,12 @@ python3 scripts/make-ntoskrnl-def.py "$([ "$arch" = i686 ] && echo i386 || echo 
 
 # The import library path comes from `.cargo/config.toml`, per target; putting it on `RUSTFLAGS`
 # here would apply it to every crate including `core`, which is not a link and does not want it.
-cargo +nightly build -j "${JOBS:-2}" --release -p f2fs-nt --target "$target" \
-    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
+# `cargo rustc`, not `cargo build`: the optimisation level is a rustc flag and belongs after `--`.
+# It applies to this crate only, which is what is wanted -- the workspace's dependencies keep the
+# profile's own level.
+cargo +nightly rustc -j "${JOBS:-2}" --release -p f2fs-nt --target "$target" \
+    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem \
+    -- -C "opt-level=$opt"
 
 built="target/$target/release/f2fs_nt.dll"
 out="target/$target/release/f2fs.sys"
