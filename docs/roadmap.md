@@ -34,12 +34,31 @@ if (GetProcAddress(hMod, "FormatEx"))   ...   /* a formatter */
 thing `format`, `chkdsk` and Disk Management all reach.  That is one DLL, not three products.
 
 **`FormatEx`** reuses `f2fs-core::format`, which already exists and is oracle-tested against
-`mkfs.f2fs` and `dump.f2fs` on every run.  The interesting part is the **parameter set**: F2FS has
-**no cluster or allocation unit** -- its unit is the 4 KiB block and its layout unit is the 2 MiB
-segment -- so a format dialog or a partition-manager page must not offer one.  The real knobs are
-sector size, label, UUID, reserved and overprovision segments, and the feature flags, and all of them
-are in `FormatOptions` today.  Offering a cluster size would be worse than useless: it is the one
-control a user of FAT or NTFS will look for first.
+`mkfs.f2fs` and `dump.f2fs` on every run.  The interesting part is the **parameter set**, and it is
+worth being exact because "cluster size" is the control a FAT or NTFS user looks for first and F2FS has
+three different answers to the question behind it.
+
+* **The allocation unit is not a parameter.**  F2FS allocates in 4 KiB blocks, and `mkfs.f2fs` has no
+  option that changes it -- the flag list is label, UUID, overprovision, reserved, features, zoned,
+  multi-device, and `-s`.  So the control is greyed out with that reason, not remapped to something
+  that only looks equivalent.
+* **The layout knob that *is* analogous is `-s`, "segments per section".**  A section is `-s` segments
+  of 2 MiB, so raising it trades locality of allocation against flexibility -- the same trade a cluster
+  size makes, in the units the filesystem actually has.  It should be offered **as itself**, labelled
+  segments-per-section, with the resulting section size shown.  `f2fs-core` cannot set it today: the
+  superblock has `segs_per_sec` and `format` hardcodes it to 1, which is a small gap to close.
+* **The erase block enters as information and as a constraint, not as a setting.**  What the OS
+  actually exposes is the **discard granularity** (`/sys/block/*/queue/discard_granularity`, 4096 on
+  this machine) rather than a NAND erase size, and that is the closest honest proxy.  It needs no
+  control because **2 MiB is a multiple of every sane erase size**, so a segment is erase-aligned by
+  construction -- the dialog should *show* the relationship ("2 MiB segment = 512 x 4 KiB erase
+  units") rather than offer to change it.  The one case where geometry genuinely constrains the
+  format is a **zoned block device** (`mkfs.f2fs -m`), where the segment size must equal the zone
+  size; that is where validation belongs.
+
+So: greyed out with a reason, `-s` offered honestly, geometry reported and validated where it can
+actually conflict.  Note also that the *kernel* rediscovers the discard geometry at mount time, so
+none of this is a promise the on-disk format has to keep.
 
 **`ChkdskEx`** is the piece that does not exist at all: `f2fs-core` refuses a corrupt volume on mount,
 but there is no repair path.  The specification is `fsck.f2fs` itself -- its source is in `recon/fsck.c`
