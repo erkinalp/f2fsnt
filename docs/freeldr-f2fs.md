@@ -77,13 +77,16 @@ So the reader is written to a **frozen contract**, not to the current code's con
 
 ### Recovery is a FAT operation *on PC*, and the layout should keep it that way
 
-**Scope, because it is not universal:** this section holds for BIOS and UEFI on PC hardware, where the
-boot partition is FAT by the firmware's rule.  On **Apple Silicon the internal ESP is APFS**, which
-FreeLoader cannot read -- so there the loader's *host* filesystem is Apple's choice, recovery is
-macOS/recoveryOS and its tools, and nothing here applies.  APFS hosting is a larger prerequisite than the
-f2fs reader (and one we cannot validate against an `mkfs`-style oracle), so the practical order is PC
-first, and Apple Silicon once an APFS-capable stage exists -- either one in LiberNT, or an intermediate
-EFI environment that has it and hands us a read interface.
+**Scope, because the two platforms differ -- but less than it looks.**  This section holds for BIOS and
+UEFI on PC hardware, where the boot partition is FAT by the firmware's rule.
+
+On **Apple Silicon the internal ESP is APFS**, but that is *iBoot's* business rather than ours: iBoot is
+what reads APFS, loads the loader it finds there, and after that the loader has ordinary EFI block access
+to every partition -- so it reads f2fs exactly as it does on a PC.  **Hosting is not reading.**  The
+consequence is that no APFS support is needed anywhere, and the extra work is purely install-time: placing
+the loader where iBoot looks (blessing it into the APFS container with macOS tooling), and replacing it
+there if it ever misbehaves.  Recovery on that platform is therefore macOS/recoveryOS, not "replace one
+FAT file".
 
 What still holds everywhere: the *f2fs* side of the dependency graph is only the payload, and the reader
 is a self-contained thing with a `f2fs_dev_read` callback, so it does not care who hosts it.
