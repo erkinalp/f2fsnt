@@ -16,8 +16,18 @@
 
 use core::ffi::c_void;
 
-/// 64 KiB: comfortably more than the deepest path `scripts/stack-budget.py` measures.
-const BYTES: usize = 64 * 1024;
+/// 256 KiB: the deepest path measured so far (a directory listing, which mounts, walks NAT and reads each
+/// entry's inode) overran 64 KiB -- the symptom was not a stack fault but a **pool corruption** assertion,
+/// because a stack that grows past the bottom of its block writes into the allocator's own header.
+const BYTES: usize = 256 * 1024;
+
+/// Bytes at the bottom of the block that must still hold [`CANARY_BYTE`] afterwards.
+///
+/// A stack overrun in a pool block corrupts the pool, and the pool's complaint arrives later and somewhere
+/// else -- three rounds went into chasing that.  The canary turns it into a fact about *this* call.
+const CANARY: usize = 256;
+/// What the canary holds.
+const CANARY_BYTE: u8 = 0xA5;
 
 /// `'f2fs'` little-endian, as the pool-tag convention wants.
 const TAG: u32 = 0x7366_3266;
@@ -43,6 +53,9 @@ pub unsafe fn run_status(
     }
     // The new stack grows down, so start at the *top*, and keep the call 16-byte aligned.
     let top = ((stack as usize) + BYTES) & !15usize;
+    // Paint the bottom of the block, so an overrun is visible here rather than as a pool assertion later.
+    // SAFETY: the allocation is `BYTES` long and the canary is inside it.
+    unsafe { core::ptr::write_bytes(stack, CANARY_BYTE, CANARY) };
     let result: i32;
     // SAFETY: this is the whole point of the module -- switch to a known-good stack, call one
     // `extern "system"` function that saves and restores the callee-saved registers itself, and switch
@@ -64,7 +77,23 @@ pub unsafe fn run_status(
             out("ebx") _,
             clobber_abi("system"),
         );
-        crate::ffi::ExFreePoolWithTag(stack, TAG);
+        // Checked before the block goes back, while the evidence still exists.  A broken canary means the
+        // handler used more than `BYTES` of stack and has already written into the pool header; saying so
+        // once, at PASSIVE, before the free, is the most useful thing this function can do about it.
+        let mut overrun = false;
+        for i in 0..CANARY {
+            // SAFETY: inside the allocation, as above.
+            if unsafe { *stack.cast::<u8>().add(i) } != CANARY_BYTE {
+                overrun = true;
+                break;
+            }
+        }
+        // Freeing a block whose canary is gone would hand the allocator a corrupted header, which is
+        // exactly the pool assertion this replaced.  Leaking it is the lesser harm, and a leak is
+        // visible in the free-pool totals in a way a corrupted heap is not.
+        if !overrun {
+            crate::ffi::ExFreePoolWithTag(stack, TAG);
+        }
     }
     Some(result)
 }

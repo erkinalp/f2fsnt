@@ -322,13 +322,6 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     // Deliberately after the completion, only while this is being diagnosed: it separates "the
     // completion does not return" from "something after the handler does not return".
-    {
-        use core::fmt::Write;
-        let mut line = crate::allocator::PanicBuffer::new();
-        let _ = write!(line, "f2fs.sys: create completed\n");
-        // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
-    }
     ffi::STATUS_SUCCESS
 }
 
@@ -857,7 +850,6 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     irp::finish(irp, listing.status, listing.information);
     // SAFETY: completing is the last thing a handler does with its IRP.
     unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
-    note("qdir: completed");
     listing.status
 }
 
@@ -927,14 +919,6 @@ fn note(text: &str) {
     unsafe { ffi::DbgPrint(line.as_c_str()) };
 }
 
-/// Prints a handler's completion, pairing with [`trace_entry`].
-fn trace_exit(major: u8, status: i32) {
-    use core::fmt::Write;
-    let mut line = crate::allocator::PanicBuffer::new();
-    let _ = write!(line, "f2fs.sys: exit major={major} status={status:#010x}\n");
-    // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
-    unsafe { ffi::DbgPrint(line.as_c_str()) };
-}
 
 /// Prints one line to the kernel debugger, so a run can be read rather than guessed at.
 ///
@@ -975,15 +959,16 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
         .map(|(_, handler)| *handler);
     let mut args = DispatchArgs { device, irp_ptr, handler };
     // SAFETY: PASSIVE_LEVEL with interrupts enabled, which is where the I/O manager calls a driver.
-    let status = match unsafe { crate::bigstack::run_status((&raw mut args).cast(), DispatchArgs::run) }
-    {
+    // **No exit trace.**  A handler completes its IRP before returning, and `DbgPrint` after
+    // `IoCompleteRequest` can run at a raised IRQL -- where the debugger's own path takes a page fault
+    // and the memory manager asserts `KeGetCurrentIrql() <= APC_LEVEL`.  The symptom is a driver that
+    // looks like it dies in the I/O manager; the cause is the trace on the far side of the completion.
+    // Three rounds were spent on that, and the fault stack named `vDbgPrintExWithPrefixInternal` every
+    // time.  Traces belong *before* the completion.
+    match unsafe { crate::bigstack::run_status((&raw mut args).cast(), DispatchArgs::run) } {
         Some(status) => status,
         None => unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) },
-    };
-    // Paired with `trace_entry`: a handler that prints `entry` but never `exit` is one that did not
-    // return, and that distinction is what separates "this driver broke" from "the kernel did".
-    trace_exit(major, status);
-    status
+    }
 }
 
 /// What [`through_big_stack`] hands to the handler it runs.

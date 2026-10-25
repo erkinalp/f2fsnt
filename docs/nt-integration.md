@@ -1601,3 +1601,23 @@ which the promise is honest.
 
 `FILE_NAMED_STREAMS` stays absent: F2FS has no alternate data streams, and claiming it would hand callers a
 surface the driver cannot serve.
+
+### Two real bugs behind the "completion fault", and one of them was mine
+
+**The traces after the completion were themselves the fault.**  Every fault stack in this chain named
+`vDbgPrintExWithPrefixInternal -> DbgPrint -> RtlAssert -> MmAccessFault`, and that was not a coincidence:
+`DbgPrint` after `IoCompleteRequest` can run at a raised IRQL, where the debugger's path takes a page fault
+and the memory manager asserts `KeGetCurrentIrql() <= APC_LEVEL`.  Three rounds were spent on a driver that
+looked like it died in the I/O manager while the cause was the trace on the far side of the completion.
+Every post-completion trace is gone now; traces belong *before* the completion.
+
+**The 64 KiB pool stack was being overrun.**  With the traces removed, the pool itself asserted:
+`FreeEntry->Signature == MM_FREE_POOL_SIGNATURE`.  A stack that grows past the bottom of its pool block
+writes into the allocator's own header, and the pool's complaint arrives later and somewhere else.  The
+stack is 256 KiB now, and the bottom 256 bytes are painted with a canary: if a handler ever overruns them
+again, the block is **leaked rather than freed**, because handing the allocator a corrupted header is
+exactly the assertion this replaced.
+
+With both fixed, `dir D:\` no longer crashes or corrupts anything -- the driver serves directory query after
+directory query.  The listing does not appear yet, and the repeated identical enumerations say the handle's
+**cursor** is not advancing, which is the next question and a much smaller one.
