@@ -1000,6 +1000,14 @@ pub unsafe extern "system" fn DriverEntry(
     if driver_object.is_null() {
         return ffi::STATUS_INVALID_PARAMETER;
     }
+    // **The volume gate has to be initialised, or the first request waits on a zeroed `KEVENT`.**
+    // `Gate::init` documents that it must run once at `PASSIVE_LEVEL` before any `acquire`; nothing
+    // called it, and `delay`-free `KeWaitForSingleObject` against an uninitialised dispatcher header
+    // is what took the kernel down in the memory manager the first time a create reached `resolve`.
+    // `DriverEntry` is the one place that is guaranteed to run first, once, at `PASSIVE_LEVEL`.
+    //
+    // SAFETY: this is the single initialisation `init` requires, before any request can be dispatched.
+    unsafe { crate::gate::VOLUME.init() };
     // **No `&mut` here, deliberately.**  Earlier versions did `let driver = &mut *driver_object;`
     // and filled `MajorFunction` through it.  A `&mut` promises exclusivity (`noalias`), and this
     // function then stores the same raw pointer into a static while that reference is still live --

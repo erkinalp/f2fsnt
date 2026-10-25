@@ -1174,3 +1174,45 @@ Two things came out of it that are worth keeping:
 
 An attempt to trace inside `resolve` did not compile (`crate::ffi` is not reachable from that module) and
 was reverted rather than left half-wired.
+
+### The volume mounts and `DIR` reaches the driver
+
+The crash was **the volume gate was never initialised**.  `Gate::init` documents that it must run once at
+`PASSIVE_LEVEL` before any `acquire`, and nothing called it: `VOLUME` is a `static` holding a zeroed
+`KEVENT`, so `acquire`'s `KeWaitForSingleObject` waited on an uninitialised dispatcher header.  That is
+why the failure always surfaced in the memory manager rather than anywhere that named the gate -- the
+kernel was objecting to a wait on memory that was never an event.
+
+`DriverEntry` calls `gate::VOLUME.init()` now, and the same run says:
+
+```
+f2fs.sys: create resolving
+f2fs.sys: exit  major=0  status=0xc0000033     # OBJECT_NAME_INVALID, from the driver
+f2fs.sys: entry major=12 irql=0                # DIRECTORY_CONTROL
+f2fs.sys: exit  major=12 status=0xc000000d     # INVALID_PARAMETER, from the driver
+f2fs.sys: entry major=18 irql=0
+f2fs.sys: exit  major=18 status=0x00000000
+f2fs.sys: entry major=2  irql=0                # CLOSE
+f2fs.sys: exit  major=2  status=0x00000000
+```
+
+**Zero assertions.**  And on screen:
+
+```
+C:\Documents and Settings\Administrator>dir D:\
+ Directory of D:\
+File not found
+```
+
+The volume is mounted, `D:` is browsable, ReactOS opened it and enumerated it, and every status above is
+the driver's own opinion rather than a kernel fault.  Two ordinary bugs remain -- the create refuses the
+name, and the directory query answers `INVALID_PARAMETER` -- and both are now *functionality* rather than
+bring-up.
+
+### The lesson worth keeping
+
+Eleven earlier defects were each found by a crash.  This one was found by noticing that a documented
+precondition ("must be called once, before any `acquire`") had no caller -- `grep gate::init` returning
+nothing.  The instrumentation that got close cost several VM cycles; the `grep` that found it cost one
+command.  Checks of the form *"is this documented precondition actually satisfied anywhere?"* are worth
+running before instrumenting.
