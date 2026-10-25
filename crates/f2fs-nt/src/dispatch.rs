@@ -181,8 +181,23 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // SAFETY: NUL-terminated by `as_c_str`.
         unsafe { ffi::DbgPrint(line.as_c_str()) };
     }
+    // **Validated before it is sliced.**  `as_units` builds a slice from `Length` and hands it to
+    // `String::from_utf16_lossy`, which walks it; a `Length` that is odd, larger than
+    // `MaximumLength`, or larger than a page would walk off the name buffer and fault inside the
+    // memory manager -- which is exactly the assertion this path was dying on.
+    let (length, maximum) = unsafe { ((*name).byte_length(), (*name).maximum_length()) };
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: create length={length} maximum={maximum}\n");
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
+    if !crate::create::name_length_is_plausible(length, maximum) {
+        return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+    }
     // SAFETY: a `FILE_OBJECT`'s name buffer holds `Length` readable bytes while its request is
-    // being handled.
+    // being handled, and `Length` has just been checked against `MaximumLength` and a page.
     let units = unsafe { (*name).as_units() };
     let path = match crate::path::to_f2fs_path(units) {
         Ok(path) => path,
@@ -200,6 +215,13 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     // The name's state, the decision, and the act -- each a tested layer, in that order.
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: create resolving\n");
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     let (presence, _existing) = match crate::perform::resolve(volume, text) {
         Ok(state) => state,
         Err(status) => return unsafe { fail(irp, status) },
@@ -637,6 +659,10 @@ unsafe extern "system" fn file_system_control(device: Pvoid, irp_ptr: Pvoid) -> 
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a mount request.
+/// The longest name this driver will believe: one page of UTF-16, which is far more than any
+/// filesystem name and small enough that a corrupt `Length` cannot make it walk memory.
+const MAXIMUM_NAME_BYTES: usize = 4096;
+
 /// The handlers that exist, by major.  `DriverEntry` installs [`through_big_stack`] for every major
 /// and this table is what it consults.
 static IMPLEMENTED: [(u8, IrpHandler); 11] = [

@@ -1145,3 +1145,32 @@ per-request trace showed **no block reads after the create entry** -- so the ass
 entry and above the first read: `as_units`, `to_f2fs_path`, or the resolve that follows them.
 
 That is a very small surface, which is where the next round starts.
+
+### The create dies inside the resolve, before it reads anything
+
+Tracing the create's stages placed the failure exactly:
+
+```
+f2fs.sys: create file=0xb1ae04b0 name=0xb1ae04e0     # name - file = 0x30 = FO_FILENAME
+f2fs.sys: create length=2 maximum=4                  # a valid one-character name
+f2fs.sys: create resolving                           # ... and then nothing
+```
+
+So the name is fine, the embedded-`UNICODE_STRING` arithmetic is fine, and the failure is **inside
+`perform::resolve`** -- with no block read before it, since the earlier per-request trace showed none
+after the create entry.  `resolve` is `gate::enter()`, `mount.open()`, `lookup_path`, and the first of
+those two is where the next look goes.
+
+Two things came out of it that are worth keeping:
+
+* **`Length` is validated before it is sliced.**  `as_units` builds a slice from `Length` and
+  `to_f2fs_path` walks it, so a corrupt length would walk off the name buffer and fault inside the
+  memory manager -- the shape of the assertion this path was dying on.  `create::name_length_is_plausible`
+  refuses an odd length, one longer than its own `MaximumLength`, or one over a page, and it is tested
+  from the host (the first two tests in `create` rather than `dispatch`, because `dispatch` is
+  Windows-only and its tests never run on Linux -- worth remembering when a new test silently does not
+  appear in the count).
+* the trace lines that produced all of this are in `create` and the trampoline, and they cost nothing.
+
+An attempt to trace inside `resolve` did not compile (`crate::ffi` is not reachable from that module) and
+was reverted rather than left half-wired.

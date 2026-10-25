@@ -298,3 +298,37 @@ mod tests {
         }
     }
 }
+
+/// Whether a `UNICODE_STRING`'s `Length` can be believed.
+///
+/// `as_units` builds a slice from `Length` and `to_f2fs_path` walks it, so a corrupt length would walk
+/// off the name buffer and fault inside the memory manager -- which is the assertion a create was dying
+/// on.  A name is at most `MaximumLength` bytes, an even number, and never more than a page.
+#[must_use]
+pub fn name_length_is_plausible(length: usize, maximum: usize) -> bool {
+    length % 2 == 0 && length <= maximum && length <= MAXIMUM_NAME_BYTES
+}
+
+
+/// The longest name this driver will believe: one page of UTF-16, which is far more than any
+/// filesystem name and small enough that a corrupt `Length` cannot make it walk memory.
+pub const MAXIMUM_NAME_BYTES: usize = 4096;
+
+#[cfg(test)]
+mod name_length_tests {
+    use super::{name_length_is_plausible, MAXIMUM_NAME_BYTES};
+
+    #[test]
+    fn plausible_names_are_accepted() {
+        assert!(name_length_is_plausible(0, 0), "the volume itself has an empty name");
+        assert!(name_length_is_plausible(2, 4));
+        assert!(name_length_is_plausible(MAXIMUM_NAME_BYTES, MAXIMUM_NAME_BYTES));
+    }
+
+    #[test]
+    fn implausible_names_are_refused() {
+        assert!(!name_length_is_plausible(3, 8), "an odd length is not a UTF-16 count");
+        assert!(!name_length_is_plausible(10, 8), "longer than its own buffer");
+        assert!(!name_length_is_plausible(MAXIMUM_NAME_BYTES + 2, 65534), "more than a page");
+    }
+}
