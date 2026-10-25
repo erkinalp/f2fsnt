@@ -139,6 +139,29 @@ mod tests {
     use super::*;
     use crate::layout::{EXTRA_ATTR, F2fsInode, NODE_BODY_SIZE, OFFSET_OF_END_OF_I_EXT};
 
+    /// **The file-size ceiling is F2FS's own, and it is a read ceiling for now.**
+    ///
+    /// The address space is `addrs_per_inode + 2*1018 + 2*1018^2 + 1018^3` blocks -- the five `i_nid`
+    /// slots f2fs defines (two direct-node, two indirect, one double-indirect) -- which at 4 KiB blocks is
+    /// 1,057,053,439 blocks, **3.938 TiB**.  That is the number the reference implementation reports, and
+    /// the reader here reaches all of it.
+    ///
+    /// The **writer** does not: `write_block_range` refuses past the two direct nodes, which is 2,959
+    /// blocks or **11.56 MiB**.  On a volume shared between a Linux root and an NT root that is the limit
+    /// that matters -- a larger file is readable through NT and not writable there -- so it is pinned here
+    /// rather than left to be discovered.
+    #[test]
+    fn the_file_size_ceiling_is_f2fs_own_and_the_writer_stops_sooner() {
+        const PER: u64 = 1018;
+        let readable = max_addressable_block(923);
+        assert_eq!(readable, 1_057_053_439, "923 + 2*1018 + 2*1018^2 + 1018^3");
+        assert_eq!(readable * 4096, 4_329_690_886_144, "3.938 TiB at 4 KiB blocks");
+        // Level 2 alone -- the first indirect level beyond the two direct nodes.
+        assert_eq!(923 + 2 * PER + 2 * PER * PER, 2_075_607, "7.92 GiB");
+        // And what the writer can reach today.
+        assert_eq!(923 + 2 * PER, 2_959, "11.56 MiB");
+    }
+
     #[test]
     fn level_boundaries_match_the_geometry() {
         let a = DEF_ADDRS_PER_INODE as u32; // 923

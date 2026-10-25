@@ -77,6 +77,19 @@ while the path works -- which is a different and much smaller bug than where thi
   (NAT and SSA sized from capacity, checkpoint version bitmaps derived rather than fixed at 64 bytes).
   Nothing near the 16 TiB ceiling has ever been formatted -- that would need a 16 TiB sparse image and tens
   of gigabytes of metadata -- so the ceiling is verified by construction and by arithmetic, not by a run.
+* **Per-file size: 3.938 TiB readable, 11.56 MiB writable.**  The address space is F2FS's own --
+  `addrs_per_inode + 2*1018 + 2*1018^2 + 1018^3` blocks, i.e. the five `i_nid` slots f2fs defines -- which
+  at 4 KiB blocks is 1,057,053,439 blocks, the same ceiling the reference reports.  **The reader reaches all
+  of it; the writer refuses past the two direct nodes** (`write_block_range`, answered as
+  `STATUS_NOT_IMPLEMENTED`), so a file larger than 11.56 MiB is readable through NT and not writable there.
+  In-place writes whose *last* block is inside the first 11.56 MiB still succeed, because the check is on
+  the write's last block, not the file's size.
+* **What that means for a volume holding both a ReactOS root and a Linux root**: the two see the same inode
+  layout and the same ceiling, so nothing is misrepresented -- but a Linux root's files are routinely larger
+  than 11.56 MiB, and those would be **read-only through NT** until the writer learns the indirect levels.
+  Reads (the common cross-OS direction: booting a Linux root from NT, or inspecting one) work at full size.
+* Caller-side caveat: 32-bit file APIs on ReactOS cannot address past 2/4 GiB regardless of the filesystem.
+  NT's own per-file maximum is 16 TiB (2^32 clusters of 4 KiB), so F2FS's 3.938 TiB sits inside it.
 * **Deliberate extensions** -- the shadow-copy feature bit and our other superblock fields -- are kept: they
   fail neither a mount nor a check.
 
