@@ -1651,3 +1651,34 @@ and ReactOS prints:
 are visible in that output: the entry has **no name**, and the free-space figure is absurd.  Neither is a
 plumbing problem -- one is in the record builder, the other in the volume's unit arithmetic -- and both are
 ordinary bugs with local oracles.
+
+### A filesystem's dispatch routine does not complete its own IRP
+
+This is the biggest single fix of the bring-up, and it was found by deleting a call rather than adding one.
+Every ordinary handler ended with:
+
+```rust
+irp::finish(irp, status, information);
+IoCompleteRequest(irp, IO_NO_INCREMENT);
+return status;
+```
+
+**That is one completion too many.** For an ordinary IRP the I/O manager completes the request with the
+status the dispatch routine returns; `IoCompleteRequest` is for requests a driver completes later, after
+returning `STATUS_PENDING`.  Calling it *and* returning a status is a double completion, and it produced the
+whole graveyard of symptoms this project chased: completions that never returned, requests that re-issued in
+a loop, and a directory query that appeared to work but never delivered.
+
+The proof was a deletion.  With the create's completion removed:
+
+```
+create completing ino=5 action=1
+entry major=5 irql=0      # QUERY_INFORMATION -- arrives
+entry major=3 irql=0      # READ -- arrives
+```
+
+The read had never been issued because the create's completion had corrupted the request chain.  Fifteen
+ordinary completions are gone; **one** remains, in `mount_body`, because `IRP_MN_MOUNT_VOLUME` genuinely is
+the driver's to complete -- which is why the mount worked from the first round and nothing else did.
+
+`file_system_control`'s verify path and the security handlers lost theirs too; only the mount keeps one.

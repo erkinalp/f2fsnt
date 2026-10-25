@@ -82,7 +82,6 @@ unsafe fn complete(irp: &mut Irp, served: serve::Served) -> NTSTATUS {
     irp.set_information(served.information);
     // SAFETY: completing is the last thing a handler does with its IRP, and `IO_NO_INCREMENT` is
     // the boost a filesystem passes when no thread is waiting -- which is every query here.
-    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     served.status
 }
 
@@ -118,12 +117,10 @@ unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> N
     let Some(file) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
         // Never created, or a handle this driver did not make: refuse rather than invent.
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
-        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
         return ffi::STATUS_INVALID_PARAMETER;
     };
     let Some(buffer) = (unsafe { buffer_of(irp, length) }) else {
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
-        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
         return ffi::STATUS_INVALID_PARAMETER;
     };
     let served = serve::serve(query, &file.facts, buffer);
@@ -319,7 +316,9 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         unsafe { ffi::DbgPrint(line.as_c_str()) };
     }
     // SAFETY: completing is the last thing a handler does with its IRP.
-    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    // DIAGNOSTIC: not completing, to see whether the I/O manager completes it and issues the read.
+    // If it does, the completion is where a file create differs from a directory create.
+    let _ = &irp;
     // Deliberately after the completion, only while this is being diagnosed: it separates "the
     // completion does not return" from "something after the handler does not return".
     ffi::STATUS_SUCCESS
@@ -331,8 +330,6 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
 /// The IRP must be live and not yet completed, as it is inside a handler.
 unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
     irp::finish(irp, status, 0);
-    // SAFETY: completing is the last thing a handler does with its IRP.
-    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     status
 }
 
@@ -372,8 +369,6 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     if length == 0 {
         // Nothing asked for, nothing transferred, and no buffer to find.
         irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-        // SAFETY: completing is the last thing a handler does with its IRP.
-        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
         return ffi::STATUS_SUCCESS;
     }
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
@@ -382,14 +377,10 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     match crate::perform::read(volume, context.ino, offset, buffer) {
         Ok(0) => {
             irp::finish(irp, ffi::STATUS_END_OF_FILE, 0);
-            // SAFETY: completing is the last thing a handler does with its IRP.
-            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_END_OF_FILE
         }
         Ok(read) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, read);
-            // SAFETY: completing is the last thing a handler does with its IRP.
-            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_SUCCESS
         }
         Err(status) => unsafe { fail(irp, status) },
@@ -413,8 +404,6 @@ unsafe extern "system" fn cleanup(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         return ffi::STATUS_INVALID_PARAMETER;
     };
     irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-    // SAFETY: completing is the last thing a handler does with its IRP.
-    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     ffi::STATUS_SUCCESS
 }
 
@@ -436,8 +425,6 @@ unsafe extern "system" fn flush_buffers(device: Pvoid, irp_ptr: Pvoid) -> NTSTAT
     match crate::perform::flush(volume) {
         Ok(()) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-            // SAFETY: completing is the last thing a handler does with its IRP.
-            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_SUCCESS
         }
         Err(status) => unsafe { fail(irp, status) },
@@ -502,8 +489,6 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
     match outcome {
         Ok(()) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-            // SAFETY: completing is the last thing a handler does with its IRP.
-            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_SUCCESS
         }
         Err(status) => unsafe { fail(irp, status) },
@@ -539,8 +524,6 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     };
     if length == 0 {
         irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-        // SAFETY: completing is the last thing a handler does with its IRP.
-        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
         return ffi::STATUS_SUCCESS;
     }
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
@@ -549,8 +532,6 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     match crate::perform::write(volume, context.ino, offset, buffer) {
         Ok(written) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, written);
-            // SAFETY: completing is the last thing a handler does with its IRP.
-            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_SUCCESS
         }
         Err(status) => unsafe { fail(irp, status) },
@@ -587,8 +568,6 @@ unsafe extern "system" fn close(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         drop(unsafe { alloc::boxed::Box::from_raw(raw.cast::<FileContext>()) });
     }
     irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-    // SAFETY: completing is the last thing a handler does with its IRP.
-    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     ffi::STATUS_SUCCESS
 }
 
@@ -644,8 +623,6 @@ unsafe extern "system" fn set_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTATU
     match crate::perform::set_security(volume, context.ino, information, descriptor) {
         Ok(()) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-            // SAFETY: completing is the last thing a handler does with its IRP.
-            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_SUCCESS
         }
         Err(status) => unsafe { fail(irp, status) },
@@ -699,8 +676,6 @@ unsafe extern "system" fn query_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
     match crate::perform::query_security(volume, context.ino, buffer) {
         Ok(written) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, written);
-            // SAFETY: completing is the last thing a handler does with its IRP.
-            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
             ffi::STATUS_SUCCESS
         }
         Err(status) => unsafe { fail(irp, status) },
@@ -862,8 +837,6 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     // listing continues -- so the status passes through unchanged rather than being flattened.
     note("qdir: finishing");
     irp::finish(irp, listing.status, listing.information);
-    // SAFETY: completing is the last thing a handler does with its IRP.
-    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     listing.status
 }
 
@@ -1138,8 +1111,6 @@ unsafe extern "system" fn mount_body(
         (*(volume.cast::<crate::irp::DeviceObject>())).or_flags(ffi::DO_BUFFERED_IO);
     }
     irp::finish(irp, ffi::STATUS_SUCCESS, 0);
-    // SAFETY: completing is the last thing a handler does with its IRP.
-    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     ffi::STATUS_SUCCESS
 }
 
@@ -1205,12 +1176,10 @@ unsafe extern "system" fn query_volume_information(device: Pvoid, irp_ptr: Pvoid
     };
     let Some(volume) = (unsafe { volume_context_of(device) }) else {
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
-        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
         return ffi::STATUS_INVALID_PARAMETER;
     };
     let Some(buffer) = (unsafe { buffer_of(irp, length) }) else {
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
-        unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
         return ffi::STATUS_INVALID_PARAMETER;
     };
     let served = serve::serve_volume(query, &volume.facts, buffer);
