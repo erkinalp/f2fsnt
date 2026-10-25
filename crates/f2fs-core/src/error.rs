@@ -150,6 +150,15 @@ pub enum Error {
         /// `log_blocksize` read from the superblock.
         log_blocksize: u32,
     },
+    /// The volume is inconsistent in a way that a **loss-free** repair can fix by rewriting derived
+    /// state (the checkpoint's counters) to match the observed areas.
+    ///
+    /// Distinct from [`Error::Corrupt`]: a caller on a boot path may answer this by repairing and
+    /// mounting read-write, whereas corruption means "mount read-only and run a tool".
+    NeedsRepair {
+        /// Short human-readable reason.
+        what: &'static str,
+    },
     /// No checkpoint pack passed validation.
     NoValidCheckpoint,
     /// A checkpoint pack was structurally rejected.
@@ -206,6 +215,12 @@ impl Error {
         Self::BadCheckpoint { reason }
     }
 
+    /// Convenience constructor for [`Error::NeedsRepair`].
+    #[must_use]
+    pub const fn needs_repair(what: &'static str) -> Self {
+        Self::NeedsRepair { what }
+    }
+
     /// Convenience constructor for [`Error::Unsupported`].
     #[must_use]
     pub const fn unsupported(what: &'static str) -> Self {
@@ -223,6 +238,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoValidSuperblock => f.write_str("no superblock copy carries the F2FS magic"),
+            Self::NeedsRepair { what } => write!(f, "loss-free repair available: {what}"),
             Self::BadSuperblock { reason } => write!(f, "bad superblock: {reason}"),
             Self::UnsupportedFeature { feature } => {
                 write!(f, "unsupported on-disk feature bits {feature:#010x}")

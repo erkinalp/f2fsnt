@@ -50,6 +50,15 @@ pub fn sit_addr(geo: &Geometry, ck: &Checkpoint, segno: u32) -> u32 {
     geo.sit_blkaddr + index + if ck.sit_copy_is_second(index) { geo.sit_blocks } else { 0 }
 }
 
+/// What reading the SIT observed, for a caller that may reconcile the checkpoint's derived counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observation {
+    /// Sum of every entry's valid-block count -- what `valid_block_count` should be.
+    pub total_valid_blocks: u64,
+    /// Main segments holding at least one live block -- what `free_segment_count` derives from.
+    pub live_segments: u32,
+}
+
 /// The Segment Information Table, fully loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sit {
@@ -124,15 +133,70 @@ impl Sit {
         }
 
         let total: u64 = entries.iter().map(|e| u64::from(e.valid_blocks())).sum();
-        let want = ck.raw.valid_block_count;
-        if total != want {
-            return Err(Error::Unsupported {
-                what: "SIT total disagrees with the checkpoint even after replaying its journal; \
-                       the volume is inconsistent, not merely dirty",
-            });
+        if total != ck.raw.valid_block_count {
+            // The counters are *derived* from the areas, so a caller that may write can reconcile
+            // them; a reader cannot, so it says what is wrong and lets the caller choose.
+            return Err(Error::needs_repair(
+                "SIT total disagrees with the checkpoint after replaying its journal",
+            ));
         }
 
         Ok(Self { entries, journal_segnos })
+    }
+
+    /// Reads the SIT and **reports** what it observed instead of refusing a counter mismatch.
+    ///
+    /// This is what a repairing caller needs: the areas are the observed state and the checkpoint's
+    /// counters are derived from them, so the counters can be reconciled without touching a single
+    /// data block.  A structural problem -- a `valid_map` that contradicts its own count, a journal
+    /// segment outside the main area -- is still an error, because no loss-free answer exists for it.
+    ///
+    /// # Errors
+    /// As [`Sit::load`], minus the counter comparison.
+    pub fn load_observed(
+        dev: &dyn BlockDevice,
+        geo: &Geometry,
+        ck: &Checkpoint,
+    ) -> Result<(Self, Observation)> {
+        let main_segs = geo.segment_count_main;
+        let mut entries = Vec::with_capacity(main_segs as usize);
+        for b in 0..geo.sit_block_count {
+            let addr = geo.sit_blkaddr
+                + b
+                + if ck.sit_copy_is_second(b) { geo.sit_blocks } else { 0 };
+            let mut buf = alloc::vec![0u8; BLK_SIZE];
+            dev.read_block(u64::from(addr), &mut buf).map_err(Error::Io)?;
+            let first = b * SIT_ENTRY_PER_BLOCK as u32;
+            let last = ((b + 1) * SIT_ENTRY_PER_BLOCK as u32).min(main_segs);
+            for segno in first..last {
+                let off = (segno % SIT_ENTRY_PER_BLOCK as u32) as usize * F2fsSitEntry::SIZE;
+                entries.push(F2fsSitEntry::read(&buf[off..]));
+            }
+        }
+        let mut journal_segnos = Vec::new();
+        for (segno, entry) in ck.sit_journal(dev)? {
+            let slot = entries
+                .get_mut(segno as usize)
+                .ok_or(Error::Corrupt(FsError::InconsistentSit))?;
+            *slot = entry;
+            journal_segnos.push(segno);
+        }
+        let mut total = 0u64;
+        let mut live_segments = 0u32;
+        for entry in &entries {
+            let counted = crate::bit::count_ones(&entry.valid_map, geo.blocks_per_seg as usize);
+            if counted != usize::from(entry.valid_blocks()) {
+                return Err(Error::Corrupt(FsError::InconsistentSit));
+            }
+            if counted != 0 {
+                live_segments += 1;
+            }
+            total += u64::from(entry.valid_blocks());
+        }
+        Ok((
+            Self { entries, journal_segnos },
+            Observation { total_valid_blocks: total, live_segments },
+        ))
     }
 
     /// The entry for `segno`, or `None` if out of range.
@@ -264,10 +328,12 @@ mod tests {
         };
         let dev = crate::blockdev::VecDevice::zeroed(32768);
 
-        // All-zero SIT entries: popcount 0, stored count 0, total 0 != 1.
+        // All-zero SIT entries: popcount 0, stored count 0, total 0 != 1.  That is a *derived*
+        // disagreement, so it is reported as repairable rather than unsupported -- the distinction a
+        // boot path needs in order to decide between reconciling the counters and refusing to write.
         assert!(matches!(
             Sit::load(&dev, &geo, &ck),
-            Err(Error::Unsupported { .. })
+            Err(Error::NeedsRepair { .. })
         ));
 
         // Now a bitmap claiming two live blocks while the count says one.
