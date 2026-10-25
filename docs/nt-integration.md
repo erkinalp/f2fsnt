@@ -1562,3 +1562,16 @@ without a test noticing, even when the change is a legitimate addition.
 
 `FILE_PERSISTENT_ACLS` still is **not** claimed, because `SET_SECURITY` does not exist yet and the flag is a
 promise that ACLs round-trip both ways.
+
+### Writing attributes back: `Writer::set_attributes`
+
+`SET_SECURITY` needs to write `i_mode`/`i_uid`/`i_gid`, and the core had no path for it.  It does now, and
+two details are the whole design:
+
+* **each part is optional.**  `SET_SECURITY` carries a `SECURITY_INFORMATION` mask naming which parts of the
+  descriptor to apply, and writing a part the caller did not send would grant a permission nobody asked for
+  -- the one mistake a security handler must not make.
+* **only the permission bits of `mode` are taken.**  `i_mode` also carries the file type (`0040000` for a
+  directory, `0100000` for a regular file), so replacing the whole field would turn a directory into a file
+  while changing its permissions.  The test asserts exactly that: after `set_attributes(3, Some(0o700), None)`
+  the root is **still a directory**, and an owner-only update leaves the mode untouched.

@@ -1106,6 +1106,58 @@ impl<'d> Writer<'d> {
     /// [`Error::Unsupported`] for a directory, for growing an inline file past its inline capacity
     /// (conversion to block-backed storage is a separate step), and for a write past the inode's own
     /// addresses (the direct-node path, likewise); plus I/O and corruption errors.
+    /// Sets an inode's permission bits, owner and group.
+    ///
+    /// Each part is optional because `SET_SECURITY` carries a `SECURITY_INFORMATION` mask naming which
+    /// parts of the descriptor to apply: writing a part the caller did not send would be granting a
+    /// permission nobody asked for, which is the one mistake a security handler must not make.
+    ///
+    /// Only the permission bits of `mode` are taken.  `i_mode` also carries the file type -- `0040000`
+    /// for a directory, `0100000` for a regular file -- and replacing the whole field would turn a
+    /// directory into a file while changing its permissions.
+    ///
+    /// # Errors
+    /// As [`Self::read_inode`] and [`Self::rewrite_inode`].
+    pub fn set_attributes(
+        &mut self,
+        ino: u32,
+        mode: Option<u16>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<()> {
+        let mut inode = self.read_inode(ino)?;
+        if let Some(mode) = mode {
+            inode.i.i_mode = (inode.i.i_mode & !0o7777) | (mode & 0o7777);
+        }
+        if let Some((uid, gid)) = owner {
+            inode.i.i_uid = uid;
+            inode.i.i_gid = gid;
+        }
+        self.rewrite_inode(ino, &inode.i)
+    }
+
+    /// Writes into an existing file, at a byte offset, and returns how many bytes were written.
+    ///
+    /// Three things make this different from `create_file`, and each of them is a place a filesystem
+    /// gets it wrong:
+    ///
+    /// * **it is log-structured, so nothing is overwritten.**  A touched block gets a *fresh* block,
+    ///   the pointer moves, and the old block is released afterwards.  That is why a partial write
+    ///   reads the old block, patches it and writes the result somewhere else;
+    /// * **an extending write has to zero the inline tail.**  `truncate` leaves the bytes past the
+    ///   end alone and says so, with the reason: extension was refused there, so nothing could expose
+    ///   them.  This is the path that refuses no longer, so this is where the tail is cleared;
+    /// * **a write past the end leaves a hole, not zeros on disk.**  Blocks between the old end and
+    ///   the write are simply absent (`NULL_ADDR`), which is F2FS's sparse file and which a reader
+    ///   already reports as zeros.
+    ///
+    /// The SSA entry names the **inode** as the holder of each pointer, with the index of the address
+    /// inside it -- the same attribution `create_block_file` makes, and the thing `fsck.f2fs`
+    /// recomputes when it checks that every live block belongs to somebody.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for a directory, for growing an inline file past its inline capacity
+    /// (conversion to block-backed storage is a separate step), and for a write past the inode's own
+    /// addresses (the direct-node path, likewise); plus I/O and corruption errors.
     pub fn write_at(&mut self, ino: u32, offset: u64, data: &[u8]) -> Result<usize> {
         let mut inode = self.read_inode(ino)?;
         if inode.is_dir() {
@@ -2341,6 +2393,36 @@ pub fn read_node(dev: &dyn BlockDevice, blkaddr: u32, nid: u32) -> Result<Node> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The setter changes only what it was asked to, and never the file type.
+    ///
+    /// `i_mode` carries the type as well as the permissions, so a setter that replaced the whole field
+    /// would turn a directory into a file while changing its permissions -- and `SET_SECURITY` applies
+    /// owner, group and DACL independently, so each must be optional.
+    #[test]
+    fn setting_attributes_keeps_the_type_and_the_untouched_parts() {
+        let device = VecDevice::zeroed(16384);
+        format(&device, &FormatOptions::default()).expect("format");
+        let mut writer = Writer::open(&device).expect("open");
+        // The root is a directory: changing its mode must not turn it into a regular file.
+        writer.set_attributes(3, Some(0o700), None).expect("set mode only");
+        writer.commit().expect("commit");
+        let fs = crate::fs::F2fs::mount(&device).expect("mount");
+        let root = fs.inode(3).expect("root");
+        assert!(root.is_dir(), "still a directory after a mode change");
+        assert_eq!(root.mode() & 0o777, 0o700, "the permissions changed");
+        // And an owner-only update leaves the mode alone.
+        let mut writer = Writer::open(&device).expect("open again");
+        writer.set_attributes(3, None, Some((4242, 4343))).expect("set owner only");
+        writer.commit().expect("commit");
+        let fs = crate::fs::F2fs::mount(&device).expect("mount again");
+        let root = fs.inode(3).expect("root");
+        assert_eq!(root.mode() & 0o777, 0o700, "the mode was not touched");
+        assert_eq!(root.uid(), 4242);
+        assert_eq!(root.gid(), 4343);
+        assert!(root.is_dir(), "still a directory after an owner change");
+    }
+
     use alloc::vec;
     use crate::blockdev::VecDevice;
     use crate::format::{format, FormatOptions};
