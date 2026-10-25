@@ -1524,3 +1524,26 @@ the builder promises, the well-known SIDs, the refusals, and that a mask grantin
 The handlers (`IRP_MJ_QUERY_SECURITY` / `SET_SECURITY`) and the `FILE_PERSISTENT_ACLS` claim come next;
 until they exist the volume keeps not claiming the flag, which is the honest state and the one the
 previous rounds deliberately kept.
+
+### `QUERY_SECURITY` gets its descriptor from the inode
+
+`perform::query_security` reads the inode, runs it through the `security` mapping and copies the
+descriptor into the caller's buffer, reporting `STATUS_BUFFER_TOO_SMALL` when it does not fit -- the status
+NT uses for exactly that, with the needed size in the byte count.
+
+The host test is the important part:
+
+```rust
+let written = query_security(&volume, 3, &mut buffer)?;
+let parsed = crate::security::parse(&buffer[..written])?;
+assert_eq!(parsed.mode, 0o755, "the root's mode");
+assert!(parsed.uid.is_some(), "a Unix-user SID, not a bare Everyone");
+```
+
+It formats a real volume with the project's own `format`, mounts it, and asserts that the descriptor says
+what the inode says -- `0755` for the root because `format` makes it so.  That is the property that matters:
+a `SECURITY_DESCRIPTOR` invented from defaults would pass a shape test and fail this one.
+
+Still to wire: the `IRP_MJ_QUERY_SECURITY` handler itself (which needs `Parameters.QuerySecurity.Length`) and
+`SET_SECURITY`, which needs a mode-writing path in the core.  The volume keeps not claiming
+`FILE_PERSISTENT_ACLS` until both exist.

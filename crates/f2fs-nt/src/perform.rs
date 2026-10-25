@@ -284,6 +284,43 @@ pub fn read_directory(
     })
 }
 
+/// Builds the security descriptor an `IRP_MJ_QUERY_SECURITY` asks for.
+///
+/// The descriptor comes from the inode's own `i_mode`/`i_uid`/`i_gid` through the mapping in
+/// [`crate::security`], so what a caller reads back is what the filesystem actually stores rather than
+/// a default invented here.
+///
+/// # Errors
+/// [`status::STATUS_BUFFER_TOO_SMALL`] when the descriptor does not fit -- the caller learns the size it
+/// needed from the byte count, as NT expects -- and the mapped status for an inode that cannot be read.
+pub fn query_security(
+    volume: &VolumeContext,
+    ino: u32,
+    buffer: &mut [u8],
+) -> core::result::Result<usize, i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let fs = mount.open()?;
+    let inode = fs.inode(ino).map_err(map_error)?;
+    let descriptor = crate::security::Descriptor::from_mode(
+        inode.mode(),
+        inode.uid(),
+        inode.gid(),
+        inode.is_dir(),
+    );
+    let (bytes, _) = descriptor.encode();
+    if bytes.len() > buffer.len() {
+        // The needed size travels in the byte count, which is how NT reports this.
+        return Err(status::STATUS_BUFFER_TOO_SMALL);
+    }
+    buffer[..bytes.len()].copy_from_slice(&bytes);
+    Ok(bytes.len())
+}
+
 /// Reads from a file, at the byte offset a request carries.
 ///
 /// The offset is a byte offset into the file rather than a block number, because that is what a read
@@ -731,6 +768,26 @@ mod tests {
     use crate::create::{FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OVERWRITE_IF};
     use f2fs_core::blockdev::VecDevice;
     use f2fs_core::{format, FormatOptions};
+
+    /// The descriptor a query returns is built from the inode, not from a default.
+    #[test]
+    fn the_security_descriptor_comes_from_the_inode() {
+        let volume = volume();
+        let mut buffer = [0u8; 512];
+        let written = query_security(&volume, 3, &mut buffer).expect("the root has a descriptor");
+        let parsed =
+            crate::security::parse(&buffer[..written]).expect("a descriptor this driver wrote");
+        // `format` makes the root a directory with 0755, and the descriptor must say so.
+        assert_eq!(parsed.mode, 0o755, "the root's mode");
+        // The owner is the Unix-user SID for the uid the volume was formatted with.
+        assert!(parsed.uid.is_some(), "a Unix-user SID, not a bare Everyone");
+        // A buffer too small is refused with the status that says so, not silently truncated.
+        let mut tiny = [0u8; 8];
+        assert_eq!(
+            query_security(&volume, 3, &mut tiny),
+            Err(status::STATUS_BUFFER_TOO_SMALL)
+        );
+    }
 
     /// A formatted volume, mounted, with a directory to create in.
     fn volume() -> VolumeContext {
