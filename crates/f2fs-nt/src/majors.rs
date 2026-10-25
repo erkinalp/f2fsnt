@@ -14,7 +14,7 @@ pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 /// The majors `dispatch.rs` installs handlers for.  This is the code's side of the
 /// correspondence that `nothing_claims_to_be_implemented_that_is_not` checks against the table's
 /// documented states, so neither can drift ahead of the other.
-pub const INSTALLED_MAJORS: [u8; 12] = [
+pub const INSTALLED_MAJORS: [u8; 13] = [
     IRP_MJ_CREATE,
     IRP_MJ_CLOSE,
     IRP_MJ_READ,
@@ -27,10 +27,13 @@ pub const INSTALLED_MAJORS: [u8; 12] = [
     IRP_MJ_DIRECTORY_CONTROL,
     IRP_MJ_FILE_SYSTEM_CONTROL,
     IRP_MJ_QUERY_SECURITY,
+    IRP_MJ_SET_SECURITY,
 ];
 
 /// `IRP_MJ_QUERY_SECURITY`: read a handle's security descriptor.
 pub const IRP_MJ_QUERY_SECURITY: u8 = 0x14;
+/// `IRP_MJ_SET_SECURITY`: apply one.
+pub const IRP_MJ_SET_SECURITY: u8 = 0x15;
 /// `IRP_MJ_CLEANUP`: the handle is closing.
 pub const IRP_MJ_CLEANUP: u8 = 0x12;
 /// `IRP_MJ_FLUSH_BUFFERS`: make what has been written durable.
@@ -123,7 +126,7 @@ pub const MAJORS: &[Major] = &[
         why: "completes without doing anything, and the why matters: a delete is immediate, so nothing is pending, and share access is not tracked, so nothing is released" },
     Major { code: 0x14, name: "IRP_MJ_QUERY_SECURITY", state: Dispatch::Implemented,
         why: "synthesise a DACL from i_mode, i_uid and i_gid" },
-    Major { code: 0x15, name: "IRP_MJ_SET_SECURITY", state: Dispatch::Scaffold,
+    Major { code: 0x15, name: "IRP_MJ_SET_SECURITY", state: Dispatch::Implemented,
         why: "the SD -> POSIX ACL synthesis; see docs/nt-integration.md" },
     Major { code: 0x1b, name: "IRP_MJ_PNP", state: Dispatch::Scaffold,
         why: "volume arrival and removal" },
@@ -217,8 +220,8 @@ mod tests {
         }
         assert_eq!(
             MAJORS.iter().filter(|m| m.state == Dispatch::Implemented).count(),
-            11,
-            "everything that reaches the volume: create, close, read, write, set-information, cleanup, flush, the two query majors, directory control and query-security"
+            12,
+            "everything that reaches the volume: create, close, read, write, set-information, cleanup, flush, the two query majors, directory control and the two security majors"
         );
         // The policy that *is* implemented lives in f2fs-core and is tested
         // there against real images: volume probing, attributes and volume flags.
@@ -243,8 +246,8 @@ mod tests {
         assert_eq!(count(Dispatch::Delegating), 1, "file-system control");
         assert_eq!(
             count(Dispatch::Implemented),
-            11,
-            "and read, write, set-information, cleanup, flush, close and query-security"
+            12,
+            "and read, write, set-information, cleanup, flush, close and the two security majors"
         );
         assert_eq!(count(Dispatch::Delegated), 0, "no major is delegated to the I/O manager");
         // The states partition the table, so a new entry cannot be added without landing in one.

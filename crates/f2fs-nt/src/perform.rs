@@ -284,6 +284,69 @@ pub fn read_directory(
     })
 }
 
+/// `OWNER_SECURITY_INFORMATION`.
+pub const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+/// `GROUP_SECURITY_INFORMATION`.
+pub const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
+/// `DACL_SECURITY_INFORMATION`.
+pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+
+/// Applies a security descriptor to an inode.
+///
+/// `information` is the request's `SECURITY_INFORMATION` mask, and **only the parts it names are written**:
+/// a `SET_SECURITY` that carries a DACL and no owner must not change the owner, because that would grant a
+/// permission the caller never asked for.
+///
+/// The descriptor is parsed by [`crate::security::parse`], which refuses anything a POSIX mode cannot
+/// represent rather than approximating it -- so a deny ACE reaches the caller as
+/// `STATUS_INVALID_SECURITY_DESCR` instead of being silently dropped.
+///
+/// # Errors
+/// `STATUS_INVALID_SECURITY_DESCR` for a descriptor that cannot be applied, and the mapped status for a
+/// volume that cannot be written.
+pub fn set_security(
+    volume: &VolumeContext,
+    ino: u32,
+    information: u32,
+    descriptor: &[u8],
+) -> core::result::Result<(), i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+
+    let parsed = crate::security::parse(descriptor).map_err(|_| status::STATUS_INVALID_SECURITY_DESCR)?;
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    // The parts to write, each only when the mask names it.
+    let mode = (information & DACL_SECURITY_INFORMATION != 0).then_some(parsed.mode);
+    let owner = if information & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION) != 0 {
+        // A mask that names only one of the two leaves the other as it is, so the current value is read
+        // first rather than invented.
+        let fs = mount.open()?;
+        let inode = fs.inode(ino).map_err(map_error)?;
+        let uid = if information & OWNER_SECURITY_INFORMATION != 0 {
+            parsed.uid.unwrap_or_else(|| inode.uid())
+        } else {
+            inode.uid()
+        };
+        let gid = if information & GROUP_SECURITY_INFORMATION != 0 {
+            parsed.gid.unwrap_or_else(|| inode.gid())
+        } else {
+            inode.gid()
+        };
+        Some((uid, gid))
+    } else {
+        None
+    };
+    if mode.is_none() && owner.is_none() {
+        // Nothing named, nothing written -- and saying so is better than an empty commit.
+        return Ok(());
+    }
+    let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+    writer.set_attributes(ino, mode, owner).map_err(map_error)?;
+    writer.commit().map_err(map_error)
+}
+
 /// Builds the security descriptor an `IRP_MJ_QUERY_SECURITY` asks for.
 ///
 /// The descriptor comes from the inode's own `i_mode`/`i_uid`/`i_gid` through the mapping in
@@ -669,10 +732,15 @@ pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::
         serial: 0,
         label,
         file_system_name: "F2FS".encode_utf16().collect(),
-        // Case-sensitive and case-preserving, and it carries extended attributes -- which this
-        // project writes and verifies.  `FILE_NAMED_STREAMS` and `FILE_PERSISTENT_ACLS` are
-        // deliberately absent; see the volume-information section of docs/verification.md.
-        attributes: 0x0000_0001 | 0x0000_0002 | 0x0080_0000,
+        // Case-sensitive, case-preserving, carries extended attributes (which this project writes and
+        // verifies), and **persists ACLs** -- the flag is `FILE_PERSISTENT_ACLS`, 0x0000_0008, and it is
+        // claimed now for the first time because it is finally true: `IRP_MJ_QUERY_SECURITY` and
+        // `IRP_MJ_SET_SECURITY` both exist and a descriptor written through one reads back through the
+        // other, which is what `security_round_trips_through_the_nt_layer` asserts.
+        //
+        // `FILE_NAMED_STREAMS` stays absent: F2FS has no alternate data streams, and a driver that claimed
+        // it would be handing callers a surface it cannot serve.
+        attributes: 0x0000_0001 | 0x0000_0002 | 0x0000_0008 | 0x0080_0000,
         component_name_limit: f2fs_core::layout::F2FS_NAME_LEN as u32,
         total_units: sb.geometry.block_count,
         available_units: u64::from(sit.free_segment_count())
@@ -768,6 +836,53 @@ mod tests {
     use crate::create::{FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OVERWRITE_IF};
     use f2fs_core::blockdev::VecDevice;
     use f2fs_core::{format, FormatOptions};
+
+    /// **ACLs round-trip both ways**, through the same two functions the handlers call.
+    ///
+    /// This is the objective's requirement stated as a test: read a descriptor, change it, write it back,
+    /// read it again -- and the second read must report what the write said.  It goes through
+    /// `query_security`/`set_security`, which is exactly what `IRP_MJ_QUERY_SECURITY` and
+    /// `IRP_MJ_SET_SECURITY` wrap, so a bug in the mapping, the writer or the parse fails here.
+    #[test]
+    fn security_round_trips_through_the_nt_layer() {
+        let volume = volume();
+        let mut before = [0u8; 512];
+        let n = query_security(&volume, 3, &mut before).expect("the root has a descriptor");
+        let parsed = crate::security::parse(&before[..n]).expect("it parses");
+        assert_eq!(parsed.mode, 0o755, "as `format` made it");
+
+        // Change every part, the way an NT caller with a DACL and owner change would.
+        let (bytes, _) = crate::security::Descriptor::from_mode(0o640, 4242, 4343, true).encode();
+        set_security(
+            &volume,
+            3,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            &bytes,
+        )
+        .expect("the descriptor applies");
+
+        let mut after = [0u8; 512];
+        let n = query_security(&volume, 3, &mut after).expect("read back");
+        let back = crate::security::parse(&after[..n]).expect("it parses");
+        assert_eq!(back.mode, 0o640, "the DACL round-tripped");
+        assert_eq!(back.uid, Some(4242), "the owner round-tripped");
+        assert_eq!(back.gid, Some(4343), "the group round-tripped");
+    }
+
+    /// A mask that does not name a part does not touch it.
+    #[test]
+    fn set_security_writes_only_what_the_mask_names() {
+        let volume = volume();
+        let (bytes, _) = crate::security::Descriptor::from_mode(0o600, 7, 8, false).encode();
+        // DACL only: the owner and group must keep the values `format` gave them.
+        set_security(&volume, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
+        let mut after = [0u8; 512];
+        let n = query_security(&volume, 3, &mut after).expect("read back");
+        let back = crate::security::parse(&after[..n]).expect("it parses");
+        assert_eq!(back.mode, 0o600, "the DACL was applied");
+        assert_ne!(back.uid, Some(7), "but the owner was not");
+        assert_ne!(back.gid, Some(8), "and neither was the group");
+    }
 
     /// The descriptor a query returns is built from the inode, not from a default.
     #[test]

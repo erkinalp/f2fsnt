@@ -617,6 +617,69 @@ unsafe extern "system" fn directory_control(device: Pvoid, irp_ptr: Pvoid) -> NT
     }
 }
 
+/// Serves `IRP_MJ_SET_SECURITY`.
+///
+/// The descriptor is parsed and applied by `perform::set_security`, which writes only the parts the mask
+/// names and refuses what a POSIX mode cannot represent.  This handler is the plumbing: find the
+/// descriptor the caller sent, hand it over, complete with the result.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn set_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let information = stack.set_security_information();
+    // The descriptor's own header says how long it is; `SeLengthSid`-style walking is not needed because
+    // the I/O manager hands a self-relative descriptor whose ACL and SIDs follow the header.
+    let raw = stack.set_security_descriptor();
+    if raw.is_null() {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_SECURITY_DESCR) };
+    }
+    let Some(context) = (unsafe { FileContext::from_fs_context_mut(file_context_of(stack)) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    // SAFETY: the header and everything it points at are readable while the request is handled, and the
+    // length comes from the descriptor's own DACL offset plus its size.
+    let Some(descriptor) = (unsafe { descriptor_bytes(raw.cast()) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_SECURITY_DESCR) };
+    };
+    match crate::perform::set_security(volume, context.ino, information, descriptor) {
+        Ok(()) => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
+}
+
+/// The bytes of a self-relative security descriptor: its header, then up to the end of its DACL.
+///
+/// # Safety
+/// `raw` must point at a readable `SECURITY_DESCRIPTOR_RELATIVE` for the duration of the borrow.
+unsafe fn descriptor_bytes<'a>(raw: *const c_void) -> Option<&'a [u8]> {
+    let header = unsafe { core::slice::from_raw_parts(raw.cast::<u8>(), crate::security::SD_HEADER) };
+    // The DACL's offset and size decide the rest, because a self-relative descriptor's own layout is
+    // exactly: header, then owner SID, then group SID, then the SACL and DACL it points at.
+    let word = |at: usize| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+    let dacl = word(16) as usize;
+    if dacl == 0 {
+        return None;
+    }
+    let acl = unsafe { core::slice::from_raw_parts(raw.cast::<u8>().add(dacl), crate::security::ACL_HEADER) };
+    let size = u16::from_le_bytes([acl[2], acl[3]]) as usize;
+    if size < crate::security::ACL_HEADER {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(raw.cast::<u8>(), dacl + size) })
+}
+
 /// Serves `IRP_MJ_QUERY_SECURITY`.
 ///
 /// The descriptor comes from the inode through `perform::query_security`, which is tested against a
@@ -839,7 +902,7 @@ const MAXIMUM_NAME_BYTES: usize = 4096;
 
 /// The handlers that exist, by major.  `DriverEntry` installs [`through_big_stack`] for every major
 /// and this table is what it consults.
-static IMPLEMENTED: [(u8, IrpHandler); 12] = [
+static IMPLEMENTED: [(u8, IrpHandler); 13] = [
     (majors::IRP_MJ_CREATE, create),
     (majors::IRP_MJ_CLOSE, close),
     (majors::IRP_MJ_READ, read),
@@ -852,6 +915,7 @@ static IMPLEMENTED: [(u8, IrpHandler); 12] = [
     (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
     (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
     (majors::IRP_MJ_QUERY_SECURITY, query_security),
+    (majors::IRP_MJ_SET_SECURITY, set_security),
 ];
 
 /// Prints one line to the kernel debugger, for placing a stall.

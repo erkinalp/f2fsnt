@@ -1575,3 +1575,29 @@ two details are the whole design:
   directory, `0100000` for a regular file), so replacing the whole field would turn a directory into a file
   while changing its permissions.  The test asserts exactly that: after `set_attributes(3, Some(0o700), None)`
   the root is **still a directory**, and an owner-only update leaves the mode untouched.
+
+### ACLs round-trip both ways -- and the flag is finally claimed
+
+`perform::set_security` parses a descriptor and applies **only the parts the `SECURITY_INFORMATION` mask
+names**; a mask that carries a DACL and no owner must not change the owner, because that would grant a
+permission the caller never asked for.  `IRP_MJ_SET_SECURITY` wraps it, `IRP_MJ_QUERY_SECURITY` wraps the
+read side, and the two are now joined by a test that is the objective's requirement written down:
+
+```
+root: 0755, owner from format
+  -> query_security           (reads a SECURITY_DESCRIPTOR)
+  -> parse, change to 0640, uid 4242, gid 4343
+  -> set_security             (writes through the core's Writer)
+  -> query_security           (reads it back)
+  -> 0640, 4242, 4343
+```
+
+A second test asserts the partial case: a DACL-only mask changes the mode and leaves owner and group alone.
+
+**`FILE_PERSISTENT_ACLS` is now claimed** (0x0000_0008), for the first time, because it is finally true.
+That flag had been deliberately absent through sixty-nine rounds, with a comment saying why, and the commit
+that adds it also rewrites that comment.  Claiming a capability is a promise; this is the only ordering in
+which the promise is honest.
+
+`FILE_NAMED_STREAMS` stays absent: F2FS has no alternate data streams, and claiming it would hand callers a
+surface the driver cannot serve.
