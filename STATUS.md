@@ -36,11 +36,24 @@ lands with it green.
   Measured since: `type D:\hello.txt` -- a 17-byte file the host reads as `hello from linux` -- **hangs**
   rather than printing, and the traces narrow it to the seam: the create **succeeds** with the right inode
   (`create completing ino=5 action=1`, and `hello.txt` *is* inode 5 in that image) and then **no read IRP
-  arrives at all** -- there is no `entry major=3`.  So opening a file works and the read is never issued,
-  which points at the completion of that create rather than at the filesystem.
+  arrives at all** -- there is no `entry major=3`.  So opening a file works and the read was never issued -- and **the cause was a double completion**
+  (see below), not the filesystem.
 * **`uf2fs.dll` does not exist.**  The objective allows "WinFsp **and/or** NT kernel driver", and the kernel
   driver is the one that exists; the WinFsp SDK is not on this machine.
 * **VSS shadow copies, the property page, the libparted plugin, `FormatEx`/`ChkdskEx`** are all unstarted.
+
+## The rule that took seventy-seven rounds to apply
+
+Every ordinary handler completed its own IRP *and* returned a status.  **That is one completion too many:**
+for an ordinary IRP the I/O manager completes with the returned status, and `IoCompleteRequest` belongs to
+requests finished later, after `STATUS_PENDING`.  Fifteen completions were removed; one remains, in the mount,
+because `IRP_MN_MOUNT_VOLUME` really is the driver's to complete -- **which is why the mount worked from the
+first round and nothing else did.**  The asymmetry was visible for twenty rounds and read as "the mount is
+special".
+
+With that fixed, `type D:\hello.txt` now gets further every time it is traced: the create resolves inode 5
+correctly, the read IRP **arrives**, and the read handler is entered.  It stalls inside that handler, before
+its buffer is found -- so what is left is the read handler's own context/buffer plumbing, not the filesystem.
 
 ## Where the driver has been
 

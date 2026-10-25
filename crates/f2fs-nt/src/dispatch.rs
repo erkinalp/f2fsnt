@@ -358,6 +358,7 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
+    note("read: handler entered");
     let length = stack.read_length() as usize;
     let offset = stack.read_offset();
     let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
@@ -374,7 +375,8 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    match crate::perform::read(volume, context.ino, offset, buffer) {
+        note("read: buffered");
+match crate::perform::read(volume, context.ino, offset, buffer) {
         Ok(0) => {
             irp::finish(irp, ffi::STATUS_END_OF_FILE, 0);
             ffi::STATUS_END_OF_FILE
