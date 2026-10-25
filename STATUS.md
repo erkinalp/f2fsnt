@@ -67,10 +67,16 @@ while the path works -- which is a different and much smaller bug than where thi
   leaves seven and `sload` fails an assertion while relocating a current segment; 64 MiB leaves eight and
   both accept it.  `mkfs.f2fs` itself formats down to 45 MiB; we do not claim to match that, and refusing is
   better than emitting a volume the tools reject.
-* **Maximum volume: bounded by `u32` block counts** -- about 16 TiB at 4 KiB blocks -- and verified by
-  acceptance from 64 MiB up to 16 GiB, including that the geometry is *identical* to `mkfs.f2fs` at 1 GiB
-  and 16 GiB (NAT and SSA areas are sized from capacity, and the checkpoint's version bitmaps are derived
-  rather than fixed at 64 bytes).
+* **Maximum volume: 16 TiB**, which is F2FS's own ceiling and not ours: a block address is four bytes, and
+  `f2fs-tools` states the consequence itself -- *"supported size of disk is 16 TB and it equals to
+  16 * 1024 * 1024 / 2 segments"* (`F2FS_MAX_SEGMENT`, identical in this crate).  The bound now applies to
+  the **segment count in 64-bit arithmetic**, as upstream applies it; it used to be reached indirectly
+  through a `u32` conversion on block counts, which refused exactly 16 TiB by a fraction of a segment and
+  let the areas-fit check's `u32` sum wrap at the ceiling.
+* **Verified extent of acceptance**: 64 MiB up to 16 GiB, where the geometry is *identical* to `mkfs.f2fs`
+  (NAT and SSA sized from capacity, checkpoint version bitmaps derived rather than fixed at 64 bytes).
+  Nothing near the 16 TiB ceiling has ever been formatted -- that would need a 16 TiB sparse image and tens
+  of gigabytes of metadata -- so the ceiling is verified by construction and by arithmetic, not by a run.
 * **Deliberate extensions** -- the shadow-copy feature bit and our other superblock fields -- are kept: they
   fail neither a mount nor a check.
 

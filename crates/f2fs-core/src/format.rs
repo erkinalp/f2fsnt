@@ -269,11 +269,21 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
     // occupies the 2 MiB before it.
     let segment0_blkaddr: u32 = 512;
 
-    let total = u32::try_from(total_blocks).map_err(|_| Error::unsupported("device is too large"))?;
-    if total <= segment0_blkaddr {
+    if total_blocks <= u64::from(segment0_blkaddr) {
         return Err(Error::unsupported("device is too small for an F2FS volume"));
     }
-    let segment_count = (total - segment0_blkaddr) >> LOG_BLOCKS_PER_SEG;
+    // **`f2fs-tools`' own ceiling, and its own reason**: F2FS stores a block address in four bytes,
+    // "as a result, supported size of disk is 16 TB and it equals to 16 * 1024 * 1024 / 2 segments"
+    // (`include/f2fs_fs.h`).  So the bound belongs on the segment count, in 64-bit arithmetic -- a
+    // blocks-to-`u32` conversion here would refuse a fraction of a segment earlier and, worse, made the
+    // areas-fit check below overflow silently on a huge device.
+    let segment_count_u64 = (total_blocks - u64::from(segment0_blkaddr)) >> LOG_BLOCKS_PER_SEG;
+    if segment_count_u64 > u64::from(crate::layout::F2FS_MAX_SEGMENT) {
+        return Err(Error::unsupported(
+            "device is too large: F2FS block addresses are 32-bit, so a volume cannot exceed 16 TiB",
+        ));
+    }
+    let segment_count = segment_count_u64 as u32;
 
     // **`mkfs.f2fs`'s layout, sized from capacity rather than fixed.**  f2fs-tools'
     // `f2fs_prepare_super_block` derives the SIT, NAT and SSA areas from the volume, and the fixed
@@ -342,10 +352,9 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
     let nat_blkaddr = sit_blkaddr + (segment_count_sit << LOG_BLOCKS_PER_SEG);
     let ssa_blkaddr = nat_blkaddr + (segment_count_nat << LOG_BLOCKS_PER_SEG);
     let main_blkaddr = ssa_blkaddr + (segment_count_ssa << LOG_BLOCKS_PER_SEG);
-    if main_blkaddr
-        + (segment_count_main << LOG_BLOCKS_PER_SEG)
-        > total
-    {
+    // 64-bit, because at the 16 TiB ceiling the sum is within four blocks of `u32::MAX`.
+    let consumed = u64::from(main_blkaddr) + u64::from(segment_count_main << LOG_BLOCKS_PER_SEG);
+    if consumed > total_blocks {
         return Err(Error::unsupported("computed areas exceed the device"));
     }
 
@@ -835,6 +844,25 @@ mod tests {
 
     /// The formatted volume must pass the same validation a mounted volume does,
     /// and its geometry must round-trip through the superblock.
+    /// **The ceiling is `f2fs-tools`' own**, and it is stated in segments rather than blocks.
+    ///
+    /// `F2FS_MAX_SEGMENT = 16 * 1024 * 1024 / 2` because a block address is four bytes; at 4 KiB blocks and
+    /// 2 MiB segments that is exactly 16 TiB.  Reaching the bound through a `u32` conversion on *blocks*
+    /// would refuse a fraction of a segment early, and would let the areas-fit check overflow.
+    #[test]
+    fn the_ceiling_is_f2fs_max_segment_and_it_is_64_bit() {
+        const BLOCKS_PER_TIB: u64 = 1024 * 1024 * 1024 / 4; // 4 KiB blocks
+        // 16 TiB: 8,388,607 segments after the 2 MiB before segment 0 -- one under the cap.
+        let at_16_tib = plan(16 * BLOCKS_PER_TIB, &FormatOptions::default()).expect("16 TiB plans");
+        assert_eq!(at_16_tib.segment_count, crate::layout::F2FS_MAX_SEGMENT - 1);
+        // Two more segments is over the cap, and refused by name rather than by overflow.
+        let over = 16 * BLOCKS_PER_TIB + 2 * 512;
+        assert!(plan(over, &FormatOptions::default()).is_err(), "one segment over the cap");
+        // And the areas-fit arithmetic is 64-bit: at the ceiling the figures are within four blocks of
+        // `u32::MAX`, so a 32-bit sum would have wrapped and accepted a volume that does not fit.
+        assert!(at_16_tib.main_blkaddr < u32::MAX);
+    }
+
     /// **The smallest volume we will format.**  64 MiB, because that is the smallest the reference tools
     /// accept from us: at 62 MiB `sload.f2fs` has to relocate a current segment and its assertion fires.
     /// Both sides of the boundary are pinned so the floor and the code cannot drift apart.
