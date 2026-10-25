@@ -88,7 +88,8 @@ fn dispatch() -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         // `fsck` is accepted as an alias because that is the word a user reaches for,
-        // but this is a read-only audit: it reports and never repairs.
+        // but this is a read-only audit: it reports and never
+        // repairs.
         "check" | "fsck" => {
             let problems = f2fs_cli::check(&device(0)?, &mut io::stdout())?;
             Ok(if problems == 0 {
@@ -98,6 +99,39 @@ fn dispatch() -> CliResult<ExitCode> {
             })
         }
         // In-place repair of derived state: the operation a boot-time check performs automatically.
+        "install" => {
+            // Flags carry their values with `=`, because the parser above separates flags from
+            // positionals by the leading dash and a bare value would be read as the image path.
+            let value = |name: &str| -> Option<String> {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+                    .map(str::to_owned)
+            };
+            let image = pos
+                .first()
+                .ok_or_else(|| String::from("install: an image or device path is required"))?;
+            let payload = value("--payload")
+                .ok_or_else(|| String::from("install: --payload=<dir> is required"))?;
+            let boot = value("--boot-files");
+            let align = match value("--align") {
+                Some(v) => Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("install: --align={v} is not a byte count"))?,
+                ),
+                None => None,
+            };
+            let verify_only = flags.contains(&"--verify");
+            f2fs_cli::install(
+                std::path::Path::new(image),
+                std::path::Path::new(&payload),
+                boot.as_deref().map(std::path::Path::new),
+                align,
+                verify_only,
+                &mut io::stdout(),
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         "repair" => {
             let path = pos
                 .first()
@@ -135,6 +169,8 @@ fn usage() {
          \x20 check   <volume>              read-only consistency audit\n\
          \x20 repair  <volume>              reconcile derived state so a dirty volume opens\n\
          \x20 extract <volume> <path> <dir>  copy a file or tree out of the volume\n\
+         \x20 install <image> --payload=<dir> [--boot-files=<dir>] [--align=<bytes>] [--verify]\n\
+         \x20                            lay out, format, populate and verify a bootable install\n\
          \x20 version\n\
          \n\
          A <volume> is an image file or a device path; it is always opened read-only."

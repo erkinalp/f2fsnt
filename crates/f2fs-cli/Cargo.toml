@@ -13,6 +13,7 @@ name = "f2fsnt"
 path = "src/main.rs"
 
 [dependencies]
+f2fs-install = { path = "../f2fs-install" }
 f2fs-core = { path = "../f2fs-core", features = ["std"] }
 f2fs-host = { path = "../f2fs-host" }
 

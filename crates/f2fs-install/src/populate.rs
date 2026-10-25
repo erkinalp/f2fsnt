@@ -85,7 +85,7 @@ pub fn populate(
     let mut writer = Writer::open(&view)?;
     // The root inode comes from the superblock, which is the format's own answer rather than a
     // constant we remember.  (It is 3 today, and the day it is not, this line still works.)
-    let root = u32::from(f2fs_core::Superblock::read(&view)?.raw.root_ino);
+    let root = f2fs_core::Superblock::read(&view)?.raw.root_ino;
 
     let mut copied = Copied::default();
     walk(&mut writer, root, source, &mut copied)?;

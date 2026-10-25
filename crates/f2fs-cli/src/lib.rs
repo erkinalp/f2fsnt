@@ -649,6 +649,114 @@ pub fn safe_join(dest: &Path, name: &[u8]) -> CliResult<PathBuf> {
         .ok_or_else(|| format!("unsafe name: {}", decode_name(name)).into())
 }
 
+/// `f2fsnt install` — everything an installer has to do, in one command.
+///
+/// The pieces live in `f2fs-install` and are tested there: the plan (alignment and the formatter's
+/// floor), the partition table, the formatted volume, the payload copy, the boot files, and the
+/// read-back that turns "it worked" into a measurement.  This function is the wiring, and its job is to
+/// stop at the first thing that is wrong with a sentence the user can act on.
+///
+/// # Errors
+/// An error whose message names the step that failed and why.
+pub fn install(
+    image: &std::path::Path,
+    payload: &std::path::Path,
+    boot_files: Option<&std::path::Path>,
+    align: Option<u64>,
+    verify_only: bool,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    use f2fs_install::{Geometry, DEFAULT_BOOT_BYTES, SEGMENT_BYTES};
+
+    let dev = f2fs_host::FileDevice::open(image, true).map_err(|e| format!("{e}"))?;
+    let bytes = dev.block_count() * f2fs_core::BLK_SIZE as u64;
+    let geometry = Geometry {
+        bytes,
+        optimal_io_size: align.unwrap_or(0),
+        physical_block_size: 4096,
+    };
+    let plan = f2fs_install::plan(&geometry, DEFAULT_BOOT_BYTES)
+        .map_err(|e| format!("cannot lay out a {bytes}-byte image: {e}"))?;
+
+    let _ = writeln!(
+        out,
+        "layout: boot {:#x}..{:#x} ({} bytes), volume {:#x}..{:#x} ({} bytes, {} segments), align {}",
+        plan.boot_offset,
+        plan.boot_offset + plan.boot_bytes,
+        plan.boot_bytes,
+        plan.f2fs_offset,
+        plan.f2fs_offset + plan.f2fs_bytes,
+        plan.f2fs_bytes,
+        plan.f2fs_bytes / SEGMENT_BYTES,
+        plan.align
+    );
+
+    if !verify_only {
+        f2fs_install::install(&dev, &plan, "F2FSBOOT", "F2FSDATA")
+            .map_err(|e| format!("partition table or format failed: {e}"))?;
+        let _ = writeln!(out, "formatted the volume");
+
+        let copied = f2fs_install::populate::populate(&dev, &plan, payload)
+            .map_err(|e| format!("copying {payload:?} failed: {e}"))?;
+        let _ = writeln!(
+            out,
+            "copied {} directories and {} files ({})",
+            copied.directories, copied.files, copied.bytes
+        );
+
+        if let Some(dir) = boot_files {
+            let scratch = image.with_extension("install-scratch");
+            // The tools are optional: without mtools the payload half still installs, and the report
+            // says so rather than pretending the loader is in place.
+            match f2fs_install::boot::Tools::discover() {
+                Ok(tools) => {
+                    let installed =
+                        f2fs_install::boot::install_boot_files(&dev, &plan, dir, &tools, &scratch)
+                            .map_err(|e| format!("installing the boot files failed: {e}"))?;
+                    let _ = writeln!(
+                        out,
+                        "boot files: {} ({}), bootable: {}",
+                        installed.files.join(" "),
+                        installed.bytes,
+                        installed.bootable
+                    );
+                    if !installed.bootable {
+                        let _ = writeln!(
+                            out,
+                            "note: the boot partition has no volume boot record yet; a BIOS boot needs \
+                             FreeLoader's VBR merged in (see docs/freeldr-f2fs.md)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "boot files SKIPPED: {e}");
+                }
+            }
+        }
+    }
+
+    let report = f2fs_install::verify::verify(&dev, &plan, payload)
+        .map_err(|e| format!("verification could not run: {e}"))?;
+    for check in &report.checks {
+        let _ = writeln!(
+            out,
+            "  [{}] {}: {}",
+            if check.ok { "ok" } else { "FAIL" },
+            check.name,
+            check.detail
+        );
+    }
+    if !report.ok() {
+        return Err(format!(
+            "{} check(s) failed; the image is not bootable as installed",
+            report.failures().count()
+        )
+        .into());
+    }
+    let _ = writeln!(out, "verified: every check held");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

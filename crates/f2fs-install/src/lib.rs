@@ -15,6 +15,7 @@
 
 pub mod boot;
 pub mod gpt;
+pub mod verify;
 pub mod populate;
 
 /// The conventional first usable offset for a GPT-partitioned disk: LBA 2048, one mebibyte in.
@@ -171,13 +172,17 @@ fn formatter_accepts(bytes: u64) -> bool {
 pub fn plan(geometry: &Geometry, boot_bytes: u64) -> Result<Plan, PlanError> {
     let align = geometry.alignment();
     let boot = round_up(boot_bytes.max(1024 * 1024), align);
-    let f2fs_offset = round_up(FIRST_USABLE_BYTE + boot, align);
+    // The volume starts on the *larger* of the device's alignment and one segment: a log-structured
+    // volume whose first segment straddles a boundary starts every write misaligned, which is the
+    // thing alignment was for.  Found by the verifier, which checks the segment boundary separately.
+    let step = align.max(SEGMENT_BYTES);
+    let f2fs_offset = round_up(FIRST_USABLE_BYTE + boot, step);
     // The backup GPT lives in the last 33 sectors, and a partition running to the end of the device
     // would sit on top of it -- a table that reads back correctly until the day it does not.  So the
     // tail is reserved, rounded up so the reservation itself stays aligned.
-    let tail = round_up(GPT_TAIL_SECTORS * 512, align);
+    let tail = round_up(GPT_TAIL_SECTORS * 512, step);
     let available = geometry.bytes.saturating_sub(f2fs_offset + tail);
-    let f2fs_bytes = round_down(available, align.max(SEGMENT_BYTES));
+    let f2fs_bytes = round_down(available, step);
     let floor = round_up(minimum_volume_bytes(), SEGMENT_BYTES);
 
     if f2fs_bytes < floor {
@@ -440,7 +445,7 @@ mod install_tests {
         // 2. The f2fs partition is a volume, with the formatter's own root inode.
         let view = PartitionView::new(&disk, plan.f2fs_offset, plan.f2fs_bytes);
         let volume = f2fs_core::F2fs::mount(&view).expect("the partition must mount");
-        assert_eq!(u32::from(volume.root_ino()), 3);
+        assert_eq!(volume.root_ino(), 3);
         assert_eq!(view.block_count(), plan.f2fs_bytes / f2fs_core::BLK_SIZE as u64);
 
         // 3. And nothing of the partition table survived being written over: the backup header is still
@@ -474,4 +479,10 @@ mod install_tests {
             assert_eq!(plan.f2fs_offset % optimal, 0, "{bytes} bytes at {optimal} alignment");
         }
     }
+}
+
+/// `F2FS_FEATURE_BLKZONED`, re-exported for the verifier's boot-safe test.
+#[must_use]
+pub const fn layout_blkzoned() -> u32 {
+    f2fs_core::layout::FEATURE_BLKZONED
 }

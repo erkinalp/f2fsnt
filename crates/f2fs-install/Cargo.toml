@@ -8,3 +8,6 @@ description = "The layout an F2FS boot install needs, computed without touching 
 
 [dependencies]
 f2fs-core = { path = "../f2fs-core" }
+
+[lints]
+workspace = true
