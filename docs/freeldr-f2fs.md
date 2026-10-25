@@ -101,9 +101,20 @@ Two consequences that matter here:
 
 * **Hosting is still not reading.**  Nothing we write needs an APFS parser: iBoot does the APFS part, and
   from the shim onward we have full block access.
-* **On Apple Silicon, f2fs can host FreeLoader itself** -- there is no requirement for a FAT partition,
-  because the shim is the thing that reads.  So the "boot files on FAT" rule is a *PC* rule, not a
-  property of the reader.
+* **On Apple Silicon, f2fs can host FreeLoader -- but should not.**  Technically the shim can read
+  anything, so a FAT partition is not required.  Operationally, though, the easy recovery path is "boot
+  the big macOS and replace the file", and macOS cannot write f2fs; putting the loader there would leave
+  only recoveryOS.  So the loader and its config belong on a filesystem macOS mounts out of the box (a
+  plain APFS volume in the container), and only the payload belongs on f2fs.
+
+That gives a three-tier split by *cost to replace*, which is the property that matters when something is
+broken:
+
+| piece | lives on | cost to replace | changes? |
+|---|---|---|---|
+| shim (per-machine signed, "kernel" slot) | APFS shell volume | re-signing, boot policy | **never** -- so it stays minimal: find the loader, load it, jump |
+| FreeLoader + `freeldr.ini` | plain APFS volume | file copy in macOS | only for on-disk format bumps |
+| payload (`ntkrnlmp.exe`, `SystemRoot`) | **f2fs** | needs the reader (the OS's own job) | freely |
 
 Recovery is recoveryOS (a fuller macOS with a root shell, though SIP/AMFI restrict what may touch the boot
 policy), with DFU below it for the cases where iBoot itself is gone -- so "not brickable" holds, and the
