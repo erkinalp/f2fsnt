@@ -1262,3 +1262,26 @@ this is committed with the hang rather than without the fix: the refusal was wro
 that happens to fail quickly is not progress.
 
 Whatever it is, it is *not* the gate: `perform::create` holds it, and the event is initialised now.
+
+### The root opens, and the create stops inside IoCompleteRequest
+
+With a trace inside the new root branch and one before completion:
+
+```
+f2fs.sys: root open: entering
+f2fs.sys: root open: mounted          # F2fs::mount on the already-mounted device succeeds
+f2fs.sys: create completing ino=3 action=1      # the F2FS root inode, FILE_OPENED
+                                      # ... and no `exit major=0` ever follows
+```
+
+So the earlier "a second mount blocks" reading was wrong: `mount.open()` returns, the create boxes a
+`FileContext` for inode 3 and reports `FILE_OPENED`, and the request then stalls in **`IoCompleteRequest`**
+-- the last call the handler makes, and the reason the trampoline's `exit` line never appears.
+
+That matters because the *mount* completes fine from the same big stack, so "completing from a pool
+stack" is not the problem by itself.  Something about *this* IRP's completion does not return; the
+obvious candidates are its buffered user buffer (a create on a volume carries none, but the directory
+query that follows would) and the file object's state that was just set.
+
+Two traces and a status line are what it took to get here, and the root open is now correct and tested
+independently of the target -- the failure is in the NT completion path, not in the filesystem.

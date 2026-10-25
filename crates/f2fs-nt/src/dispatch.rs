@@ -299,6 +299,13 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     unsafe { (*file).set_fs_context(context.cast()) };
     // `Information` is a `usize`; the action is a `u32` and widens without loss.
     irp::finish(irp, ffi::STATUS_SUCCESS, outcome.action as usize);
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: create completing ino={} action={}\n", outcome.ino, outcome.action);
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     // SAFETY: completing is the last thing a handler does with its IRP.
     unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
     ffi::STATUS_SUCCESS

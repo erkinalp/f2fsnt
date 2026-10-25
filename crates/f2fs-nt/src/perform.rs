@@ -459,6 +459,23 @@ pub struct Outcome {
     pub action: u32,
 }
 
+/// Prints a labelled point to the kernel debugger, or does nothing off Windows.
+///
+/// `ffi` is `#[cfg(windows)]`, and this module compiles on the host for its tests, so the guarded pair
+/// is what lets one call site be traced in both builds.
+#[cfg(windows)]
+fn trace(label: &str) {
+    use core::fmt::Write;
+    let mut line = crate::allocator::PanicBuffer::new();
+    let _ = write!(line, "f2fs.sys: {label}\n");
+    // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
+    unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
+}
+
+/// The host build has no kernel to print to.
+#[cfg(not(windows))]
+fn trace(_label: &str) {}
+
 /// Carries out a create decision against the mounted volume.
 ///
 /// `action` and `step` come from [`crate::create::decide`], which is the authority on what the
@@ -486,7 +503,9 @@ pub fn create(
     // refuses, but opening the root is the most ordinary request there is: `dir D:\` starts with it,
     // and every later request on the handle depends on that create having succeeded.
     if path == "/" {
+        trace("root open: entering");
         let fs = mount.open()?;
+        trace("root open: mounted");
         return match step {
             Step::Open => Ok(Outcome { ino: fs.root_ino(), action }),
             // It is already there, which is what a create-without-overwrite should be told.
