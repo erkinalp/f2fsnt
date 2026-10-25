@@ -1,0 +1,10 @@
+[package]
+name = "f2fs-install"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+description = "The layout an F2FS boot install needs, computed without touching a device"
+
+[dependencies]
+f2fs-core = { path = "../f2fs-core" }
