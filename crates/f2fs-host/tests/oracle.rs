@@ -984,6 +984,12 @@ fn a_sparse_file_past_the_indirect_levels_is_accepted_by_fsck_f2fs() {
     );
 }
 
+/// One related case is *not* covered here, because it is blocked by a different missing feature: a bare
+/// `mkfs.f2fs` volume keeps its first SIT updates in the **checkpoint's SIT journal** (its SIT area reads
+/// all zeros while the checkpoint says `valid_block_count = 2`), and we refuse such a volume until SIT
+/// journal replay exists -- correctly, since guessing would be worse.  `sload.f2fs` flushes the journal,
+/// which is why a populated Linux-made volume opens fine and this test can write to it.
+///
 /// **The shared-volume case.**  A file made by Linux that is past the 11.56 MiB boundary uses the
 /// indirect level, and the NT side used to be unable to shrink or delete it: `truncate` refused past
 /// 3.7 MiB and `free_inode` refused whenever `i_nid[1..]` was set, which is every file over 7.58 MiB.
