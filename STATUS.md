@@ -98,6 +98,11 @@ while the path works -- which is a different and much smaller bug than where thi
   entries are flushed into the areas at the next commit rather than dropped.  Verified end to end on a bare
   `mkfs.f2fs` volume: mount it, create and write a file, read it back, delete it, then `fsck.f2fs` clean with
   `dump.f2fs` agreeing, plus a level-3 (double-indirect) file written into an `mkfs.f2fs` volume.
+* **Special files are read, not created.**  Symlinks and FIFOs are read correctly (four symlinks and a
+  FIFO are in the oracle fixture), but there is no writer-side creation and no NT reparse server, so the
+  class is read-only through us.  The intended mapping -- symlinks as reparse points, FIFO/socket/device
+  as visible zero-length read-only entries, mode bits untouched -- is recorded in
+  `docs/nt-integration.md` rather than implemented.
 * **Deliberate extensions** -- the shadow-copy feature bit and our other superblock fields -- are kept: they
   fail neither a mount nor a check.
 

@@ -9,6 +9,33 @@ Evidence for every claim about ReactOS is a file path in `reactos/reactos` on
 
 ---
 
+## Special files, and why the default is "show it inert"
+
+f2fs can carry every POSIX file type because `i_mode` preserves the type; NT has no representation for
+most of them. The mapping was chosen so a volume shared with a Linux root round-trips, not so the NT side
+looks tidy:
+
+| f2fs | NT presentation | Why |
+|---|---|---|
+| symlink | reparse point, `IO_REPARSE_TAG_SYMLINK`, served on `FSCTL_GET_REPARSE_POINT` | the only faithful mapping: `dir` shows `<SYMLINK>` and `FILE_OPEN_REPARSE_POINT` means what it says |
+| FIFO, socket, char/block device | **visible, zero-length, read-only** | hiding them makes a Linux root's `/dev` and `/run` look emptier than they are. An inert entry is the honest minimum, and WSL1-style tooling may consume the mode (and, for devices, the major/minor) |
+| device major/minor | left untouched on disk | after NT has mounted, Linux must still see the same device |
+
+The same reasoning drives the name policy: **reads case aware, writes case sensitive**. The storage is
+case-sensitive (f2fs dentries are exact bytes), so folding is a comparison policy applied on lookup only —
+exact match first, fold as a fallback, and never normalise a name on the way in. NT's own folding goes
+through the volume's `$UpCase` table; f2fs has none, so ours would be algorithmic, which is why the
+conservative default is exact-first plus ASCII-only folding.
+
+Status of the special-file class:
+
+| | state |
+|---|---|
+| reading symlinks and FIFOs | **verified** against `mkfs.f2fs` + `sload.f2fs` images (fixture has four symlinks and a FIFO; the oracle round-trip passes) |
+| writer creating a symlink or special file | **absent** — no `create_symlink`/`create_special`, so the class is read-only through us |
+| socket, char and block nodes in the fixture | **absent** — the walker models symlink/FIFO/regular/dir only |
+| NT reparse server | **absent** — `FILE_OPEN_REPARSE_POINT` is carried as a flag but nothing serves `FSCTL_GET_REPARSE_POINT` |
+
 ## 1. Driver identity and file layout
 
 | Artifact | Path on target | Notes |
