@@ -14,6 +14,13 @@ export JOBS="${JOBS:-1}"
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
+# The installer's FAT step uses mkfs.vfat and mtools.  They are an install-time dependency, and this
+# host has mtools unpacked under ~/.local/share/mtools; without it the installer test would skip
+# itself, and a skipped test is indistinguishable from a passing one in a summary line.
+if [ -d "$HOME/.local/share/mtools" ]; then
+    PATH="$HOME/.local/share/mtools:$PATH"
+    export PATH
+fi
 export CARGO_INCREMENTAL=0
 JOBS=${JOBS:-2}
 

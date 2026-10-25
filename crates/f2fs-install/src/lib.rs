@@ -13,6 +13,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod boot;
 pub mod gpt;
 pub mod populate;
 
