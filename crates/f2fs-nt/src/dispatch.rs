@@ -843,6 +843,20 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         Ok(listing) => listing,
         Err(status) => return unsafe { fail(irp, status) },
     };
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(
+            line,
+            "f2fs.sys: cursor from={} bytes={} next={}\n",
+            context.directory_cursor,
+            listing.information,
+            listing.next_cursor
+        );
+        // SAFETY: NUL-terminated by `as_c_str`.  Printed before the completion, which is the rule this
+        // project learned the hard way.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     context.directory_cursor = listing.next_cursor;
     // `STATUS_BUFFER_OVERFLOW` is a *warning*, and completing with it is how a caller learns the
     // listing continues -- so the status passes through unchanged rather than being flattened.

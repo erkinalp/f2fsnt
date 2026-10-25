@@ -276,7 +276,15 @@ pub fn read_directory(
     let placed = crate::dirquery::place(&records, buffer);
     trace("rd: placed");
     Ok(Listing {
-        status: crate::dirquery::status_of(&placed),
+        // **An empty candidate list is the end of the enumeration, not an overflow.**  `status_of` sees
+        // only how many records were written, so it cannot tell "the buffer is too small" from "there is
+        // nothing left" -- but this function can, because it holds the candidates.  Answering success with
+        // a zero byte count leaves the caller asking forever, which is exactly what `dir D:\` did.
+        status: if records.is_empty() {
+            status::STATUS_NO_MORE_FILES
+        } else {
+            crate::dirquery::status_of(&placed)
+        },
         information: placed.written,
         // The cursor advances by what was *written*, not by what was considered: a record that did
         // not fit is one the next call must return.

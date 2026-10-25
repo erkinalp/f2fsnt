@@ -1621,3 +1621,33 @@ exactly the assertion this replaced.
 With both fixed, `dir D:\` no longer crashes or corrupts anything -- the driver serves directory query after
 directory query.  The listing does not appear yet, and the repeated identical enumerations say the handle's
 **cursor** is not advancing, which is the next question and a much smaller one.
+
+### `dir D:\` lists the volume
+
+The cursor was never the problem -- it advanced correctly.  What was wrong is what the handler says when
+there is nothing left: `status_of` sees only how many records were written, so it cannot tell "the buffer is
+too small" from "the enumeration is finished", and it answered `STATUS_BUFFER_OVERFLOW` for both.  A caller
+told "overflow" with a zero byte count asks again, forever.
+
+`read_directory` knows better, because it holds the candidate list: an empty candidate list is
+`STATUS_NO_MORE_FILES`.  With that, the trace goes
+
+```
+cursor from=0 bytes=528 next=5     # five entries, 528 bytes of records
+cursor from=5 bytes=0   next=5     # and the enumeration ends
+```
+
+and ReactOS prints:
+
+```
+ Directory of D:\
+
+01/28/1601  04:55 PM                 0
+               1 File(s)             0 bytes
+               0 Dir(s)  14,216,018,921,745,090,984 bytes free
+```
+
+**A Rust F2FS driver, listing the root of an `mkfs.f2fs` image on ReactOS.**  Two data bugs remain and both
+are visible in that output: the entry has **no name**, and the free-space figure is absurd.  Neither is a
+plumbing problem -- one is in the record builder, the other in the volume's unit arithmetic -- and both are
+ordinary bugs with local oracles.
