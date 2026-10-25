@@ -1496,3 +1496,31 @@ would answer on a host if the path could be exercised there.
 
 Worth recording as a negative result: two plausible layout hypotheses, both reasonable, both eliminated by
 one run that printed what actually happens.
+
+### POSIX modes as an NT security descriptor
+
+`security.rs` defines the mapping between F2FS's `i_mode`/`i_uid`/`i_gid` and a
+`SECURITY_DESCRIPTOR_RELATIVE`, and it is deliberately an *explicit, testable* mapping rather than a claim
+that the two models are the same:
+
+* owner `S-1-22-1-<uid>`, group `S-1-22-2-<gid>` -- the IANA/Samba convention for showing a Unix uid and
+  gid on a system that has SIDs, so a descriptor built here is readable by anything that already knows it;
+* one `ACCESS_ALLOWED` ACE per POSIX class (owner, group, `Everyone`), the mask derived from that class's
+  `rwx` bits, with `OBJECT_INHERIT | CONTAINER_INHERIT` for directories;
+* reading back grades each ACE by the **specific** rights it grants (`FILE_READ_DATA`, `FILE_WRITE_DATA`,
+  `FILE_EXECUTE`).  That is what makes it a round trip: the generics contain the specific rights, so a mask
+  this module wrote grades back to the bits it was built from, and a mask from anywhere else still grades
+  by what it actually grants.
+
+What a POSIX mode cannot represent is **refused, not approximated**: a deny ACE, an audit ACE, an
+inherit-only ACE, a trustee that is neither the owner, the group nor `Everyone`, or a *null* DACL (which
+means "everyone everything" and is not the same thing as `0777`).  An ACL that silently drops a deny ACE is
+worse than one that says it cannot.
+
+Five tests: the round trip over six modes with and without inheritance, the encoded length matching what
+the builder promises, the well-known SIDs, the refusals, and that a mask granting everything to the
+"other" class widens *that* class rather than the owner's.
+
+The handlers (`IRP_MJ_QUERY_SECURITY` / `SET_SECURITY`) and the `FILE_PERSISTENT_ACLS` claim come next;
+until they exist the volume keeps not claiming the flag, which is the honest state and the one the
+previous rounds deliberately kept.

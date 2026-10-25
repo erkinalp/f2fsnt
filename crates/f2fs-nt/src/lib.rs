@@ -84,6 +84,7 @@ pub mod query;
 pub mod serve;
 #[cfg(windows)]
 pub mod startup;
+pub mod security;
 pub mod status;
 pub mod volume;
 pub mod majors;
