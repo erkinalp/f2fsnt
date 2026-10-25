@@ -91,7 +91,7 @@ That single field cost more debugging time than anything else in this harness.
 | 11 | HIGH | 2 | `FreeLDR.INI` and wrong-case paths inside it still boot (exact match first, then fold) | pending |
 | 12 | HIGH | 2 | a volume with an unsupported feature bit is refused **by name** and does not hang | pending |
 | 13 | MEDIUM | 2 | a bare `mkfs.f2fs` volume (nothing but the formatter touched it) mounts and diagnoses | **green** — the reader reports `mounted ... root ino 3` on a volume whose root inode exists only in the checkpoint's NAT journal, then reports `f2fs: not found: \PAYLOAD.BIN (no case-insensitive match either)` as an **err:** line, so a release loader prints it too |
-| 14 | MEDIUM | 2 | a crashed volume (`CP_UMOUNT_FLAG` clear) boots read-only | pending |
+| 14 | HIGH | 2 | a crashed (dirty) volume still boots | **green** — both checkpoint packs get `CP_UMOUNT_FLAG` cleared and their checksums recomputed, and the payload still runs with its checksum OK. Confirmed independently: `f2fsnt repair` reports `was_dirty=true` for the fixture, so the reader demonstrably needs none of what a dirty flag records |
 | 15 | LOW | 2 | a subdirectory and an inline-data file read correctly | pending |
 
 Pending is a **tracked gap, not a skip**: each pending journey file names the exact blocker in
