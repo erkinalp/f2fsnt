@@ -1122,7 +1122,20 @@ fn a_bare_mkfs_volume_can_be_written_to() {
         fs.read(&inode, 4096 * 40, &mut far).expect("read tail");
         assert_eq!(&far[..22], b"and appended further o", "the block 40 blocks out");
     }
-    // (3) delete it again, so the volume ends as it started plus our own allocations.
+    // (3) shrink it -- truncate has to work on this volume too, not just writes -- then delete it.
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        let file = {
+            let fs = F2fs::mount(&dev).expect("mount");
+            let root = fs.inode(fs.root_ino()).expect("root");
+            fs.lookup(&root, b"hello.txt", false).expect("lookup").expect("present")
+        };
+        w.truncate(file, 4096).expect("truncate on a bare mkfs volume");
+        w.commit().expect("commit");
+        let fs = F2fs::mount(&dev).expect("mount after truncate");
+        assert_eq!(fs.inode(file).expect("inode").size(), 4096, "the truncated size");
+    }
+    // (4) delete it again, so the volume ends as it started plus our own allocations.
     {
         let mut w = f2fs_core::Writer::open(&dev).expect("writer");
         w.unlink(ino, b"hello.txt").expect("unlink");
@@ -1130,7 +1143,7 @@ fn a_bare_mkfs_volume_can_be_written_to() {
     }
     dev.flush().expect("flush");
 
-    // (4) `dump.f2fs` reads the same accounting we do, through a different tool.
+    // (5) `dump.f2fs` reads the same accounting we do, through a different tool.
     if let Ok(out) = std::process::Command::new("dump.f2fs").args(["-d", "1"]).arg(&image).output() {
         let dump = String::from_utf8_lossy(&out.stdout).into_owned();
         let cp_at = dump.find("| Checkpoint").expect("dump has a Checkpoint section");
@@ -1143,7 +1156,7 @@ fn a_bare_mkfs_volume_can_be_written_to() {
         eprintln!("SKIP: dump.f2fs not installed");
     }
 
-    // (5) and it is still a valid F2FS volume.
+    // (6) and it is still a valid F2FS volume.
     let out = std::process::Command::new("fsck.f2fs").arg("-f").arg(&image).output()
         .expect("run fsck.f2fs");
     let text = format!(
