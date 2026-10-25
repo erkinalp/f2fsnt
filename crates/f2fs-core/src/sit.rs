@@ -54,9 +54,25 @@ pub fn sit_addr(geo: &Geometry, ck: &Checkpoint, segno: u32) -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sit {
     entries: Vec<F2fsSitEntry>,
+    /// Segments whose entry came from the checkpoint's **SIT journal** rather than the SIT area.
+    ///
+    /// `mkfs.f2fs` leaves its first SIT updates there: a bare freshly formatted volume has an
+    /// all-zero SIT area and a checkpoint that counts two valid blocks.  Replaying the journal in
+    /// memory makes the volume readable; a writer must also flush these segments to the SIT area at
+    /// its next checkpoint, because that is what the journal's presence means -- the entries are
+    /// authoritative and the area is stale.  `f2fs-tools` does exactly that in
+    /// `flush_sit_journal_entries`.
+    journal_segnos: Vec<u32>,
 }
 
 impl Sit {
+    /// Segments whose entry came from the checkpoint's SIT journal and so still has to be flushed to
+    /// the SIT area at the next checkpoint.
+    #[must_use]
+    pub fn journal_segnos(&self) -> &[u32] {
+        &self.journal_segnos
+    }
+
     /// Reads every SIT entry for the main area.
     ///
     /// # Errors
@@ -82,14 +98,28 @@ impl Sit {
             let last = ((index + 1) * SIT_ENTRY_PER_BLOCK as u32).min(main_segs);
             for segno in first..last {
                 let off = (segno % SIT_ENTRY_PER_BLOCK as u32) as usize * F2fsSitEntry::SIZE;
-                let entry = F2fsSitEntry::read(&buf[off..]);
-                // The bitmap and the count must agree, or we would report free
-                // space for blocks that are actually live.
-                let counted = crate::bit::count_ones(&entry.valid_map, geo.blocks_per_seg as usize);
-                if counted != usize::from(entry.valid_blocks()) {
-                    return Err(Error::Corrupt(FsError::InconsistentSit));
-                }
-                entries.push(entry);
+                entries.push(F2fsSitEntry::read(&buf[off..]));
+            }
+        }
+
+        // The checkpoint's SIT journal overrides the SIT area for the segments it names.  Without
+        // this a freshly `mkfs.f2fs`-formatted volume looks empty to us: the area is all zeros while
+        // the checkpoint counts the root inode and root directory, and the totals then disagree.
+        let mut journal_segnos = Vec::new();
+        for (segno, entry) in ck.sit_journal(dev)? {
+            let slot = entries
+                .get_mut(segno as usize)
+                .ok_or(Error::Corrupt(FsError::InconsistentSit))?;
+            *slot = entry;
+            journal_segnos.push(segno);
+        }
+
+        for entry in &entries {
+            // The bitmap and the count must agree, or we would report free space for blocks that are
+            // actually live.  Checked *after* the journal, because the journal is authoritative.
+            let counted = crate::bit::count_ones(&entry.valid_map, geo.blocks_per_seg as usize);
+            if counted != usize::from(entry.valid_blocks()) {
+                return Err(Error::Corrupt(FsError::InconsistentSit));
             }
         }
 
@@ -97,12 +127,12 @@ impl Sit {
         let want = ck.raw.valid_block_count;
         if total != want {
             return Err(Error::Unsupported {
-                what: "SIT total disagrees with the checkpoint; the volume was not cleanly \
-                       unmounted and SIT journal replay is not implemented",
+                what: "SIT total disagrees with the checkpoint even after replaying its journal; \
+                       the volume is inconsistent, not merely dirty",
             });
         }
 
-        Ok(Self { entries })
+        Ok(Self { entries, journal_segnos })
     }
 
     /// The entry for `segno`, or `None` if out of range.

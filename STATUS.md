@@ -91,6 +91,13 @@ while the path works -- which is a different and much smaller bug than where thi
   total disagrees with the checkpoint".  Fixed, with the sparse large-file oracle test as the regression.
 * Caller-side caveat: 32-bit file APIs on ReactOS cannot address past 2/4 GiB regardless of the filesystem.
   NT's own per-file maximum is 16 TiB (2^32 clusters of 4 KiB), so F2FS's 3.938 TiB sits inside it.
+* **A freshly `mkfs.f2fs`-formatted volume opens, and can be written.**  It used to be refused, because
+  `mkfs.f2fs` leaves its first NAT and SIT updates in the checkpoint's **journals** rather than in the
+  areas: the SIT area reads all zeros while the checkpoint counts two blocks.  Both journals are now
+  replayed, and -- because the checkpoint pack this writer emits carries *empty* journals -- the replayed
+  entries are flushed into the areas at the next commit rather than dropped.  Verified end to end on a bare
+  `mkfs.f2fs` volume: mount it, create and write a file, read it back, delete it, then `fsck.f2fs` clean with
+  `dump.f2fs` agreeing, plus a level-3 (double-indirect) file written into an `mkfs.f2fs` volume.
 * **Deliberate extensions** -- the shadow-copy feature bit and our other superblock fields -- are kept: they
   fail neither a mount nor a check.
 

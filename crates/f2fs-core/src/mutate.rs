@@ -189,6 +189,8 @@ pub struct Writer<'d> {
     initial_node_blkoff: [u16; 3],
     /// NAT changes buffered until `commit`, so that each affected block is
     /// rewritten exactly once and its copy bit flipped exactly once.
+    /// NAT reads go through this so the checkpoint's NAT journal is honoured.
+    nat: Nat,
     pending_nat: alloc::vec::Vec<(u32, F2fsNatEntry)>,
     /// Node ids this session has handed out, whether or not their NAT entry has been
     /// buffered yet.
@@ -282,6 +284,15 @@ impl<'d> Writer<'d> {
         }
         let geo = sb.geometry;
         let sit = Sit::load(dev, &geo, &ck)?;
+        // **Journal replay.**  A checkpoint may carry NAT and SIT updates in its summary blocks
+        // instead of the areas, and `mkfs.f2fs` does exactly that with its first two blocks -- which
+        // is why a bare freshly formatted volume has an all-zero SIT area.  The journals are
+        // authoritative and the areas stale, so they are replayed for reads *and* carried into the
+        // next checkpoint: the pack this writer emits has empty journals, so anything not written out
+        // would be lost, not deferred.  `f2fs-tools` does the same in `flush_sit_journal_entries`
+        // and `flush_nat_journal_entries`.
+        let nat_journal = ck.nat_journal(dev)?;
+        let journal_sit_segs = sit.journal_segnos().to_vec();
 
         let mut cur_node_segno = [0u32; 3];
         cur_node_segno.copy_from_slice(&ck.raw.cur_node_segno[..3]);
@@ -313,13 +324,14 @@ impl<'d> Writer<'d> {
             cur_data_blkoff,
             sit,
             ck,
-            pending_nat: alloc::vec::Vec::new(),
+            nat: Nat::new(nat_journal.clone()),
+            pending_nat: nat_journal,
             allocated_nids: alloc::vec::Vec::new(),
             initial_data_segno: cur_data_segno,
             initial_node_segno: cur_node_segno,
             initial_data_blkoff: cur_data_blkoff,
             initial_node_blkoff: cur_node_blkoff,
-            dirty_sit_segs: alloc::vec::Vec::new(),
+            dirty_sit_segs: journal_sit_segs,
         })
     }
 
@@ -2440,7 +2452,7 @@ impl<'d> Writer<'d> {
         if let Some((_, entry)) = self.pending_nat.iter().rev().find(|(n, _)| *n == nid) {
             return Ok(*entry);
         }
-        Nat::empty().entry(self.dev, &self.geo, &self.ck, nid)
+        self.nat.entry(self.dev, &self.geo, &self.ck, nid)
     }
 
     /// Finds a free node id, and advances `next_free_nid`.

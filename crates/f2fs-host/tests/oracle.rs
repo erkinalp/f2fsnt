@@ -984,11 +984,10 @@ fn a_sparse_file_past_the_indirect_levels_is_accepted_by_fsck_f2fs() {
     );
 }
 
-/// One related case is *not* covered here, because it is blocked by a different missing feature: a bare
-/// `mkfs.f2fs` volume keeps its first SIT updates in the **checkpoint's SIT journal** (its SIT area reads
-/// all zeros while the checkpoint says `valid_block_count = 2`), and we refuse such a volume until SIT
-/// journal replay exists -- correctly, since guessing would be worse.  `sload.f2fs` flushes the journal,
-/// which is why a populated Linux-made volume opens fine and this test can write to it.
+/// A bare `mkfs.f2fs` volume used to be refused outright -- it keeps its first NAT and SIT updates in the
+/// checkpoint's journals, so the SIT area reads all zeros while the checkpoint counts two blocks.  Those
+/// journals are replayed now, which is what makes a freshly formatted drive open; see
+/// `a_bare_mkfs_volume_can_be_written_to`.
 ///
 /// **The shared-volume case.**  A file made by Linux that is past the 11.56 MiB boundary uses the
 /// indirect level, and the NT side used to be unable to shrink or delete it: `truncate` refused past
@@ -1065,6 +1064,157 @@ fn a_linux_made_file_past_the_write_boundary_can_be_truncated_and_deleted() {
         String::from_utf8_lossy(&out.stderr)
     );
     eprintln!("--- fsck.f2fs after truncating and deleting a Linux-made file ---\n{text}");
+    assert!(!text.contains("[Not Ok"), "fsck.f2fs rejected the volume:\n{text}");
+    assert!(
+        text.contains("valid_block_count matching with CP") && !text.contains("[Fail"),
+        "fsck.f2fs reported a failure:\n{text}"
+    );
+}
+
+/// **"I formatted the drive and now it won't open."**  `mkfs.f2fs` leaves its first NAT and SIT updates
+/// in the checkpoint's journals rather than in the areas, so a bare freshly formatted volume has an
+/// all-zero SIT area and a checkpoint counting two valid blocks.  We used to refuse it with "SIT total
+/// disagrees with the checkpoint"; now the journals are replayed, and this checks that the volume can
+/// be *written* and still be a valid F2FS volume afterwards -- the journals have to be flushed, since
+/// the pack we write carries empty ones.
+#[test]
+fn a_bare_mkfs_volume_can_be_written_to() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-bare-mkfs.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(128 << 20).expect("size the image");
+    }
+    let mkfs = std::process::Command::new("mkfs.f2fs").args(["-f"]).arg(&image).output();
+    if mkfs.is_err() {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    }
+    assert!(mkfs.expect("mkfs").status.success(), "mkfs.f2fs failed");
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    // (1) the volume opens at all, and its root inode came from the *NAT journal*.
+    let ino = {
+        let fs = F2fs::mount(&dev).expect("mount a bare mkfs volume");
+        let root = fs.inode(fs.root_ino()).expect("root inode through the NAT journal");
+        assert_eq!(root.size(), 4096, "the root directory's own block");
+        fs.root_ino()
+    };
+    // (2) write into it, and read it back.
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer on a bare mkfs volume");
+        let file = w.create_file(ino, b"hello.txt", b"written by NT into a freshly formatted volume")
+            .expect("create");
+        w.write_at(file, 4096 * 40, b"and appended further out").expect("write at 40 blocks");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+    {
+        let fs = F2fs::mount(&dev).expect("mount after writing");
+        let root = fs.inode(fs.root_ino()).expect("root");
+        let file = fs.lookup(&root, b"hello.txt", false).expect("lookup").expect("present");
+        let inode = fs.inode(file).expect("inode");
+        let mut head = vec![0u8; 44];
+        fs.read(&inode, 0, &mut head).expect("read head");
+        assert_eq!(&head[..16], b"written by NT in", "the first block");
+        let mut far = vec![0u8; 22];
+        fs.read(&inode, 4096 * 40, &mut far).expect("read tail");
+        assert_eq!(&far[..22], b"and appended further o", "the block 40 blocks out");
+    }
+    // (3) delete it again, so the volume ends as it started plus our own allocations.
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        w.unlink(ino, b"hello.txt").expect("unlink");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    // (4) `dump.f2fs` reads the same accounting we do, through a different tool.
+    if let Ok(out) = std::process::Command::new("dump.f2fs").args(["-d", "1"]).arg(&image).output() {
+        let dump = String::from_utf8_lossy(&out.stdout).into_owned();
+        let cp_at = dump.find("| Checkpoint").expect("dump has a Checkpoint section");
+        let dck = parse_dump(&dump[cp_at..]);
+        let fs = F2fs::mount(&dev).expect("mount for the dump comparison");
+        let c = fs.checkpoint();
+        assert_eq!(c.raw.valid_block_count, dck["valid_block_count"], "dump.f2fs valid_block_count");
+        assert_eq!(c.raw.free_segment_count, dck["free_segment_count"] as u32, "dump.f2fs free segments");
+    } else {
+        eprintln!("SKIP: dump.f2fs not installed");
+    }
+
+    // (5) and it is still a valid F2FS volume.
+    let out = std::process::Command::new("fsck.f2fs").arg("-f").arg(&image).output()
+        .expect("run fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after writing to a bare mkfs volume ---\n{text}");
+    assert!(!text.contains("[Not Ok"), "fsck.f2fs rejected the volume:\n{text}");
+    assert!(!text.contains("[ASSERT"), "fsck.f2fs asserted:\n{text}");
+    assert!(
+        text.contains("valid_block_count matching with CP") && !text.contains("[Fail"),
+        "fsck.f2fs reported a failure:\n{text}"
+    );
+}
+
+/// **Level 3 inside a volume `f2fs-tools` made.**  The reverse direction of the shared-volume case: the
+/// same volume may be authored by Linux and written by NT, so a double-indirect file (past 7.92 GiB,
+/// where `i_nid[4]` lives) must be creatable in an `mkfs.f2fs` volume and leave a valid volume behind.
+/// The write is sparse, so only a leaf of the tree is allocated.  This test was blocked until the
+/// checkpoint journals were replayed: a bare mkfs volume would not open at all.
+#[test]
+fn a_double_indirect_file_written_into_a_mkfs_made_volume_is_accepted() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-mkfs-then-level3.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(128 << 20).expect("size the image");
+    }
+    let mkfs = std::process::Command::new("mkfs.f2fs").args(["-f"]).arg(&image).output();
+    if mkfs.is_err() {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    }
+    assert!(mkfs.expect("mkfs").status.success(), "mkfs.f2fs failed");
+
+    const FAR: u64 = 8 << 30; // past 7.92 GiB: the double-indirect node
+    let payload = &b"written by NT into a Linux-made volume"[..];
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer on a mkfs-made volume");
+        let ino = w.create_file(3, b"far.bin", b"").expect("create");
+        w.write_at(ino, FAR, payload).expect("write past the double-indirect boundary");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    {
+        let fs = F2fs::mount(&dev).expect("mount");
+        let root = fs.inode(fs.root_ino()).expect("root");
+        let ino = fs.lookup(&root, b"far.bin", false).expect("lookup").expect("present");
+        let inode = fs.inode(ino).expect("inode");
+        assert_ne!(inode.i.i_nid[4], 0, "the double-indirect node");
+        assert_eq!(inode.size(), FAR + payload.len() as u64, "the size");
+        let mut buf = vec![0u8; payload.len()];
+        fs.read(&inode, FAR, &mut buf).expect("read");
+        assert_eq!(buf, payload, "the bytes");
+        let mut hole = [0xFFu8; 32];
+        fs.read(&inode, FAR - 4096, &mut hole).expect("read hole");
+        assert_eq!(hole, [0u8; 32], "the hole before it");
+    }
+
+    let out = std::process::Command::new("fsck.f2fs").arg("-f").arg(&image).output()
+        .expect("run fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs on a mkfs-made volume we wrote a level-3 file into ---\n{text}");
     assert!(!text.contains("[Not Ok"), "fsck.f2fs rejected the volume:\n{text}");
     assert!(
         text.contains("valid_block_count matching with CP") && !text.contains("[Fail"),

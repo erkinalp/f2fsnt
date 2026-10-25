@@ -44,6 +44,7 @@ use crate::layout::{
     NAT_JOURNAL_ENTRY_SIZE, NR_CURSEG_DATA_TYPE, NR_CURSEG_NODE_TYPE, NR_CURSEG_PERSIST_TYPE,
     SIT_ENTRY_PER_BLOCK, SIT_JOURNAL_ENTRIES, SIT_JOURNAL_ENTRY_SIZE, 
     SUM_JOURNAL_OFF,
+    SUM_JOURNAL_SIZE,
 };
 use crate::superblock::{Geometry, Superblock};
 use crate::BlockDevice;
@@ -495,9 +496,10 @@ impl Checkpoint {
     /// [`Error::Corrupted`] if a journal entry count is out of range.
     pub fn nat_journal(&self, dev: &dyn BlockDevice) -> Result<Vec<(u32, F2fsNatEntry)>> {
         let mut out = Vec::new();
-        for addr in self.data_sum_addrs() {
+        let (addresses, journal_off) = self.journal_location(Self::JOURNAL_NAT)?;
+        for addr in addresses {
             let block = Self::read_block(dev, addr)?;
-            let n = u16::from_le_bytes([block[SUM_JOURNAL_OFF], block[SUM_JOURNAL_OFF + 1]]);
+            let n = u16::from_le_bytes([block[journal_off], block[journal_off + 1]]);
             if n == 0 {
                 continue;
             }
@@ -505,7 +507,7 @@ impl Checkpoint {
                 return Err(Error::Corrupt(FsError::CorruptedJournal));
             }
             for i in 0..usize::from(n) {
-                let off = SUM_JOURNAL_OFF + 2 + i * NAT_JOURNAL_ENTRY_SIZE;
+                let off = journal_off + 2 + i * NAT_JOURNAL_ENTRY_SIZE;
                 let e = NatJournalEntry::read(&block[off..]);
                 out.push((e.nid, e.ne));
             }
@@ -519,9 +521,10 @@ impl Checkpoint {
     /// [`Error::Corrupted`] if a journal entry count is out of range.
     pub fn sit_journal(&self, dev: &dyn BlockDevice) -> Result<Vec<(u32, F2fsSitEntry)>> {
         let mut out = Vec::new();
-        for addr in self.node_sum_addrs() {
+        let (addresses, journal_off) = self.journal_location(Self::JOURNAL_SIT)?;
+        for addr in addresses {
             let block = Self::read_block(dev, addr)?;
-            let n = u16::from_le_bytes([block[SUM_JOURNAL_OFF], block[SUM_JOURNAL_OFF + 1]]);
+            let n = u16::from_le_bytes([block[journal_off], block[journal_off + 1]]);
             if n == 0 {
                 continue;
             }
@@ -529,7 +532,7 @@ impl Checkpoint {
                 return Err(Error::Corrupt(FsError::CorruptedJournal));
             }
             for i in 0..usize::from(n) {
-                let off = SUM_JOURNAL_OFF + 2 + i * SIT_JOURNAL_ENTRY_SIZE;
+                let off = journal_off + 2 + i * SIT_JOURNAL_ENTRY_SIZE;
                 let e = SitJournalEntry::read(&block[off..]);
                 out.push((e.segno, e.se));
             }
@@ -537,10 +540,39 @@ impl Checkpoint {
         Ok(out)
     }
 
-    /// Reads the `f2fs_extra_info` block, which carries `kbytes_written`.
+    /// `NAT_JOURNAL` in f2fs's journal enum.
+    const JOURNAL_NAT: u8 = 0;
+    /// `SIT_JOURNAL` in f2fs's journal enum.
+    const JOURNAL_SIT: u8 = 1;
+
+    /// Which summary block holds a journal, and at what offset inside it.
     ///
-    /// # Errors
-    /// [`Error::Io`] if the block cannot be read.
+    /// The two layouts differ, and getting this wrong is silent -- the journal just reads as empty:
+    ///
+    /// * **Compacted** (`CP_COMPACT_SUM_FLAG`): one block holds
+    ///   `| nat_journal | sit_journal | hot | warm | cold |`, each journal `SUM_JOURNAL_SIZE` bytes, so
+    ///   the NAT half is at offset 0 and the SIT half immediately after it.  `mkfs.f2fs` writes its
+    ///   first blocks this way -- the root inode in the NAT journal plus six SIT entries -- which is
+    ///   why a bare freshly formatted volume has an all-zero SIT area and a checkpoint that counts two
+    ///   valid blocks.
+    /// * **Expanded**: each cursor owns a summary block with its journal at `SUM_JOURNAL_OFF` inside
+    ///   it -- the NAT journal in the *hot data* block, the SIT journal in *cold data*.
+    #[allow(clippy::unnecessary_wraps)]
+    fn journal_location(&self, which: u8) -> Result<(Vec<u64>, usize)> {
+        if self.is_compact_sum() {
+            let off = if which == Self::JOURNAL_NAT { 0 } else { SUM_JOURNAL_SIZE };
+            return Ok((self.data_sum_addrs(), off));
+        }
+        let index = if which == Self::JOURNAL_NAT { 0 } else { NR_CURSEG_DATA_TYPE - 1 };
+        let addrs = self.data_sum_addrs().into_iter().skip(index).take(1).collect();
+        Ok((addrs, SUM_JOURNAL_OFF))
+    }
+
+    /// Reads the `f2fs_extra_info` a pack may carry in the journal area instead of SIT journal entries.
+    ///
+    /// In an expanded layout it lives where the SIT journal would be, in the *cold data* summary block;
+    /// the two are mutually exclusive because f2fs's journal is a union over the same bytes.  A pack
+    /// that carries extra info therefore has no SIT journal to replay.
     pub fn extra_info(&self, dev: &dyn BlockDevice) -> Result<F2fsExtraInfo> {
         let addr = u64::from(self.pack_addr) + u64::from(self.raw.cp_pack_total_block_count) - 2;
         let block = Self::read_block(dev, addr)?;
