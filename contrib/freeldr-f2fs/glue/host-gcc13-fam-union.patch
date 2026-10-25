@@ -1,0 +1,15 @@
+diff --git a/sdk/include/xdk/iotypes.h b/sdk/include/xdk/iotypes.h
+index 74dcad4a..cd33b14e 100644
+--- a/sdk/include/xdk/iotypes.h
++++ b/sdk/include/xdk/iotypes.h
+@@ -7807,8 +7807,8 @@ typedef struct _STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE {
+   ULONG ResponseLevel;
+   ULONG NumberEntries;
+   _ANONYMOUS_UNION union {
+-    STORAGE_QUERY_DEPENDENT_VOLUME_LEV1_ENTRY Lev1Depends[];
+-    STORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY Lev2Depends[];
++    STORAGE_QUERY_DEPENDENT_VOLUME_LEV1_ENTRY Lev1Depends[1];
++    STORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY Lev2Depends[1];
+   } DUMMYUNIONNAME;
+ } STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE, *PSTORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE;
+ 
