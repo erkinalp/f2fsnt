@@ -56,6 +56,27 @@ if ! build_out=$(cargo build -j "$JOBS" -p f2fs-cli 2>&1); then
 fi
 
 host_out=$(cargo test -j "$JOBS" -p f2fs-host 2>&1)
+# contrib/: the boot-stage reader is C, so cargo never sees it.  Compile it and cross-check its reading of
+# a real image against the CLI, or it rots without anyone noticing -- the same failure as a stale CLI
+# binary, one directory over.
+probe_tmp=$(mktemp -d)
+if ! cc_out=$(gcc -std=c99 -Wall -Wextra -Werror -Wno-unused-parameter -O1 \
+        -o "$probe_tmp/f2fsprobe" contrib/freeldr-f2fs/f2fs_boot.c contrib/freeldr-f2fs/host_main.c 2>&1); then
+    echo "GATE FAIL: the boot-stage reader does not compile (or warns)"
+    printf '%s\n' "$cc_out" | tail -20
+    fail=1
+elif [ -f oracle/img/f2fs-base.img ]; then
+    if ! probe_out=$("$probe_tmp/f2fsprobe" oracle/img/f2fs-base.img \
+            --oracle ./target/debug/f2fsnt --fixture oracle/fixture 2>&1); then
+        echo "GATE FAIL: the boot-stage reader disagrees with the CLI"
+        printf '%s\n' "$probe_out" | tail -25
+        fail=1
+    else
+        echo "BOOT READER: $(printf '%s\n' "$probe_out" | grep '^summary:' | tail -1)"
+    fi
+fi
+rm -rf "$probe_tmp"
+
 for suite in oracle; do
     if ! grep -q "tests/$suite.rs" <<<"$host_out"; then
         echo "GATE FAIL: the $suite suite did not run"
