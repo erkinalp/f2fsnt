@@ -1,0 +1,210 @@
+(/boot/freeldr/freeldr/freeldr.c:102) trace: BootMain() called.
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:274) trace: Drive 0x80: INT 13h Extended version: 0x30, API bitmap: 0x0007
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:301) trace: DiskGetExtendedDriveParameters(0x80)
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:340) trace: Size of buffer:                          0x1e
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:341) trace: Information flags:                       0x2
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:342) trace: Number of physical cylinders on drive:   229
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:343) trace: Number of physical heads on drive:       16
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:344) trace: Number of physical sectors per track:    63
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:345) trace: Total number of sectors on drive:        231424
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:346) trace: Bytes per sector:                        512
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:352) trace: EDD configuration parameters (DPTE):     da80:f180
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:359) trace: SpecPtr:                                 0xe9980
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:360) trace: Physical I/O port base address:          0x1f0
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:361) trace: Disk-drive control port address:         0x3f6
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:362) trace: Head register upper nibble:              0xe0
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:363) trace: BIOS Vendor-specific:                    0xcb
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:364) trace: IRQ for drive:                           14
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:365) trace: Sector count for multi-sector transfers: 1
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:366) trace: DMA control:                             0x0
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:367) trace: Programmed I/O control:                  0x0
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:368) trace: Drive options:                           0x18
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:408) trace: DiskGetExtendedDriveParameters(0x80) returned:
+Cylinders  : 0xe5
+Heads      : 0x10
+Sects/Track: 0x3f
+Total Sects: 0x38800
+Bytes/Sect : 0x200
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:471) trace: Regular Int13h(0x80) returned:
+Cylinders  : 0xe4
+Heads      : 0x10
+Sects/Track: 0x3f
+Total Sects: 0x381c0
+Bytes/Sect : 0x200
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:504) trace: 
+DriveNumber: 0x80
+IsRemovable              = FALSE
+Int13ExtensionsSupported = TRUE
+(/boot/freeldr/freeldr/disk/disk.c:102) trace: DiskInitialize(0x80, 'multi(0)disk(0)rdisk(0)', Type: 25)
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:804) trace: PcDiskGetDriveGeometry(0x80)
+(/boot/freeldr/freeldr/disk/disk.c:130) trace: Signature: e2e0b007
+(/boot/freeldr/freeldr/disk/disk.c:139) trace: Checksum: 1ab373d3
+(/boot/freeldr/freeldr/disk/disk.c:142) trace: IsPartitionValid: TRUE
+(/boot/freeldr/freeldr/lib/fs/fs.c:678) trace: FsRegisterDevice(multi(0)disk(0)rdisk(0)partition(0))
+(/boot/freeldr/freeldr/disk/partition.c:82) trace: Drive 0x80 partition type MBR
+(/boot/freeldr/freeldr/lib/fs/fs.c:678) trace: FsRegisterDevice(multi(0)disk(0)rdisk(0)partition(1))
+(/boot/freeldr/freeldr/lib/fs/fs.c:678) trace: FsRegisterDevice(multi(0)disk(0)rdisk(0)partition(2))
+(/boot/freeldr/freeldr/arch/i386/hwdisk.c:315) trace: Identifier: 1ab373d3-e2e0b007-A
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:301) trace: DiskGetExtendedDriveParameters(0x81)
+(/boot/freeldr/freeldr/arch/i386/hwdisk.c:370) trace: BIOS reports 1 harddisk
+(/boot/freeldr/freeldr/freeldr.c:50) trace: Loading second stage loader 'multi(0)disk(0)rdisk(0)partition(1)\rosload.exe'
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:804) trace: PcDiskGetDriveGeometry(0x80)
+(/boot/freeldr/freeldr/lib/fs/iso.c:595) trace: Enter IsoMount(0)
+(/boot/freeldr/freeldr/lib/fs/iso.c:609) warn: Unrecognized CD-ROM format
+(/boot/freeldr/freeldr/lib/fs/fat.c:1592) trace: Enter FatMount(0)
+(/boot/freeldr/freeldr/lib/fs/fat.c:168) trace: FatOpenVolume() DeviceId = 0
+(/boot/freeldr/freeldr/lib/fs/fat.c:181) trace: Dumping boot sector:
+(/boot/freeldr/freeldr/lib/fs/fat.c:233) trace: sizeof(FAT_BOOTSECTOR) = 0x200.
+(/boot/freeldr/freeldr/lib/fs/fat.c:235) trace: JumpBoot: 0xeb 0x3c 0x90
+(/boot/freeldr/freeldr/lib/fs/fat.c:236) trace: OemName: E2EBOOT 
+(/boot/freeldr/freeldr/lib/fs/fat.c:237) trace: BytesPerSector: 512
+(/boot/freeldr/freeldr/lib/fs/fat.c:238) trace: SectorsPerCluster: 1
+(/boot/freeldr/freeldr/lib/fs/fat.c:239) trace: ReservedSectors: 4
+(/boot/freeldr/freeldr/lib/fs/fat.c:240) trace: NumberOfFats: 2
+(/boot/freeldr/freeldr/lib/fs/fat.c:241) trace: RootDirEntries: 512
+(/boot/freeldr/freeldr/lib/fs/fat.c:242) trace: TotalSectors: 32768
+(/boot/freeldr/freeldr/lib/fs/fat.c:243) trace: MediaDescriptor: 0xf8
+(/boot/freeldr/freeldr/lib/fs/fat.c:244) trace: SectorsPerFat: 127
+(/boot/freeldr/freeldr/lib/fs/fat.c:245) trace: SectorsPerTrack: 63
+(/boot/freeldr/freeldr/lib/fs/fat.c:246) trace: NumberOfHeads: 16
+(/boot/freeldr/freeldr/lib/fs/fat.c:247) trace: HiddenSectors: 2048
+(/boot/freeldr/freeldr/lib/fs/fat.c:248) trace: TotalSectorsBig: 0
+(/boot/freeldr/freeldr/lib/fs/fat.c:249) trace: DriveNumber: 0x80
+(/boot/freeldr/freeldr/lib/fs/fat.c:250) trace: Reserved1: 0x0
+(/boot/freeldr/freeldr/lib/fs/fat.c:251) trace: BootSignature: 0x29
+(/boot/freeldr/freeldr/lib/fs/fat.c:252) trace: VolumeSerialNumber: 0xe2e0b007
+(/boot/freeldr/freeldr/lib/fs/fat.c:253) trace: VolumeLabel: E2EBOOT    
+(/boot/freeldr/freeldr/lib/fs/fat.c:254) trace: FileSystemType: FAT16   
+(/boot/freeldr/freeldr/lib/fs/fat.c:255) trace: BootSectorMagic: 0xaa55
+(/boot/freeldr/freeldr/lib/fs/fat.c:361) trace: FAT cache is 127 sectors, 65024 bytes
+(/boot/freeldr/freeldr/lib/fs/fat.c:1666) trace: FatMount(0) success
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:804) trace: PcDiskGetDriveGeometry(0x80)
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:804) trace: PcDiskGetDriveGeometry(0x80)
+(/boot/freeldr/freeldr/lib/fs/fat.c:1425) trace: FatGetFileInformation(1) -> FileSize = 277, FilePointer = 0x0
+(/boot/freeldr/freeldr/bootmgr.c:265) trace: Argv[0]: '(null)'
+(/boot/freeldr/freeldr/bootmgr.c:265) trace: Argv[1]: 'SystemPartition=multi(0)disk(0)rdisk(0)partition(1)'
+(/boot/freeldr/freeldr/bootmgr.c:265) trace: Argv[2]: 'LoadIdentifier=E2E big payload on f2fs'
+(/boot/freeldr/freeldr/bootmgr.c:265) trace: Argv[3]: 'BootType=Linux'
+(/boot/freeldr/freeldr/bootmgr.c:265) trace: Argv[4]: 'BootPath=multi(0)disk(0)rdisk(0)partition(2)'
+(/boot/freeldr/freeldr/bootmgr.c:265) trace: Argv[5]: 'Kernel=\PAYLOAD.BIN'
+(/boot/freeldr/freeldr/arch/i386/drivemap.c:173) trace: Removing any previously installed Int13 drive map.
+(/boot/freeldr/freeldr/arch/i386/pc/pcdisk.c:804) trace: PcDiskGetDriveGeometry(0x80)
+(/boot/freeldr/freeldr/lib/fs/iso.c:595) trace: Enter IsoMount(0)
+(/boot/freeldr/freeldr/lib/fs/iso.c:609) warn: Unrecognized CD-ROM format
+(/boot/freeldr/freeldr/lib/fs/fat.c:1592) trace: Enter FatMount(0)
+(/boot/freeldr/freeldr/lib/fs/btrfs.c:1369) trace: Enter BtrFsMount(0)
+(/boot/freeldr/freeldr/lib/fs/ext.c:1439) trace: Enter ExtMount(0)
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:419) trace: F2FS: probe device 0 (reader 1)
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:444) trace: F2FS: mounted device 0, reader 1: 24576 blocks of 4096, 512 blocks/seg, cp 512, nat 2560, main 4096, root ino 3
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:210) trace: F2FS: open '\PAYLOAD.BIN' (mode 0)
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:303) trace: F2FS: '\PAYLOAD.BIN' ino 4, size 13633024, mode 0x81b4
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 512 bytes at 0x0
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 512 bytes at 0x200
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 512 bytes at 0x400
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:191) trace: F2FS: GetFileInformation(1) -> size 13633024, pointer 0x600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x20600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x40600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x60600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x80600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xa0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xe0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x100600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x120600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x140600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x160600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x180600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x1a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x1c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x1e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x200600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x220600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x240600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x260600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x280600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x2a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x2c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x2e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x300600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x320600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x340600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x360600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x380600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x3a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x3c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x3e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x400600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x420600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x440600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x460600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x480600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x4a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x4c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x4e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x500600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x520600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x540600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x560600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x580600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x5a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x5c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x5e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x600600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x620600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x640600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x660600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x680600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x6a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x6c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x6e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x700600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x720600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x740600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x760600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x780600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x7a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x7c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x7e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x800600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x820600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x840600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x860600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x880600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x8a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x8c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x8e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x900600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x920600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x940600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x960600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x980600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x9a0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x9c0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0x9e0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xa00600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xa20600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xa40600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xa60600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xa80600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xaa0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xac0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xae0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xb00600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xb20600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xb40600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xb60600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xb80600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xba0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xbc0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xbe0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc00600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc20600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc40600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc60600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc80600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xca0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xcc0600
+(/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xce0600
+E2E:F2FS:PAYLOAD:ALIVE
+E2E:F2FS:PAYLOAD:CHECKSUM:OK sum=0x9da60000

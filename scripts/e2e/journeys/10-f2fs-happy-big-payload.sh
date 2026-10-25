@@ -43,9 +43,6 @@
 
 JOURNEY_PAYLOAD_KERNEL_BYTES=13631488   # 13 MiB > 12 120 064 (the indirect-node threshold)
 JOURNEY_TITLE="FreeLoader reads a >11.56 MiB payload from f2fs (indirect node levels)"
-# Parked rather than left red: the failure is diagnosed, it is the loader's, and a suite that always
-# carries one red journey teaches everyone to ignore red.  `run 10-f2fs-happy-big-payload` still runs it.
-JOURNEY_PENDING_REASON="blocked on the loader, not f2fs: the relocation to 0x100000 overwrites rosload.exe at 0x200000 (GPF inside rosload; the 13 MiB was fully read first) -- see the measured notes at the top of this file"
 JOURNEY_RISK="HIGH"
 JOURNEY_PHASE="2"
 JOURNEY_TIMEOUT=180

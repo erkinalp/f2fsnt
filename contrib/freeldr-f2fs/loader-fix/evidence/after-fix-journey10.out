@@ -1,0 +1,14 @@
+[e2e] step 1/4 build fixture (10-f2fs-happy-big-payload)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/10-f2fs-happy-big-payload/payload.img: 96 MiB f2fs, label E2EF2FS, populated from /home/erkinalp/f2fsnt/target/e2e/runs/10-f2fs-happy-big-payload/volume
+[e2e] step 2/4 boot FAT16 partition (16 MiB, VBR from fat.S)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/10-f2fs-happy-big-payload/boot.fat: 16777216 bytes, FAT16, 512-byte clusters, 32478 clusters, 3 file(s), 1414 cluster(s) used, 15532 KiB free
+[e2e] step 3/4 assemble disk (p1 FAT16 16 MiB @2048, p2 f2fs 96 MiB @34816, mbr from dosmbr.S)
+[e2e]   p1 active type=0x06 start_lba=2048 count=32768 offset=1048576 bytes
+[e2e]   p2        type=0x83 start_lba=34816 count=196608 offset=17825792 bytes
+[e2e] step 4/4 boot QEMU (accel kvm, hard timeout 180s, stop on marker)
+[e2e]   note     : all 2 soft marker(s) present
+
+[e2e] PASS 10-f2fs-happy-big-payload (FreeLoader reads a >11.56 MiB payload from f2fs (indirect node levels))
+[e2e]   serial log: /home/erkinalp/f2fsnt/target/e2e/runs/10-f2fs-happy-big-payload/serial.log
+[e2e]   qemu cmd : /home/erkinalp/f2fsnt/target/e2e/runs/10-f2fs-happy-big-payload/qemu.cmd
+[e2e] artifacts: /home/erkinalp/f2fsnt/target/e2e/runs/10-f2fs-happy-big-payload/serial.log (image removed; pass --keep to retain it)

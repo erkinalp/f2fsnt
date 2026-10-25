@@ -87,7 +87,7 @@ That single field cost more debugging time than anything else in this harness.
 | 01 | HIGH | 1 | FreeLoader reads a file from partition 2 and jumps to it (payload prints its own marker on COM1) | **green** (≈1.8 s) |
 | 02 | MEDIUM | 1 | the harness goes red when the payload never runs, and only after the loader demonstrably reached the payload volume | **green** (≈8 s, it waits out its own short deadline) |
 | 09 | HIGH | 2 | a **whole file** read from f2fs (768 KiB, 128 KiB chunks) is entered and its content checksums correct | **green**, with a f2fs-capable `--boot-files` |
-| 10 | HIGH | 2 | a >11.56 MiB payload from f2fs (indirect node levels) is loaded and reached | **pending, blocked on the loader** (measured: `load=0x245000`, the relocation to 0x100000 overwrites rosload.exe at 0x200000; parked rather than red so that red stays meaningful, and runnable with `run 10-f2fs-happy-big-payload`) |
+| 10 | HIGH | 2 | a >11.56 MiB payload from f2fs (indirect node levels) is loaded and reached | **green** — the loader was fixed: `BootLinuxKernel` now copies its copy loop into a page above `max(src,dst)+size` before relocating, so the destination (fixed at 0x100000 by the protocol) can no longer be reached through its own code. Verified at 13.6 MiB and 24 MiB |
 | 11 | HIGH | 2 | `FreeLDR.INI` and wrong-case paths inside it still boot (exact match first, then fold) | pending |
 | 12 | HIGH | 2 | a volume with an unsupported feature bit is refused **by name** and does not hang | pending |
 | 13 | MEDIUM | 2 | a bare `mkfs.f2fs` volume (root inode only in the NAT journal) boots | pending |

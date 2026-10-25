@@ -1,0 +1,51 @@
+### scripts/e2e/f2fs-boot.sh run 09-f2fs-whole-file-payload --boot-files /var/tmp/libernt-src/output-GCC-i386-debug/boot/freeldr/freeldr
+[e2e] step 1/4 build fixture (09-f2fs-whole-file-payload)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/09-f2fs-whole-file-payload/payload.img: 64 MiB f2fs, label E2EF2FS, populated from /home/erkinalp/f2fsnt/target/e2e/runs/09-f2fs-whole-file-payload/volume
+[e2e] step 2/4 boot FAT16 partition (16 MiB, VBR from fat.S)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/09-f2fs-whole-file-payload/boot.fat: 16777216 bytes, FAT16, 512-byte clusters, 32478 clusters, 3 file(s), 1414 cluster(s) used, 15532 KiB free
+[e2e] step 3/4 assemble disk (p1 FAT16 16 MiB @2048, p2 f2fs 64 MiB @34816, mbr from dosmbr.S)
+[e2e]   p1 active type=0x06 start_lba=2048 count=32768 offset=1048576 bytes
+[e2e]   p2        type=0x83 start_lba=34816 count=131072 offset=17825792 bytes
+[e2e] step 4/4 boot QEMU (accel kvm, hard timeout 90s, stop on marker)
+[e2e]   note     : all 2 soft marker(s) present
+
+[e2e] PASS 09-f2fs-whole-file-payload (FreeLoader reads a whole file from f2fs and enters it)
+[e2e]   serial log: /home/erkinalp/f2fsnt/target/e2e/runs/09-f2fs-whole-file-payload/serial.log
+[e2e]   qemu cmd : /home/erkinalp/f2fsnt/target/e2e/runs/09-f2fs-whole-file-payload/qemu.cmd
+[e2e] artifacts: /home/erkinalp/f2fsnt/target/e2e/runs/09-f2fs-whole-file-payload/serial.log (image removed; pass --keep to retain it)
+rc=0
+
+### scripts/e2e/f2fs-boot.sh run 01-fat-payload-probe --boot-files /var/tmp/libernt-src/output-GCC-i386-debug/boot/freeldr/freeldr
+[e2e] step 1/4 build fixture (01-fat-payload-probe)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/01-fat-payload-probe/payload.img: 16777216 bytes, FAT16, 512-byte clusters, 32478 clusters, 1 file(s), 1 cluster(s) used, 16238 KiB free
+[e2e] step 2/4 boot FAT16 partition (16 MiB, VBR from fat.S)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/01-fat-payload-probe/boot.fat: 16777216 bytes, FAT16, 512-byte clusters, 32478 clusters, 3 file(s), 1414 cluster(s) used, 15532 KiB free
+[e2e] step 3/4 assemble disk (p1 FAT16 16 MiB @2048, p2 fat 16 MiB @34816, mbr from dosmbr.S)
+[e2e]   p1 active type=0x06 start_lba=2048 count=32768 offset=1048576 bytes
+[e2e]   p2        type=0x06 start_lba=34816 count=32768 offset=17825792 bytes
+[e2e] step 4/4 boot QEMU (accel kvm, hard timeout 60s, stop on marker)
+[e2e]   note     : all 4 soft marker(s) present
+
+[e2e] PASS 01-fat-payload-probe (FreeLoader reads a file from partition 2 (FAT) and jumps to it)
+[e2e]   serial log: /home/erkinalp/f2fsnt/target/e2e/runs/01-fat-payload-probe/serial.log
+[e2e]   qemu cmd : /home/erkinalp/f2fsnt/target/e2e/runs/01-fat-payload-probe/qemu.cmd
+[e2e] artifacts: /home/erkinalp/f2fsnt/target/e2e/runs/01-fat-payload-probe/serial.log (image removed; pass --keep to retain it)
+rc=0
+
+### scripts/e2e/f2fs-boot.sh run 02-harness-detects-a-dead-payload --boot-files /var/tmp/libernt-src/output-GCC-i386-debug/boot/freeldr/freeldr
+[e2e] step 1/4 build fixture (02-harness-detects-a-dead-payload)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/02-harness-detects-a-dead-payload/payload.img: 16777216 bytes, FAT16, 512-byte clusters, 32478 clusters, 1 file(s), 1 cluster(s) used, 16238 KiB free
+[e2e] step 2/4 boot FAT16 partition (16 MiB, VBR from fat.S)
+wrote /home/erkinalp/f2fsnt/target/e2e/runs/02-harness-detects-a-dead-payload/boot.fat: 16777216 bytes, FAT16, 512-byte clusters, 32478 clusters, 3 file(s), 1414 cluster(s) used, 15532 KiB free
+[e2e] step 3/4 assemble disk (p1 FAT16 16 MiB @2048, p2 fat 16 MiB @34816, mbr from dosmbr.S)
+[e2e]   p1 active type=0x06 start_lba=2048 count=32768 offset=1048576 bytes
+[e2e]   p2        type=0x06 start_lba=34816 count=32768 offset=17825792 bytes
+[e2e] step 4/4 boot QEMU (accel kvm, hard timeout 8s, stop on marker)
+
+[e2e] PASS 02-harness-detects-a-dead-payload (Harness detects a payload that never runs)
+[e2e]   the harness went red as required: reached the payload partition, timeout, no payload
+[e2e]   serial log: /home/erkinalp/f2fsnt/target/e2e/runs/02-harness-detects-a-dead-payload/serial.log
+[e2e]   qemu cmd : /home/erkinalp/f2fsnt/target/e2e/runs/02-harness-detects-a-dead-payload/qemu.cmd
+[e2e] artifacts: /home/erkinalp/f2fsnt/target/e2e/runs/02-harness-detects-a-dead-payload/serial.log (image removed; pass --keep to retain it)
+rc=0
+
