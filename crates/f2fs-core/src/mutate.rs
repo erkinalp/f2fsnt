@@ -225,6 +225,40 @@ struct BlockWrite<'a> {
     data: &'a [u8],
 }
 
+/// Is this pointer/entry empty?  F2FS uses both `0` and `NULL_ADDR` for "nothing here".
+fn is_empty(ptr: u32) -> bool {
+ptr == 0 || ptr == NULL_ADDR
+}
+
+/// Where the **direct node** for `group` hangs in F2FS's address space.
+///
+/// `group` indexes direct nodes, each holding `per` data-block addresses:
+///
+/// ```text
+/// groups 0..2                     -> i_nid[0], i_nid[1]   (the inode names them)
+/// groups 2..2+2*per               -> i_nid[2], i_nid[3]   (an indirect node names them)
+/// groups 2+2*per..2+2*per+per^2   -> i_nid[4]              (a double-indirect node names them)
+/// ```
+///
+/// Returns `(i_nid slot, double-indirect index, indirect index, depth)`, where depth is how many
+/// node levels sit between the inode and the direct node.
+fn group_slot(group: u64, per: u64) -> Result<(usize, u32, u32, u8)> {
+let level2 = 2 + 2 * per;
+let level3 = level2 + per * per;
+if group < 2 {
+    Ok((group as usize, 0, 0, 1))
+} else if group < level2 {
+    let i = group - 2;
+    Ok((2 + (i / per) as usize, 0, (i % per) as u32, 2))
+} else if group < level3 {
+    let i = group - level2;
+    Ok((4, (i / per) as u32, (i % per) as u32, 3))
+} else {
+    // Past `i_nid[4]`: the end of F2FS's file-size ceiling, not a caller's mistake.
+    Err(Error::OutOfRange)
+}
+}
+
 impl<'d> Writer<'d> {
     /// Opens a formatted volume for writing.
     ///
@@ -877,6 +911,10 @@ impl<'d> Writer<'d> {
                 "a direct node block cannot hold that many addresses",
             ));
         }
+        // A node that moves must give its old block back: the NAT entry below overwrites the
+        // address, so nothing else remembers it, and every rewrite would otherwise orphan a block
+        // for `fsck.f2fs` to count.
+        let previous = self.session_nat_entry(nid)?;
         let (addr, blkoff) = self.alloc_node_block()?;
         let mut body = alloc::vec![0u8; NODE_BODY_SIZE];
         for (i, a) in addrs.iter().enumerate() {
@@ -892,7 +930,189 @@ impl<'d> Writer<'d> {
             nid,
             F2fsNatEntry { version: 0, ino: owner_ino, block_addr: addr },
         )?;
+        // The node moved: give the block it used to occupy back.  The NAT entry above overwrote the
+        // address, so nothing else remembers it, and every rewrite would otherwise orphan a block --
+        // which `fsck.f2fs` counts.  A *fresh* node has no previous block, and the displacement is
+        // net zero because `write_node_block` added one on the line above.
+        if !is_empty(previous.block_addr) && previous.block_addr != addr {
+            self.free_block(previous.block_addr)?;
+        }
         Ok(addr)
+    }
+
+    /// Reaches the **direct node** that holds the data-block addresses for `group`, creating the
+    /// chain of node ids on the way when they do not exist yet.
+    ///
+    /// This is the one place F2FS's address space is walked for writing, so the writer, `truncate`
+    /// and `free_inode` cannot end up disagreeing about how far a file reaches.
+    ///
+    /// Returns the direct node's id, its entries, and the ancestors whose entries gained a new
+    /// child id (outermost first) -- the only nodes needing a rewrite beyond the direct node.
+    #[allow(clippy::type_complexity)]
+    fn reach_direct_node(
+        &mut self,
+        inode: &mut F2fsInode,
+        group: u64,
+    ) -> Result<(
+        u32,
+        alloc::vec::Vec<u32>,
+        alloc::vec::Vec<(u32, alloc::vec::Vec<u32>)>,
+    )> {
+        let per = crate::layout::DEF_ADDRS_PER_BLOCK as u64;
+        let (slot, dind_ofs, ind_ofs, depth) = group_slot(group, per)?;
+        let mut dirty = alloc::vec::Vec::new();
+
+        // The outermost node is named by the inode itself.
+        let mut nid = inode.i_nid[slot];
+        if is_empty(nid) {
+            nid = self.alloc_nid()?;
+            inode.i_nid[slot] = nid;
+        }
+        if depth == 1 {
+            let entries = self.node_entries(nid)?;
+            return Ok((nid, entries, dirty));
+        }
+
+        let mut entries = self.node_entries(nid)?;
+        if depth == 3 {
+            let i = dind_ofs as usize;
+            let mut child = entries[i];
+            if is_empty(child) {
+                child = self.alloc_nid()?;
+                entries[i] = child;
+                dirty.push((nid, entries.clone()));
+            }
+            nid = child;
+            entries = self.node_entries(nid)?;
+        }
+        // The last hop before the direct node, whatever the depth above it was.
+        let i = ind_ofs as usize;
+        let mut child = entries[i];
+        if is_empty(child) {
+            child = self.alloc_nid()?;
+            entries[i] = child;
+            dirty.push((nid, entries.clone()));
+        }
+        let dir_entries = self.node_entries(child)?;
+        Ok((child, dir_entries, dirty))
+    }
+
+    /// The direct node for `group`, if the tree reaches one -- the read-only counterpart of
+    /// [`Writer::reach_direct_node`], used by `truncate` and `free_inode` so neither has to
+    /// duplicate the arithmetic that places a group in the address space.
+    fn lookup_direct_node(
+        &self,
+        inode: &F2fsInode,
+        group: u64,
+    ) -> Result<Option<(u32, alloc::vec::Vec<u32>)>> {
+        let per = crate::layout::DEF_ADDRS_PER_BLOCK as u64;
+        let (slot, dind_ofs, ind_ofs, depth) = group_slot(group, per)?;
+        let top = inode.i_nid[slot];
+        if is_empty(top) {
+            return Ok(None);
+        }
+        let mut entries = self.node_entries(top)?;
+        if depth == 1 {
+            return Ok(Some((top, entries)));
+        }
+        if depth == 3 {
+            let child = entries[dind_ofs as usize];
+            if is_empty(child) {
+                return Ok(None);
+            }
+            entries = self.node_entries(child)?;
+        }
+        let child = entries[ind_ofs as usize];
+        if is_empty(child) {
+            return Ok(None);
+        }
+        let dir = self.node_entries(child)?;
+        Ok(Some((child, dir)))
+    }
+
+    /// Releases a **direct node**: the data blocks it names, then the node block and its id.
+    fn release_direct_node(&mut self, nid: u32) -> Result<()> {
+        let entries = self.node_entries(nid)?;
+        for addr in entries {
+            if !is_empty(addr) {
+                self.free_block(addr)?;
+            }
+        }
+        self.release_node_block(nid)
+    }
+
+    /// Releases one node block and returns its id to the allocator.
+    ///
+    /// The version is bumped so a journal replay can tell this deletion from whatever later
+    /// reuses the id -- the same rule the inode's own release follows.
+    fn release_node_block(&mut self, nid: u32) -> Result<()> {
+        let entry = self.session_nat_entry(nid)?;
+        if !is_empty(entry.block_addr) {
+            self.free_block(entry.block_addr)?;
+        }
+        self.set_nat_entry(
+            nid,
+            F2fsNatEntry { version: entry.version.wrapping_add(1), ino: 0, block_addr: 0 },
+        )?;
+        self.counters.valid_nodes = self.counters.valid_nodes.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Drops `group` from the tree, releasing the direct node and any ancestor left empty.
+    ///
+    /// A node that still has other children is rewritten instead, so the tree stays reachable:
+    /// ids are stable, so nothing above the rewritten node changes.
+    fn prune_group(&mut self, inode: &mut F2fsInode, ino: u32, group: u64) -> Result<()> {
+        let per = crate::layout::DEF_ADDRS_PER_BLOCK as u64;
+        let (slot, dind_ofs, ind_ofs, depth) = group_slot(group, per)?;
+        let top = inode.i_nid[slot];
+        if is_empty(top) {
+            return Ok(());
+        }
+        if depth == 1 {
+            self.release_node_block(top)?;
+            inode.i_nid[slot] = 0;
+            return Ok(());
+        }
+        let mut entries = self.node_entries(top)?;
+        if depth == 3 {
+            let child = entries[dind_ofs as usize];
+            if is_empty(child) {
+                return Ok(());
+            }
+            self.release_node_block(child)?;
+            entries[dind_ofs as usize] = NULL_ADDR;
+            if entries.iter().all(|e| is_empty(*e)) {
+                self.release_node_block(top)?;
+                inode.i_nid[slot] = 0;
+            } else {
+                self.write_dnode(top, ino, &entries)?;
+            }
+            return Ok(());
+        }
+        let child = entries[ind_ofs as usize];
+        if is_empty(child) {
+            return Ok(());
+        }
+        self.release_node_block(child)?;
+        entries[ind_ofs as usize] = NULL_ADDR;
+        if entries.iter().all(|e| is_empty(*e)) {
+            self.release_node_block(top)?;
+            inode.i_nid[slot] = 0;
+        } else {
+            self.write_dnode(top, ino, &entries)?;
+        }
+        Ok(())
+    }
+
+    /// A node's entries, or a zeroed array when the node has never been written.
+    fn node_entries(&self, nid: u32) -> Result<alloc::vec::Vec<u32>> {
+        let entry = self.session_nat_entry(nid)?;
+        if is_empty(entry.block_addr) {
+            Ok(alloc::vec![0u32; crate::layout::DEF_ADDRS_PER_BLOCK])
+        } else {
+            self.read_dnode_blocks(entry.block_addr)
+        }
     }
 
     /// The block addresses a direct node holds.
@@ -1025,23 +1245,51 @@ impl<'d> Writer<'d> {
         let old_blocks = old_size.div_ceil(BLK_SIZE as u64);
         let new_blocks = new_size.div_ceil(BLK_SIZE as u64);
         let direct = InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
-        if old_blocks > direct {
-            return Err(Error::unsupported(
-                "truncating across a direct node: shrinking into one has to rewrite \
-                 the node and carry the version of every block it still holds",
-            ));
-        }
-
         // Release the blocks past the new end, then clear their addresses so that
         // nothing still refers to a block that is no longer live.
-        for i in new_blocks..old_blocks {
+        for i in new_blocks.min(direct)..old_blocks.min(direct) {
             let addr = inode.i.i_addr[i as usize];
-            if addr != NULL_ADDR && addr != 0 {
+            if !is_empty(addr) {
                 self.free_block(addr)?;
             }
-        }
-        for i in new_blocks..old_blocks {
             inode.i.i_addr[i as usize] = NULL_ADDR;
+        }
+
+        // Blocks held by nodes, at every level: shrinking now reaches as far as reading, which
+        // is the whole point -- a file that can be read must be shrinkable.
+        if old_blocks > direct {
+            let per = crate::layout::DEF_ADDRS_PER_BLOCK as u64;
+            let first_group = new_blocks.saturating_sub(direct) / per;
+            let last_group = (old_blocks - 1 - direct) / per;
+            for group in first_group..=last_group {
+                let base = direct + group * per;
+                let from = new_blocks.saturating_sub(base);
+                let to = old_blocks.min(base + per) - base;
+                if from >= to {
+                    continue;
+                }
+                let Some((dir_nid, mut entries)) = self.lookup_direct_node(&inode.i, group)? else {
+                    continue;
+                };
+                let mut changed = false;
+                for ofs in from..to {
+                    let ofs = usize::try_from(ofs).unwrap_or(0);
+                    if !is_empty(entries[ofs]) {
+                        self.free_block(entries[ofs])?;
+                        entries[ofs] = NULL_ADDR;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    continue;
+                }
+                if entries.iter().all(|e| is_empty(*e)) {
+                    // Nothing left in this node: drop it and any ancestor that empties out.
+                    self.prune_group(&mut inode.i, ino, group)?;
+                } else {
+                    self.write_dnode(dir_nid, ino, &entries)?;
+                }
+            }
         }
         inode.i.i_size = new_size;
         // Its own node block plus the data blocks that still name one.  This was `new_blocks + 1`,
@@ -1067,20 +1315,53 @@ impl<'d> Writer<'d> {
                 blocks += 1;
             }
         }
+        // `i_blocks` counts **every block the inode owns**, node blocks included -- that is what
+        // `fsck.f2fs` recomputes ("has i_blocks: N, but has M blocks"), so counting only data blocks
+        // understates a sparse file that is mostly tree.
         for slot in 0..2usize {
             let nid = inode.i_nid[slot];
-            if nid == 0 {
+            if is_empty(nid) {
                 continue;
             }
-            blocks += 1; // the direct node itself
-            let entry = self.session_nat_entry(nid)?;
-            for addr in self.read_dnode_blocks(entry.block_addr)? {
-                if addr != NULL_ADDR && addr != 0 {
-                    blocks += 1;
+            blocks += 1 + self.count_named_data(nid)?; // the direct node and what it names
+        }
+        for slot in 2..4usize {
+            let nid = inode.i_nid[slot];
+            if is_empty(nid) {
+                continue;
+            }
+            blocks += 1; // the indirect node
+            for child in self.node_entries(nid)? {
+                if !is_empty(child) {
+                    blocks += 1 + self.count_named_data(child)?;
+                }
+            }
+        }
+        let top = inode.i_nid[4];
+        if !is_empty(top) {
+            blocks += 1; // the double-indirect node
+            for ind in self.node_entries(top)? {
+                if is_empty(ind) {
+                    continue;
+                }
+                blocks += 1; // an indirect node under it
+                for child in self.node_entries(ind)? {
+                    if !is_empty(child) {
+                        blocks += 1 + self.count_named_data(child)?;
+                    }
                 }
             }
         }
         Ok(blocks)
+    }
+
+    /// How many data blocks a direct node names.
+    fn count_named_data(&self, nid: u32) -> Result<u64> {
+        Ok(self
+            .node_entries(nid)?
+            .into_iter()
+            .filter(|a| !is_empty(*a))
+            .count() as u64)
     }
 
     /// Writes into an existing file, at a byte offset, and returns how many bytes were written.
@@ -1234,7 +1515,7 @@ impl<'d> Writer<'d> {
     }
 
 
-    /// Writes one data block out of place: read-modify-write into a **fresh** block, with the SSA
+/// Writes one data block out of place: read-modify-write into a **fresh** block, with the SSA
     /// entry naming whoever holds the pointer.
     ///
     /// Returns the new block address; the caller writes it into the right place, which is the
@@ -1265,6 +1546,12 @@ impl<'d> Writer<'d> {
 
         let (addr, blkoff) = self.alloc_data_block()?;
         self.dev.write_block(u64::from(addr), &content).map_err(Error::Io)?;
+        // The new block is live, and the checkpoint has to know: this marked the SIT bit but never
+        // incremented `valid_block_count`, so **every data block ever written** undercounted the
+        // checkpoint by one.  `fsck.f2fs` calls it "valid_block_count matching with CP [Fail]" and our
+        // own `Writer::open` refuses the volume as a SIT/CP disagreement.  A rewrite stays net zero,
+        // because the caller releases the displaced block through `free_block`.
+        self.counters.valid_blocks += 1;
         let segno = self.geo.segno_of(addr);
         self.mark_sit_live(segno, usize::from(blkoff))?;
         self.write_ssa_entry(segno, usize::from(blkoff), holder, ofs, SUM_TYPE_DATA)?;
@@ -1295,12 +1582,6 @@ impl<'d> Writer<'d> {
         let first = offset / BLK_SIZE as u64;
         let last = (end - 1) / BLK_SIZE as u64;
         let per = crate::layout::DEF_ADDRS_PER_BLOCK as u64;
-        if last >= direct && (last - direct) / per > 1 {
-            return Err(Error::unsupported(
-                "writing past the two direct nodes: that pointer lives in the double-indirect \
-                 level, which has to be rebuilt the same way and is the next step",
-            ));
-        }
         let mut released = Vec::new();
 
         // ---- the inode's own addresses -----------------------------------------------
@@ -1315,37 +1596,34 @@ impl<'d> Writer<'d> {
             }
         }
 
-        // ---- the direct nodes ---------------------------------------------------------
+        // ---- the node tree: direct, then indirect, then double-indirect ---------------
+        //
+        // A data block past the inode's own pointers is named by a **direct node**, and that node
+        // is named by the inode (`i_nid[0..2]`), by an *indirect* node (`i_nid[2..4]`), or by a
+        // *double-indirect* one (`i_nid[4]`).  Every level is walked here, so the writer's ceiling
+        // is the reader's: a file this code can read, it can also write.
         if last >= direct {
-            let first_node = first.saturating_sub(direct);
-            let last_node = (last - direct) / per;
-            for slot in (first_node / per)..=last_node {
-                let slot = usize::try_from(slot).unwrap_or(0);
-                let nid = if inode.i_nid[slot] != 0 {
-                    inode.i_nid[slot]
-                } else {
-                    self.alloc_nid()?
-                };
-                // Its entries: all zero for a node this write is creating, otherwise whatever it
-                // holds -- read through the NAT, since a node block moves.
-                let mut entries = if inode.i_nid[slot] != 0 {
-                    let entry = self.session_nat_entry(nid)?;
-                    self.read_dnode_blocks(entry.block_addr)?
-                } else {
-                    alloc::vec![0u32; crate::layout::DEF_ADDRS_PER_BLOCK]
-                };
-                let base = direct + slot as u64 * per;
+            let first_group = first.saturating_sub(direct) / per;
+            let last_group = (last - direct) / per;
+            for group in first_group..=last_group {
+                let base = direct + group * per;
+                let (dir_nid, mut entries, dirty) = self.reach_direct_node(inode, group)?;
                 for block in first.max(base)..=last.min(base + per - 1) {
                     let ofs = usize::try_from(block - base).unwrap_or(0);
                     let old = entries[ofs];
-                    let addr = self.write_one_block(block, &write, old, nid, ofs as u16)?;
+                    let addr = self.write_one_block(block, &write, old, dir_nid, ofs as u16)?;
                     entries[ofs] = addr;
                     if old != NULL_ADDR && old != 0 {
                         released.push(old);
                     }
                 }
-                self.write_dnode(nid, ino, &entries)?;
-                inode.i_nid[slot] = nid;
+                // The direct node always changed.  Its ancestors changed only if one of them
+                // gained a child id -- and node ids are stable, so they may be rewritten in any
+                // order without any address travelling up the tree.
+                self.write_dnode(dir_nid, ino, &entries)?;
+                for (nid, ents) in dirty.into_iter().rev() {
+                    self.write_dnode(nid, ino, &ents)?;
+                }
             }
         }
 
@@ -1669,47 +1947,96 @@ impl<'d> Writer<'d> {
 
     /// Releases an inode's storage: its data blocks, its node block, and its nid.
     fn free_inode(&mut self, ino: u32, inode: &crate::fs::Inode) -> Result<()> {
-        // An inline file has no data blocks: its content lives in the node block,
-        // which is freed below.
-        // Deeper indirect nodes would have to be walked level by level, and
-        // misreading a node id as a block address would free the wrong thing, so
-        // refuse rather than guess.
-        if inode.i.i_nid[1..].iter().any(|n| *n != 0) {
-            return Err(Error::unsupported(
-                "cannot release a file whose indirect nodes go deeper than one level",
-            ));
-        }
+        // An inline file has no data blocks: its content lives in the node block, which is freed
+        // below.  Everything else is walked here at **every level** -- a file this code can read,
+        // it must also be able to delete, or a volume shared with Linux grows files that NT can
+        // open and never remove.
         if !inode.i.has_inline_data() {
             let nblocks = inode.size().div_ceil(BLK_SIZE as u64);
+            let per = crate::layout::DEF_ADDRS_PER_BLOCK as u64;
             let direct =
                 u64::from(InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode());
             for i in 0..nblocks.min(direct) {
                 let addr = inode.i.i_addr[i as usize];
-                if addr != NULL_ADDR && addr != 0 {
+                if !is_empty(addr) {
                     self.free_block(addr)?;
                 }
             }
-            // Blocks past the inode's own addresses live in a direct node; without
-            // this, unlinking a large file leaks its entire tail -- and leaves the
-            // node itself allocated.
-            let dnode_nid = inode.i.i_nid[0];
-            if dnode_nid != 0 && dnode_nid != NULL_ADDR {
-                let de = self.session_nat_entry(dnode_nid)?;
-                if de.block_addr != NULL_ADDR && de.block_addr != 0 {
-                    let held = self.read_dnode_blocks(de.block_addr)?;
-                    for b in held {
-                        if b != NULL_ADDR && b != 0 {
-                            self.free_block(b)?;
+            // A file only reaches the levels its size needs, so walking the slots the size
+            // implies covers everything that can have been allocated -- and nothing that has not.
+            let groups = nblocks.saturating_sub(direct).div_ceil(per);
+            let slots: &[u8] = match groups {
+                0 => &[],
+                g if g <= 2 => &[1],
+                g if g <= 2 + 2 * per => &[1, 2],
+                _ => &[1, 2, 3],
+            };
+            for depth in slots {
+                match depth {
+                    // i_nid[0..2]: the direct nodes.
+                    1 => {
+                        let upto = groups.min(2);
+                        for slot in 0..upto {
+                            let nid = inode.i.i_nid[slot as usize];
+                            if !is_empty(nid) {
+                                self.release_direct_node(nid)?;
+                            }
                         }
                     }
-                    self.free_block(de.block_addr)?;
+                    // i_nid[2..4]: indirect nodes holding direct-node ids.
+                    2 => {
+                        let upto = groups.min(2 + 2 * per);
+                        for group in 2..upto {
+                            let (slot, _, ind_ofs, _) = group_slot(group, per)?;
+                            let top = inode.i.i_nid[slot];
+                            if is_empty(top) {
+                                continue;
+                            }
+                            let entries = self.node_entries(top)?;
+                            let child = entries[ind_ofs as usize];
+                            if !is_empty(child) {
+                                self.release_direct_node(child)?;
+                            }
+                        }
+                        // The indirect nodes themselves, once their children are gone.
+                        for slot in 2..4 {
+                            let nid = inode.i.i_nid[slot];
+                            if !is_empty(nid) {
+                                let entries = self.node_entries(nid)?;
+                                for child in entries {
+                                    if !is_empty(child) {
+                                        self.release_direct_node(child)?;
+                                    }
+                                }
+                                self.release_node_block(nid)?;
+                            }
+                        }
+                    }
+                    // i_nid[4]: the double-indirect node.
+                    _ => {
+                        let top = inode.i.i_nid[4];
+                        if is_empty(top) {
+                            continue;
+                        }
+                        let dind = self.node_entries(top)?;
+                        for ind in dind {
+                            if is_empty(ind) {
+                                continue;
+                            }
+                            let entries = self.node_entries(ind)?;
+                            for child in entries {
+                                if !is_empty(child) {
+                                    self.release_direct_node(child)?;
+                                }
+                            }
+                            self.release_node_block(ind)?;
+                        }
+                        self.release_node_block(top)?;
+                    }
                 }
-                self.set_nat_entry(
-                    dnode_nid,
-                    F2fsNatEntry { version: de.version.wrapping_add(1), ino: 0, block_addr: 0 },
-                )?;
-                self.counters.valid_nodes = self.counters.valid_nodes.saturating_sub(1);
             }
+            // The slots are not cleared: this inode's own block is released below, so the ids
+            // it still names are dead data, and `&Inode` here is immutable by design.
         }
         let entry = self.session_nat_entry(ino)?;
         if entry.block_addr != NULL_ADDR && entry.block_addr != 0 {
@@ -2828,6 +3155,79 @@ mod tests {
     /// `923 + 1018 + 1018 = 2959`, which is where a double-indirect node first becomes
     /// necessary.  The fixture exists for this boundary, and `data::node_path` -- the same
     /// planner this writer now follows -- is what navigates it.
+    /// **One address space, four operations.**  Writing, truncating and deleting all reach as far as
+    /// reading: past the two direct nodes (11.56 MiB), and past the two indirect nodes (7.92 GiB) where
+    /// the double-indirect node lives.  Before this, three different numbers applied to the same file:
+    /// writes stopped at 11.56 MiB, `truncate` refused at 3.7 MiB and `unlink` at 7.58 MiB -- so a
+    /// volume shared with Linux could hold a file NT could read and neither shrink nor remove.
+    #[test]
+    fn write_truncate_and_unlink_all_reach_the_whole_address_space() {
+        let dev = VecDevice::zeroed(32768); // 128 MiB, enough for two sparse files
+        format(&dev, &FormatOptions::default()).unwrap();
+        const LEVEL2: u64 = 12 << 20; // past 11.56 MiB, where the indirect level begins
+        const LEVEL3: u64 = 8 << 30; // past 7.92 GiB, where the double-indirect node begins
+        let (low, high) = (&b"in the indirect level"[..], &b"in the double-indirect"[..]);
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            let a = w.create_file(3, b"lvl2", b"").unwrap();
+            w.write_at(a, LEVEL2, low).unwrap();
+            let b = w.create_file(3, b"lvl3", b"").unwrap();
+            w.write_at(b, LEVEL3, high).unwrap();
+            w.commit().unwrap();
+        }
+        // Reopening is the check that caught the undercount: `Writer::open` loads every SIT entry and
+        // refuses a volume whose SIT total disagrees with the checkpoint.
+        {
+            let fs = crate::fs::F2fs::mount(&dev).unwrap();
+            let root = fs.inode(fs.root_ino()).unwrap();
+            for (name, off, want, slot) in
+                [(&b"lvl2"[..], LEVEL2, low, 2usize), (b"lvl3", LEVEL3, high, 4)]
+            {
+                let ino = fs.lookup(&root, name, false).unwrap().unwrap();
+                let inode = fs.inode(ino).unwrap();
+                assert_ne!(inode.i.i_nid[slot], 0, "the write built the tree for {name:?}");
+                assert!(inode.i.i_blocks >= 3, "i_blocks counts nodes: {}", inode.i.i_blocks);
+                let mut buf = alloc::vec![0u8; want.len()];
+                fs.read(&inode, off, &mut buf).unwrap();
+                assert_eq!(buf, want, "the bytes written far out");
+            }
+        }
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            let ino = {
+                let fs = crate::fs::F2fs::mount(&dev).unwrap();
+                let root = fs.inode(fs.root_ino()).unwrap();
+                fs.lookup(&root, b"lvl2", false).unwrap().unwrap()
+            };
+            w.truncate(ino, 0).unwrap();
+            w.commit().unwrap();
+        }
+        {
+            let fs = crate::fs::F2fs::mount(&dev).unwrap();
+            let root = fs.inode(fs.root_ino()).unwrap();
+            let ino = fs.lookup(&root, b"lvl2", false).unwrap().unwrap();
+            let inode = fs.inode(ino).unwrap();
+            assert_eq!(inode.size(), 0, "the size");
+            assert_eq!(inode.i.i_nid[2], 0, "and the indirect node was released");
+        }
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.unlink(3, b"lvl3").unwrap();
+            // The empty one too, so the final listing proves deletion works at both levels of tree.
+            w.unlink(3, b"lvl2").unwrap();
+            w.commit().unwrap();
+        }
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let root = fs.inode(fs.root_ino()).unwrap();
+        let mut names = Vec::new();
+        fs.readdir(&root, |e| {
+            names.push(e.name.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names, vec![b".".to_vec(), b"..".to_vec()], "both files are gone");
+    }
+
     #[test]
     fn a_file_past_the_two_indirect_nodes_writes_a_double_indirect_tree() {
         let dev = VecDevice::zeroed(16384);

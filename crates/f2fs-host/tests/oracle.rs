@@ -879,6 +879,193 @@ fn sit_and_ssa_agree_with_the_checkpoint_and_the_node_tree() {
 /// This is the strongest evidence available here for writing an F2FS volume —
 /// stronger than reading it back with our own reader, because a reader and a
 /// writer that share a mistaken model of the format agree with each other.
+/// **Writes reach as far as reads.**  The writer used to stop at the two direct nodes (11.56 MiB)
+/// and the reader to carry on to 3.938 TiB, which let a volume shared with Linux hold files NT could
+/// read and not write.  This checks the on-disk result of writing past *both* indirect levels with
+/// `fsck.f2fs`, because our own reader agreeing would prove only that one bug is mirrored.
+///
+/// This test is also what found a **pre-existing** accounting bug: `write_one_block` set the SIT bit
+/// for a data block but never incremented `valid_block_count`, so every data block ever written
+/// undercounted the checkpoint by one.  Nothing noticed while tests only *formatted* volumes; a write
+/// followed by `Writer::open` (which loads the SIT) refuses with "SIT total disagrees with the
+/// checkpoint", and `fsck.f2fs` reports "valid_block_count matching with CP [Fail]".
+#[test]
+fn a_sparse_file_past_the_indirect_levels_is_accepted_by_fsck_f2fs() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-large-sparse.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(256 << 20).expect("size the image");
+    }
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    let opts = f2fs_core::FormatOptions { label: "sparse".to_string(), ..Default::default() };
+    f2fs_core::format(&dev, &opts).expect("format");
+
+    // 12 MiB is past `addrs_per_inode + 2*1018` blocks: the first level that is *indirect*.
+    // 200 GiB is past the indirect level: the double-indirect node.  Both writes are sparse, so the
+    // volume only allocates a handful of blocks and a leaf of the node tree.
+    const LVL2: u64 = 12 << 20;
+    const LVL3: u64 = 200 << 30;
+    let (lvl2_payload, lvl3_payload) = (b"in the indirect level".as_slice(), b"in the double-indirect".as_slice());
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        let lvl2 = w.create_file(3, b"lvl2.bin", b"").expect("create lvl2");
+        w.write_at(lvl2, LVL2, lvl2_payload).expect("write at 12 MiB");
+        let lvl3 = w.create_file(3, b"lvl3.bin", b"").expect("create lvl3");
+        w.write_at(lvl3, LVL3, lvl3_payload).expect("write at 200 GiB");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    // (1) the tree our writer built: both indirect levels are populated, and the reader agrees
+    //     about every byte, holes included.
+    {
+        let fs = F2fs::mount(&dev).expect("mount");
+        let lvl2 = inode_at(&fs, "lvl2.bin");
+        assert_ne!(lvl2.i.i_nid[2], 0, "the write had to create an indirect node");
+        assert_eq!(lvl2.size(), LVL2 + lvl2_payload.len() as u64, "the size reaches the write");
+        let lvl3 = inode_at(&fs, "lvl3.bin");
+        assert_ne!(lvl3.i.i_nid[4], 0, "and a double-indirect node");
+        for (inode, off, want) in [(&lvl2, LVL2, lvl2_payload), (&lvl3, LVL3, lvl3_payload)] {
+            let mut buf = vec![0u8; want.len()];
+            fs.read(inode, off, &mut buf).expect("read the payload");
+            assert_eq!(buf, want, "the bytes written far out");
+            let mut hole = [0xFFu8; 64];
+            fs.read(inode, off - 4096, &mut hole).expect("read the hole");
+            assert_eq!(hole, [0u8; 64], "the hole before it reads as zeros");
+        }
+    }
+
+    // (2) `dump.f2fs` must agree about the volume the writes produced -- the same accounting
+    //     `fsck.f2fs` cross-checks below, read through a different tool.
+    if let Ok(out) = std::process::Command::new("dump.f2fs").args(["-d", "1"]).arg(&image).output() {
+        let dump = String::from_utf8_lossy(&out.stdout).into_owned();
+        let cp_at = dump.find("| Checkpoint").expect("dump has a Checkpoint section");
+        let dsb = parse_dump(&dump[..cp_at]);
+        let dck = parse_dump(&dump[cp_at..]);
+        let fs = F2fs::mount(&dev).expect("mount for the dump comparison");
+        let g = fs.geometry();
+        let c = fs.checkpoint();
+        assert_eq!(g.block_count, dsb["block_count"], "dump.f2fs block_count");
+        assert_eq!(u64::from(g.segment_count_main), dsb["segment_count_main"]);
+        assert_eq!(c.raw.valid_block_count, dck["valid_block_count"], "dump.f2fs valid_block_count");
+        assert_eq!(c.raw.user_block_count, dck["user_block_count"], "dump.f2fs user_block_count");
+        assert!(
+            dck["valid_block_count"] > 2,
+            "the sparse writes must have made blocks valid, dump says {}",
+            dck["valid_block_count"]
+        );
+    } else {
+        eprintln!("SKIP: dump.f2fs not installed");
+    }
+
+    // (3) the independent oracle.
+    if std::env::var("F2FSNT_KEEP_IMAGE").is_ok() {
+        eprintln!("KEEPING {image:?} for inspection");
+        return;
+    }
+    let Ok(out) = Command::new("fsck.f2fs").arg("-f").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs on a volume with a double-indirect file ---\n{text}");
+    assert!(!text.contains("[Not Ok"), "fsck.f2fs rejected the tree our writer built:\n{text}");
+    assert!(!text.to_ascii_lowercase().contains("fail"), "fsck.f2fs reported a failure:\n{text}");
+    assert!(
+        text.contains("valid_block_count matching with CP"),
+        "fsck.f2fs did not reach its CP cross-check:\n{text}"
+    );
+}
+
+/// **The shared-volume case.**  A file made by Linux that is past the 11.56 MiB boundary uses the
+/// indirect level, and the NT side used to be unable to shrink or delete it: `truncate` refused past
+/// 3.7 MiB and `free_inode` refused whenever `i_nid[1..]` was set, which is every file over 7.58 MiB.
+/// The fix is only meaningful if it works on an image **`f2fs-tools` made**, not just on ours -- this
+/// builds one with `mkfs.f2fs` + `sload.f2fs`, then shrinks and deletes through our writer and asks
+/// `fsck.f2fs` whether the result is still a valid F2FS volume.
+#[test]
+fn a_linux_made_file_past_the_write_boundary_can_be_truncated_and_deleted() {
+    let root = oracle_dir();
+    let img_dir = root.join("img");
+    std::fs::create_dir_all(&img_dir).expect("img dir");
+    let image = img_dir.join("f2fs-linux-large.img");
+    let tree = img_dir.join("linux-large-tree");
+    std::fs::create_dir_all(&tree).expect("tree dir");
+    const SIZE: usize = 12 << 20; // past 11.56 MiB: the direct nodes are not enough
+    let payload: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    std::fs::write(tree.join("big.bin"), &payload).expect("write the fixture");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(128 << 20).expect("size the image");
+    }
+    let mkfs = std::process::Command::new("mkfs.f2fs").args(["-f"]).arg(&image).output();
+    if mkfs.is_err() {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    }
+    assert!(mkfs.expect("mkfs").status.success(), "mkfs.f2fs failed");
+    let sload = std::process::Command::new("sload.f2fs")
+        .arg("-f")
+        .arg(&tree)
+        .arg(&image)
+        .output()
+        .expect("sload.f2fs");
+    assert!(sload.status.success(), "sload.f2fs failed: {:?}", String::from_utf8_lossy(&sload.stderr));
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    // (1) it really is a Linux-made tree that uses the indirect level.
+    let ino = {
+        let fs = F2fs::mount(&dev).expect("mount the Linux-made image");
+        let root = fs.inode(fs.root_ino()).expect("root inode");
+        let ino = fs.lookup(&root, b"big.bin", false).expect("lookup").expect("present");
+        let inode = fs.inode(ino).expect("inode");
+        assert_eq!(inode.size(), SIZE as u64, "the fixture size");
+        assert_ne!(inode.i.i_nid[2], 0, "sload had to use the indirect level");
+        ino
+    };
+    // (2) shrink it to nothing through our writer...
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        w.truncate(ino, 0).expect("truncate a Linux-made file past the boundary");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+    {
+        let fs = F2fs::mount(&dev).expect("mount after truncate");
+        assert_eq!(fs.inode(ino).expect("inode").size(), 0, "the size");
+    }
+    // (3) ...then delete it.
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        w.unlink(3, b"big.bin").expect("unlink a Linux-made file");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    let Ok(out) = std::process::Command::new("fsck.f2fs").arg("-f").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs after truncating and deleting a Linux-made file ---\n{text}");
+    assert!(!text.contains("[Not Ok"), "fsck.f2fs rejected the volume:\n{text}");
+    assert!(
+        text.contains("valid_block_count matching with CP") && !text.contains("[Fail"),
+        "fsck.f2fs reported a failure:\n{text}"
+    );
+}
+
 #[test]
 fn a_formatted_volume_is_accepted_by_fsck_f2fs() {
     let dir = oracle_dir().join("img");
