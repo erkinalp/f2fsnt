@@ -75,6 +75,14 @@ pub const IOSL_FIRST4_END: usize = 4;
 
 /// Measured: `iosl_params`.
 pub const IOSL_PARAMS: usize = 8;
+/// `Parameters.DeviceIoControl.OutputBufferLength`.
+pub const DEVICE_IO_OUTLEN: usize = 8;
+/// `Parameters.DeviceIoControl.InputBufferLength` -- pointer-aligned, so 16 and not 12.
+pub const DEVICE_IO_INLEN: usize = 16;
+/// `Parameters.DeviceIoControl.IoControlCode`.
+pub const DEVICE_IO_CODE: usize = 24;
+/// `Parameters.DeviceIoControl.Type3InputBuffer`.
+pub const DEVICE_IO_TYPE3: usize = 32;
 
 /// Measured: `iosl_size`.
 pub const IOSL_SIZE: usize = 72;

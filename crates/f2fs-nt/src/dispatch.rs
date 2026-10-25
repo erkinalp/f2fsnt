@@ -16,6 +16,7 @@ use core::ffi::c_void;
 use alloc::string::String;
 
 use crate::classes;
+use crate::fsctl;
 use crate::context::{FileContext, VolumeContext};
 use crate::ffi::{self, DriverObject, IrpHandler, UnicodeString, NTSTATUS};
 use crate::irp::{self, Irp, IoStackLocation};
@@ -874,6 +875,57 @@ unsafe extern "system" fn file_system_control(device: Pvoid, irp_ptr: Pvoid) -> 
     }
 }
 
+/// Serves `IRP_MJ_DEVICE_CONTROL`: the file-system control codes a real caller sends.
+///
+/// Three answers, and the split between the last two is the point:
+///
+/// * `FSCTL_IS_VOLUME_DIRTY` reports what the **last checkpoint** said, read from the volume rather
+///   than assumed from "we are mounted, so we are dirty".  This driver writes a clean checkpoint on
+///   every commit, so its on-disk state really is the truth a boot-time check would reach.
+/// * `FSCTL_MARK_VOLUME_DIRTY` succeeds without writing: the next commit's checkpoint is the durable
+///   statement, and this driver never writes an "unmounted" flag it does not mean.
+/// * A recognised code it does not perform answers `STATUS_NOT_SUPPORTED`, while an unrecognised one
+///   answers `STATUS_INVALID_DEVICE_REQUEST` -- the same distinction NT makes, and the reason
+///   `FSCTL_MOVE_FILE` is named rather than falling into the default.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn device_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let code = stack.io_control_code();
+    match fsctl::classify(code) {
+        fsctl::Answer::IsVolumeDirty => {
+            let Some(volume) = (unsafe { volume_context_of(device) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            let Some(mount) = volume.mount.as_ref() else {
+                // Attached but not mounted: there is no checkpoint to speak for.
+                return unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) };
+            };
+            let dev = crate::perform::Mount::device_of(mount);
+            // A checkpoint that cannot be read is certainly not a clean one.
+            let dirty = match f2fs_core::Superblock::read(dev)
+                .and_then(|sb| f2fs_core::Checkpoint::read(dev, &sb))
+            {
+                Ok(ck) => !ck.is_umount(),
+                Err(_) => true,
+            };
+            let flags = if dirty { fsctl::VOLUME_IS_DIRTY } else { 0 };
+            irp::finish(irp, ffi::STATUS_SUCCESS, flags as usize);
+            ffi::STATUS_SUCCESS
+        }
+        fsctl::Answer::MarkVolumeDirty => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            ffi::STATUS_SUCCESS
+        }
+        fsctl::Answer::Recognised => unsafe { fail(irp, ffi::STATUS_NOT_SUPPORTED) },
+        fsctl::Answer::Unknown => unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) },
+    }
+}
+
 /// Serves `IRP_MN_MOUNT_VOLUME` under `IRP_MJ_FILE_SYSTEM_CONTROL`.
 ///
 /// The I/O manager hands over the disk device and the VPB it has already created for the offer, and
@@ -895,7 +947,7 @@ const MAXIMUM_NAME_BYTES: usize = 4096;
 
 /// The handlers that exist, by major.  `DriverEntry` installs [`through_big_stack`] for every major
 /// and this table is what it consults.
-static IMPLEMENTED: [(u8, IrpHandler); 13] = [
+static IMPLEMENTED: [(u8, IrpHandler); 14] = [
     (majors::IRP_MJ_CREATE, create),
     (majors::IRP_MJ_CLOSE, close),
     (majors::IRP_MJ_READ, read),
@@ -906,6 +958,7 @@ static IMPLEMENTED: [(u8, IrpHandler); 13] = [
     (majors::IRP_MJ_QUERY_INFORMATION, query_information),
     (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
     (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
+    (majors::IRP_MJ_DEVICE_CONTROL, device_control),
     (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
     (majors::IRP_MJ_QUERY_SECURITY, query_security),
     (majors::IRP_MJ_SET_SECURITY, set_security),

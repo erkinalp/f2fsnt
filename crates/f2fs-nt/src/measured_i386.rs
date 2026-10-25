@@ -75,6 +75,14 @@ pub const IOSL_FIRST4_END: usize = 4;
 
 /// Measured: `iosl_params`.
 pub const IOSL_PARAMS: usize = 4;
+/// `Parameters.DeviceIoControl.OutputBufferLength`.
+pub const DEVICE_IO_OUTLEN: usize = 4;
+/// `Parameters.DeviceIoControl.InputBufferLength` -- no pointer alignment on i386.
+pub const DEVICE_IO_INLEN: usize = 8;
+/// `Parameters.DeviceIoControl.IoControlCode`.
+pub const DEVICE_IO_CODE: usize = 12;
+/// `Parameters.DeviceIoControl.Type3InputBuffer`.
+pub const DEVICE_IO_TYPE3: usize = 16;
 
 /// Measured: `iosl_size`.
 pub const IOSL_SIZE: usize = 36;

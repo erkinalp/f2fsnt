@@ -14,7 +14,8 @@ pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 /// The majors `dispatch.rs` installs handlers for.  This is the code's side of the
 /// correspondence that `nothing_claims_to_be_implemented_that_is_not` checks against the table's
 /// documented states, so neither can drift ahead of the other.
-pub const INSTALLED_MAJORS: [u8; 13] = [
+pub const INSTALLED_MAJORS: [u8; 14] = [
+    IRP_MJ_DEVICE_CONTROL,
     IRP_MJ_CREATE,
     IRP_MJ_CLOSE,
     IRP_MJ_READ,
@@ -48,6 +49,10 @@ pub const IRP_MJ_CLOSE: u8 = 0x02;
 pub const IRP_MJ_READ: u8 = 0x03;
 /// `IRP_MJ_DIRECTORY_CONTROL`: where a directory is listed.
 pub const IRP_MJ_DIRECTORY_CONTROL: u8 = 0x0c;
+
+/// `IRP_MJ_DEVICE_CONTROL`: where `FSCTL_*` requests arrive.  Confusingly adjacent to
+/// `IRP_MJ_FILE_SYSTEM_CONTROL`, which carries the volume (`IRP_MN_*`) minor functions instead.
+pub const IRP_MJ_DEVICE_CONTROL: u8 = 0x0e;
 /// `IRP_MJ_FILE_SYSTEM_CONTROL`: where a volume is claimed and verified.
 pub const IRP_MJ_FILE_SYSTEM_CONTROL: u8 = 0x0d;
 /// `IRP_MJ_CREATE`: the major `dispatch` installs `create` for.
@@ -116,8 +121,8 @@ pub const MAJORS: &[Major] = &[
         why: "answers from the tested record builder, buffer protocol and wildcard match, with the scan position kept on the handle -- without which a caller's enumeration restarts and never ends.  IRP_MN_NOTIFY_CHANGE_DIRECTORY is refused" },
     Major { code: 0x0d, name: "IRP_MJ_FILE_SYSTEM_CONTROL", state: Dispatch::Delegating,
         why: "IRP_MN_MOUNT_VOLUME creates the volume device, fills its extension and links the VPB; IRP_MN_VERIFY_VOLUME compares the superblock UUID.  Every other minor function is refused" },
-    Major { code: 0x0e, name: "IRP_MJ_DEVICE_CONTROL", state: Dispatch::Scaffold,
-        why: "FSCTL entry point for f2fsctl.exe" },
+    Major { code: 0x0e, name: "IRP_MJ_DEVICE_CONTROL", state: Dispatch::Delegating,
+        why: "answers FSCTL_IS_VOLUME_DIRTY from the last checkpoint and accepts FSCTL_MARK_VOLUME_DIRTY; refuses a recognised code it does not perform with STATUS_NOT_SUPPORTED (FSCTL_MOVE_FILE is declined because a move on a log-structured volume is a rewrite) and an unknown one with STATUS_INVALID_DEVICE_REQUEST" },
     Major { code: 0x10, name: "IRP_MJ_SHUTDOWN", state: Dispatch::Scaffold,
         why: "flush and checkpoint so the volume is cleanly unmounted" },
     Major { code: 0x11, name: "IRP_MJ_LOCK_CONTROL", state: Dispatch::Scaffold,
@@ -236,14 +241,17 @@ mod tests {
     }
     /// The table's states, pinned to what `dispatch.rs` actually installs.
     ///
-    /// This is the honesty mechanism doing its job: the two majors whose handlers exist are
-    /// `Delegating`, nothing is `Implemented` because no request can yet succeed -- every handler
-    /// needs the context `IRP_MJ_CREATE` would set -- and the volume major, previously recorded as
-    /// `Delegated` to the I/O manager, is now one of the two.
+    /// This is the honesty mechanism doing its job: the two majors that answer by *dispatching on a
+    /// sub-code* are `Delegating` -- file-system control by `IRP_MN_*`, device control by FSCTL code
+    /// -- and the twelve whose handlers answer a request directly are `Implemented`.
     #[test]
     fn the_states_match_what_the_driver_installs() {
         let count = |state: Dispatch| MAJORS.iter().filter(|m| m.state == state).count();
-        assert_eq!(count(Dispatch::Delegating), 1, "file-system control");
+        assert_eq!(
+            count(Dispatch::Delegating),
+            2,
+            "file-system control (the volume minor functions) and device control (the FSCTLs)"
+        );
         assert_eq!(
             count(Dispatch::Implemented),
             12,

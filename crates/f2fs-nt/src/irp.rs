@@ -202,6 +202,27 @@ impl IoStackLocation {
         self.u32_at(crate::measured::QV_LENGTH)
     }
 
+    /// `Parameters.DeviceIoControl.IoControlCode`, the control code of a device request.
+    ///
+    /// Measured rather than assumed: on x86-64 these three `ULONG`s are pointer-aligned inside
+    /// `Parameters`, so the code sits at 24 and not at the 8 + 8 a packed layout would suggest.
+    #[must_use]
+    pub fn io_control_code(&self) -> u32 {
+        self.u32_at(crate::measured::DEVICE_IO_CODE)
+    }
+
+    /// `Parameters.DeviceIoControl.OutputBufferLength`, in bytes.
+    #[must_use]
+    pub fn device_io_output_length(&self) -> u32 {
+        self.u32_at(crate::measured::DEVICE_IO_OUTLEN)
+    }
+
+    /// `Parameters.DeviceIoControl.InputBufferLength`, in bytes.
+    #[must_use]
+    pub fn device_io_input_length(&self) -> u32 {
+        self.u32_at(crate::measured::DEVICE_IO_INLEN)
+    }
+
     /// `Parameters.QueryVolume.FsInformationClass`.
     #[must_use]
     pub fn query_volume_class(&self) -> u32 {
