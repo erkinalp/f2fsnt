@@ -63,6 +63,17 @@ if ! build_out=$(cargo build -j "$JOBS" -p f2fs-cli 2>&1); then
 fi
 
 host_out=$(cargo test -j "$JOBS" -p f2fs-host 2>&1)
+# The relocation model: the copy loop must never be overwritten while it runs.  It is a model of the asm,
+# not the asm itself, but it is the part that is hard to get right (direction choice and overlap), it has a
+# negative control that fails when the property breaks, and it runs in milliseconds.
+if ! reloc_out=$(python3 contrib/freeldr-f2fs/reloc-model/model.py 2>&1); then
+    echo "GATE FAIL: the relocation model reports a broken property"
+    printf '%s\n' "$reloc_out" | tail -12
+    fail=1
+else
+    echo "RELOC MODEL: $reloc_out"
+fi
+
 # contrib/: the boot-stage reader is C, so cargo never sees it.  Compile it and cross-check its reading of
 # a real image against the CLI, or it rots without anyone noticing -- the same failure as a stale CLI
 # binary, one directory over.
