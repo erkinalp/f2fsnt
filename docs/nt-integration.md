@@ -1097,3 +1097,28 @@ printing the IRQL from a point the kernel itself has already validated.
 
 What *is* settled: the mount handler runs, returns, and the crash is in the block-I/O path the create
 path drives, not in mount setup.
+
+### The mount works. The create does not.
+
+A trace of every block request settled what the assertion was and where it was not:
+
+```
+f2fs.sys: entry major=13 irql=0          # FILE_SYSTEM_CONTROL: the mount
+f2fs.sys: issue major=3 irql=0   x19     # nineteen block reads, all at PASSIVE
+f2fs.sys: entry major=0  irql=0          # CREATE: the `dir` on the new volume
+*** Assertion failed: KeGetCurrentIrql() <= APC_LEVEL
+```
+
+**Nineteen block reads, all at `PASSIVE_LEVEL`, and then the mount handler returns and ReactOS goes on to
+create.** That is the mount working: the driver read the superblock, the checkpoint and the SIT off the
+volume, built the volume device, set the VPB, and the I/O manager accepted it.  The assertion is no
+longer in the mount at all.
+
+It is in the **create**, and it happens *before that path issues any block I/O* -- there is no `issue`
+line after `entry major=0`, so the failure is upstream of the first read.  That is a much narrower
+question than the one the round started with, and it is the next thing to chase; the create handler's
+first steps (unpack, options, the `FILE_OBJECT`'s name) are all it can be.
+
+So the IRQL question is partly answered and partly retired: the mount path -- the one that does MDL I/O --
+runs entirely at PASSIVE and never trips the assertion.  Whatever raises the IRQL is downstream of the
+create entry and is not the block-device path.
