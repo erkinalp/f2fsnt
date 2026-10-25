@@ -139,6 +139,21 @@ fn copy_file(
     path: &Path,
     copied: &mut Copied,
 ) -> core::result::Result<(), PopulateError> {
+    // **Small files are created with their content**, so they land in the inode's inline-data area rather
+    // than occupying a block.  That is not an optimisation here, it is a correctness-of-coverage one: the
+    // boot-stage reader has an inline-data path, and an installer that never produces an inline file means
+    // nothing ever exercises it.  3500 bytes is comfortably inside f2fs's inline capacity; the exact
+    // figure depends on the volume's geometry, which the writer knows and this does not.
+    const INLINE_CAP: u64 = 3500;
+    let size = fs::metadata(path)?.len();
+    if size > 0 && size <= INLINE_CAP {
+        let content = fs::read(path)?;
+        writer.create_file(parent, name, &content)?;
+        copied.files += 1;
+        copied.bytes += content.len() as u64;
+        return Ok(());
+    }
+
     let ino = writer.create_file(parent, name, &[])?;
     copied.files += 1;
     let mut file = fs::File::open(path)?;
@@ -208,6 +223,15 @@ mod tests {
 
         let hello = volume.lookup(&root, b"hello.txt", false).expect("lookup").expect("hello");
         let hello_inode = volume.inode(hello).expect("inode");
+        // The inline-data path the boot reader has must be reachable from a plain install.
+        assert!(
+            hello_inode.i.i_inline & f2fs_core::layout::INLINE_DATA != 0,
+            "a 26-byte file should be stored inline, not in a block"
+        );
+        assert!(
+            bin_inode.i.i_inline & f2fs_core::layout::INLINE_DATA == 0,
+            "a 13 MiB file must not be inline"
+        );
         let mut text = vec![0u8; hello_inode.size() as usize];
         volume.read(&hello_inode, 0, &mut text).expect("read");
         assert_eq!(text, b"hello from the installer\n");

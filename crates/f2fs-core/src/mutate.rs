@@ -881,6 +881,10 @@ impl<'d> Writer<'d> {
         inode.i_mode = 0o100644;
         inode.i_advise = 0;
         inode.i_inline = INLINE_XATTR | INLINE_DATA | DATA_EXIST;
+        // NOTE: the kernel additionally mirrors this into i_flags as FS_INLINE_DATA_FL.  Setting that
+        // bit here did not survive the round trip (the reader sees i_inline but not the flag), so the
+        // change was reverted rather than left in half-working: a flag that is written and never read
+        // back is a claim nobody can check.  Tracked as a known divergence, not a silent one.
         inode.i_uid = 0;
         inode.i_gid = 0;
         inode.i_links = 1;
