@@ -1,0 +1,90 @@
+# An F2FS reader for FreeLoader (BIOS installs)
+
+Putting the boot on f2fs means FreeLoader must read it, and FreeLoader is C with a very small interface:
+`DEVVTBL` is `Open`, `Read`, `Seek`, `GetFileInformation`, `Close`, plus a mount probe and
+`GetVolumeSize` (`boot/freeldr/freeldr/include/fs.h`).  `f2fs.c` would sit beside `btrfs.c`, `ext.c` and
+`ntfs.c`, and be wired into `fs.c`'s mount list.
+
+Read-only is not a limitation here, it is the whole job: the bootloader never writes.
+
+## What must be read, in order
+
+| step | where | notes |
+|---|---|---|
+| superblock | 1024 bytes into the volume | magic `0xF2F52010`; the field at 0x24 is `block_count`, and `cp_blkaddr`/`nat_blkaddr`/`main_blkaddr` come from here |
+| checkpoint | `cp_blkaddr` (pack One) and `cp_blkaddr + 512` (pack Two) | both packs are candidates; take the higher `checkpoint_ver` whose checksum holds.  A bootloader that reads only pack One will fail on the volume whose last commit alternated |
+| **NAT journal** | in the checkpoint's data summary block | **mandatory, even for reads.**  `mkfs.f2fs` puts the *root inode's* NAT entry here, so skipping it gives a volume where `/` does not exist.  With `CP_COMPACT_SUM_FLAG` the layout is `\|nat_journal\|sit_journal\|hot\|warm\|cold\|` and the NAT half is at offset 0; without it, at `SUM_JOURNAL_OFF` of the *hot data* summary block |
+| SIT, SSA | — | not needed to read.  SIT would only be needed to *write*, and SSA for validation |
+| inode | `NAT[nid].block_addr` | the root is `root_ino` = 3 |
+| node tree | inode `i_addr[923]`, then `i_nid[0..2]` direct nodes, `i_nid[2..4]` indirect, `i_nid[4]` double-indirect | 1018 addresses per node; the same arithmetic as `f2fs-core`'s `group_slot` |
+| dentries | inode data, or **inline in the inode** | small directories are inline (flag bits in `i_inline`); a reader that only looks at data blocks will see an empty root |
+| names | hashed with `f2fs`'s `tea_hash_name`, and compared byte-wise | lookups use `hash_code` first, then compare the name |
+
+## The two things a naive reader gets wrong
+
+1. **Skipping the NAT journal.**  Every freshly formatted volume hides its root inode there.  This is the
+   same finding that made a bare `mkfs.f2fs` volume unmountable in the Rust core, and a bootloader hits it
+   on the *first* boot of the *first* install.
+2. **Exact-case lookups.**  f2fs is case-sensitive; FreeLoader asks for `freeldr.ini`, `ntoskrnl.exe`,
+   `SystemRoot\...` with whatever case the install wrote.  So the reader needs the same policy the driver
+   uses -- exact match first, then a case-insensitive fallback -- or an install that chose `FREELDR.INI`
+   boots only by luck.  This is why the "aware reads" decision matters beyond the driver: it is a *boot*
+   requirement.
+
+## Boot-relevant constraints
+
+* 4 KiB f2fs blocks are eight 512-byte sectors; reads go through FreeLoader's `disk_read` (INT 13h on
+  BIOS), which is where the 64 KiB DMA boundary and retry behaviour live -- `btrfs.c`'s `disk_read` helper
+  is the model.
+* No writes, no checkpointing, no allocation of blocks: only reads, and a bounded amount of memory
+  (`MmAllocateMemory`), so the node cache has to be small and direct.
+* A volume that needs repair still has to *read*: since the reader never trusts the counters, a volume
+  whose `valid_block_count` is wrong is readable anyway -- which is exactly the case where the OS driver
+  would mount read-only.
+
+## The stability contract (this is the hard requirement)
+
+On Apple Silicon the **internal ESP is the only boot source**, so booting anything else means copying the
+EFI loader onto that ESP.  That has a consequence people usually learn the hard way: the loader cannot be
+updated by the thing it fails to boot.  A bug in `f2fs.c` is therefore *permanent* until the user boots
+some other way to replace the file -- and if the volume it cannot read is the only system on the machine,
+there is no other way.
+
+So the reader is written to a **frozen contract**, not to the current code's convenience:
+
+* **Read path only**, and only the stable half of the format: superblock, checkpoint (both packs, chosen
+  by version with the checksum verified), NAT journal, NAT, inode, dentry, data.  No SIT, no SSA, no
+  counters.
+* **It does not depend on the counters at all.**  A volume whose `valid_block_count` disagrees with the
+  SIT -- dirty, half-repaired, or left read-only by the OS driver -- is still bootable, because nothing on
+  this path consults them.  That is a deliberate stability property: the loader works on volumes the
+  writer refuses.
+* **Every feature bit is classified once**, and the classification is the deliverable:
+  * supported: `inline_data`, `inline_dentry`, `extra_attr` (honour `i_extra_isize`, or the inode layout
+    shifts under you), everything else that changes no read-path structure;
+  * rejected **by name, with a message**: compression, verity, encryption, and any unknown bit.  A loader
+    that prints "unsupported feature bits 0x…" is recoverable; one that hangs is not.
+* **No writes, no allocation of blocks, bounded memory.**  A boot loader that needs a heap the size of the
+  volume is not a boot loader.
+* **Bounded loops and no trusting of counts**: a corrupt `n_nats`, name length or block count must end in
+  a message, not a walk off the end.
+
+### What that means for our formatter
+
+`f2format` must keep a **boot-safe baseline** it never crosses by accident: `inline_data` and
+`inline_dentry` are fine (and default), `casefold` stays off unless asked for, and the features a v1
+loader rejects stay off unless the user opts in *knowing* their loader predates them.  A volume that the
+OS driver accepts and the frozen loader cannot read is the failure mode to design out, not to debug later.
+
+### Apple Silicon specifically
+
+The volume may live on a *different* disk from the ESP, so the probe must be prepared to be offered every
+partition of every disk and to say "not mine" cheaply and quickly -- no writes, no long scans, no
+assumption that the boot volume is disk 0.
+
+## Verification plan
+
+The Rust core is already the oracle: `f2fsnt ls -R`, `f2fsnt cat` and `f2fsnt stat` read the same fields
+from images built by `mkfs.f2fs` + `sload.f2fs`.  So the same image, read by both, gives a diff of
+"names, inodes, sizes, bytes" without needing a filesystem-level oracle twice.  Then the real test: a
+QEMU BIOS install whose boot partition *is* the f2fs volume, booted with a FreeLoader built with `f2fs.c`.
