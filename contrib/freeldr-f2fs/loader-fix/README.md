@@ -5,8 +5,12 @@ Status: **fixed, verified end to end.** Journey
 `E2E:F2FS:PAYLOAD:CHECKSUM:OK` marker; journeys 09, 01 and 02 stay green.
 
 * patch: [`loader-fix.patch`](loader-fix.patch) (2 files, +100/−17)
-* evidence: [`evidence/`](evidence) (before/after serial logs, run output)
-* helper: [`run-10-unparked.sh`](run-10-unparked.sh) — see "The harness parking" below
+* evidence: [`evidence/`](evidence) (before/after serial logs, run output, control run)
+* helper: [`run-10-unparked.sh`](run-10-unparked.sh) — historical, see "The harness parking" below
+
+Journey 10 is unparked as of `f1bb0b3`, so the documented command runs and passes directly
+(§6); `scripts/e2e/f2fs-boot.sh all` reports `passed: 01 02 09 10`, `pending: 11 12 13 14 15`,
+`failed: none`.
 
 ---
 
@@ -125,8 +129,8 @@ cd /var/tmp/libernt-src/output-GCC-i386-debug && ninja freeldr rosload
 
 ## 6. Boot
 
-`run 10-f2fs-happy-big-payload` (the documented command, once the journey is unparked —
-see §9):
+`run 10-f2fs-happy-big-payload`, the documented command (journey 10 is unparked as of
+`f1bb0b3`, see §9):
 
 ```sh
 cd /home/erkinalp/f2fsnt
@@ -134,16 +138,7 @@ scripts/e2e/f2fs-boot.sh run 10-f2fs-happy-big-payload \
     --boot-files /var/tmp/libernt-src/output-GCC-i386-debug/boot/freeldr/freeldr
 ```
 
-For the reason in §9 that command currently exits 77 before booting, so the runs below used
-the wrapper, which loads the shipped harness unchanged and only clears the parking marker:
-
-```sh
-contrib/freeldr-f2fs/loader-fix/run-10-unparked.sh \
-    --boot-files /var/tmp/libernt-src/output-GCC-i386-debug/boot/freeldr/freeldr \
-    10-f2fs-happy-big-payload
-```
-
-Output ([`evidence/after-fix-journey10.out`](evidence/after-fix-journey10.out)):
+Output ([`evidence/after-fix-journey10-documented.out`](evidence/after-fix-journey10-documented.out)):
 
 ```
 [e2e] step 1/4 build fixture (10-f2fs-happy-big-payload)
@@ -209,6 +204,14 @@ which is the generator's own expected value for that payload.
 [e2e] PASS 02-harness-detects-a-dead-payload (Harness detects a payload that never runs)         rc=0
 ```
 
+and the whole suite ([`evidence/all-summary.out`](evidence/all-summary.out)):
+
+```
+[e2e] passed : 01-fat-payload-probe 02-harness-detects-a-dead-payload 09-f2fs-whole-file-payload 10-f2fs-happy-big-payload
+[e2e] pending: 11-f2fs-mixed-case-config 12-f2fs-unsupported-feature 13-f2fs-bare-mkfs 14-f2fs-crashed-volume 15-f2fs-subdir-inline-data
+[e2e] failed : none
+```
+
 Journey 09 matters beyond "still green": its 768 KiB kernel is *also* staged at 0x245000
 and relocated down to 0x100000, i.e. it now exercises the stub path with a small image
 (and still checksums `sum=0x49e68000`).
@@ -221,20 +224,36 @@ by low memory; `LOAD_HIGH` has been universal since 2.6), the file already carri
 above the source is *inside* the destination. It is out of scope here and is called out
 rather than silently left.
 
-## 9. The harness parking (owned by another workstream)
+## 9. The harness parking (now removed, by the harness owner)
 
-`scripts/e2e/journeys/10-f2fs-happy-big-payload.sh` still sets
+While this bug was open, journey 10 carried a `JOURNEY_PENDING_REASON`, and `cmd_run`
+therefore printed `[e2e] PENDING …` and returned 77 **without building or booting** (measured:
+the documented command exited 77 in 13 ms). That file belongs to the harness workstream, so
+this patch never touched it; the evidence for this fix was produced with
+`run-10-unparked.sh`, which loads the shipped harness byte-for-byte and only clears the
+parking marker in memory.
 
-```sh
-JOURNEY_PENDING_REASON="blocked on the loader, not f2fs: the relocation to 0x100000 overwrites rosload.exe at 0x200000 ..."
+The harness owner removed the parking in `f1bb0b3` and verified the documented command
+independently (same checksum, `0x9da60000`, recomputed from the byte stream on that side).
+`run-10-unparked.sh` is kept only as a record of how the evidence was gathered and is no
+longer needed; it can be deleted at any time.
+
+## 9b. Control: the extra page alone is not the fix
+
+To show that the relocator — and not the allocator, the extra page, or luck — is what makes
+this pass, `reloc_down` was reverted to the pristine `rep movsd`-in-place loop while keeping
+the `LinuxKernelSize + PAGE_SIZE` allocation, rebuilt, and run against the same journey:
+
+```
+[e2e] FAIL 10-f2fs-happy-big-payload ...
+[e2e]   missing  : /E2E:F2FS:PAYLOAD:ALIVE/ /E2E:F2FS:PAYLOAD:CHECKSUM:OK/
 ```
 
-so `cmd_run` prints `[e2e] PENDING …` and returns 77 **without building or booting**
-(measured: the documented command above exits 77 in 13 ms). Deleting those lines — the
-parking comment block in the header and the `JOURNEY_PENDING_REASON=` assignment — is what
-makes the documented command run and pass; that file belongs to the harness workstream, so
-this patch does not touch it. `run-10-unparked.sh` exists only to produce the evidence
-without that edit; it is not part of the fix and can be deleted with the parking.
+The serial log again ends with the 104 reads and no payload output — the same failure as
+before the fix. Restoring the stub and rebuilding (byte-identical to `loader-fix.patch`)
+turns it green again. So the load-bearing change is the copy no longer executing inside the
+range it rewrites; reserving memory, allocating more, or moving the staging copy cannot
+substitute for it.
 
 ## 10. Real fix, or a workaround for this tree's allocator?
 

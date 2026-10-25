@@ -1,0 +1,9 @@
+### control: LinuxKernelSize + PAGE_SIZE kept, reloc_down reverted to the in-place rep movsd (stub removed), rebuilt
+### scripts/e2e/f2fs-boot.sh run 10-f2fs-happy-big-payload (via run-10-unparked.sh; journey was still parked when this was taken)
+[e2e]   | (/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc40600
+[e2e]   | (/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc60600
+[e2e]   | (/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xc80600
+[e2e]   | (/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xca0600
+[e2e]   | (/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xcc0600
+[e2e]   | (/boot/freeldr/freeldr/lib/fs/f2fs.c:346) trace: F2FS: read 131072 bytes at 0xce0600
+### (the serial log ends with the 104 reads and no payload output: same failure as before the fix)
