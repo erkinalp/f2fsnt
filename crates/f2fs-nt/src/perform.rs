@@ -420,12 +420,18 @@ pub fn read(
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
+    trace_num("read: ino", ino);
+    trace_num("read: length", u32::try_from(buffer.len()).unwrap_or(u32::MAX));
     let fs = mount.open()?;
+    trace("read: mounted");
     let inode = fs.inode(ino).map_err(map_error)?;
+    trace("read: inode");
     if inode.is_dir() {
         return Err(status::STATUS_INVALID_DEVICE_REQUEST);
     }
-    fs.read(&inode, offset, buffer).map_err(map_error)
+    let result = fs.read(&inode, offset, buffer).map_err(map_error);
+    trace("read: done");
+    result
 }
 
 /// Writes into a file at the byte offset a request carries.

@@ -34,8 +34,10 @@ lands with it green.
   complete with `STATUS_SUCCESS`, but no test reads a file's contents through the driver and compares them
   with the image.  Until that exists, "read+write path" is a claim about the core, not about NT.
   Measured since: `type D:\hello.txt` -- a 17-byte file the host reads as `hello from linux` -- **hangs**
-  rather than printing, so opening a file by name, or the read that follows it, does not complete.  Directory
-  enumeration and root open both work, so this is specifically the file path.
+  rather than printing, and the traces narrow it to the seam: the create **succeeds** with the right inode
+  (`create completing ino=5 action=1`, and `hello.txt` *is* inode 5 in that image) and then **no read IRP
+  arrives at all** -- there is no `entry major=3`.  So opening a file works and the read is never issued,
+  which points at the completion of that create rather than at the filesystem.
 * **`uf2fs.dll` does not exist.**  The objective allows "WinFsp **and/or** NT kernel driver", and the kernel
   driver is the one that exists; the WinFsp SDK is not on this machine.
 * **VSS shadow copies, the property page, the libparted plugin, `FormatEx`/`ChkdskEx`** are all unstarted.
