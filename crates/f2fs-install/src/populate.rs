@@ -229,6 +229,10 @@ mod tests {
             "a 26-byte file should be stored inline, not in a block"
         );
         assert!(
+            hello_inode.i.i_flags & f2fs_core::layout::F2FS_INLINE_DATA_FL != 0,
+            "and the inline flag must be mirrored into i_flags, as the kernel does"
+        );
+        assert!(
             bin_inode.i.i_inline & f2fs_core::layout::INLINE_DATA == 0,
             "a 13 MiB file must not be inline"
         );

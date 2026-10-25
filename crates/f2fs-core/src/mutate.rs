@@ -881,10 +881,6 @@ impl<'d> Writer<'d> {
         inode.i_mode = 0o100644;
         inode.i_advise = 0;
         inode.i_inline = INLINE_XATTR | INLINE_DATA | DATA_EXIST;
-        // NOTE: the kernel additionally mirrors this into i_flags as FS_INLINE_DATA_FL.  Setting that
-        // bit here did not survive the round trip (the reader sees i_inline but not the flag), so the
-        // change was reverted rather than left in half-working: a flag that is written and never read
-        // back is a claim nobody can check.  Tracked as a known divergence, not a silent one.
         inode.i_uid = 0;
         inode.i_gid = 0;
         inode.i_links = 1;
@@ -897,7 +893,11 @@ impl<'d> Writer<'d> {
         inode.i_mtime = CREATE_TIMESTAMP;
         inode.i_current_depth = 0;
         inode.i_xattr_nid = 0;
-        inode.i_flags = 0;
+        // The kernel mirrors "content is inline" into i_flags as FS_INLINE_DATA_FL, and tools read it
+        // from there.  This assignment used to be a bare `0`, placed below the `i_inline` set, so a flag
+        // written before it was silently overwritten -- which is why the mirror looked like it "did not
+        // survive the round trip" when it was never stored at all.
+        inode.i_flags = crate::layout::F2FS_INLINE_DATA_FL;
         inode.i_pino = parent_ino;
         inode.i_namelen = name.len() as u32;
         inode.i_name[..name.len()].copy_from_slice(name);
@@ -1597,6 +1597,7 @@ impl<'d> Writer<'d> {
             let len = content.len();
             content.copy_from_slice(&inode.node.bytes[base..base + len]);
             inode.i.i_inline &= !(crate::layout::INLINE_DATA | crate::layout::DATA_EXIST);
+            inode.i.i_flags &= !crate::layout::F2FS_INLINE_DATA_FL;
             inode.i.i_addr.fill(0);
             // (the array is the inode's own, so its length cannot drift from the layout)
             let direct = InodeLayout::new(&inode.i, self.geo.feature)?.addrs_per_inode() as u64;
