@@ -631,8 +631,17 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         return ffi::STATUS_INVALID_PARAMETER;
     };
     let class = stack.query_directory_class();
+    note("dirctl: entered");
     if !classes::serves_directory(class) {
         return unsafe { fail(irp, classes::unserved_class()) };
+    }
+    note("dirctl: class ok");
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: dirctl length={}\n", stack.query_directory_length());
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
     }
     let length = stack.query_directory_length() as usize;
     // The handle's context: which inode, whether it is a directory, and where the scan is.
@@ -640,14 +649,29 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     let Some(context) = (unsafe { FileContext::from_fs_context_mut(raw_context) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    note("dirctl: context ok");
     if !context.is_directory {
         return unsafe { fail(irp, ffi::STATUS_NOT_A_DIRECTORY) };
     }
     let Some(volume) = (unsafe { volume_context_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    note("dirctl: volume ok");
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(
+            line,
+            "f2fs.sys: dirctl user={:p} system={:p}\n",
+            irp.user_buffer(),
+            irp.system_buffer()
+        );
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    note("dirctl: buffered");
     };
     // The caller's pattern, if this is the first query rather than a continuation.
     let pattern_pointer = stack.query_directory_pattern();
@@ -731,6 +755,15 @@ static IMPLEMENTED: [(u8, IrpHandler); 11] = [
     (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
     (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
 ];
+
+/// Prints one line to the kernel debugger, for placing a stall.
+fn note(text: &str) {
+    use core::fmt::Write;
+    let mut line = crate::allocator::PanicBuffer::new();
+    let _ = write!(line, "f2fs.sys: {text}\n");
+    // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
+    unsafe { ffi::DbgPrint(line.as_c_str()) };
+}
 
 /// Prints a handler's completion, pairing with [`trace_entry`].
 fn trace_exit(major: u8, status: i32) {

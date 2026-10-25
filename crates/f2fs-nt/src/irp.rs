@@ -276,7 +276,8 @@ impl Irp {
     /// `IoStatus.Status`, which a handler completes with.
     #[must_use]
     pub fn status(&self) -> i32 {
-        self.u32_at(48) as i32
+        // Measured, like the setter: 24 on i386, 48 on x86-64.
+        self.u32_at(crate::measured::IRP_IOSTATUS) as i32
     }
 
     /// Sets `IoStatus.Status`.

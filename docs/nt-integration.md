@@ -1315,3 +1315,29 @@ a later and far more ordinary place to be.
 code was written on and is wrong on the target.  The lesson from the two together: in `irp.rs`, every
 offset and every width must come from `measured::*` and `size_of`, and a scan for numeric literals in
 accessors would catch both.
+
+### The last literal offset, and where the directory query now stops
+
+A sweep of `irp.rs` for numeric literals still in *production* accessors found one more: `status()`, the
+getter, still read at the x86-64 `48`.  It uses `IRP_IOSTATUS` now.  With the setter, the getter and the
+two `Information` accessors all measured, there are no literal offsets left outside the tests.
+
+The directory query is traced stage by stage now, and the run says:
+
+```
+f2fs.sys: dirctl: entered
+f2fs.sys: dirctl: class ok
+f2fs.sys: dirctl length=16384
+f2fs.sys: dirctl: context ok
+f2fs.sys: dirctl: volume ok
+f2fs.sys: dirctl user=0x223698 system=0xb1a39000
+                                      # ... and nothing further
+```
+
+So the request is well formed at every check: the class is served, the length is a page-aligned 16 KiB, the
+handle has a directory context, the volume is there, and **both** buffers are present -- the caller's and
+the system-mapped one.  What is left is the listing itself: `read_directory` walking the root's dentries,
+which is the first thing in this whole bring-up that exercises the filesystem's own read path from a
+request rather than from the mount.
+
+That is the right place to be: everything above it is NT plumbing that now works.
