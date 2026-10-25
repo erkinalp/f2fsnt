@@ -281,18 +281,21 @@ impl Irp {
 
     /// Sets `IoStatus.Status`.
     pub fn set_status(&mut self, status: i32) {
-        self.set_u32_at(48, status as u32);
+        // Measured, not remembered: `IoStatus` sits at 24 on i386 and 48 on x86-64, and writing the
+        // x86-64 offset on i386 leaves the real status untouched -- which is how a create ended up
+        // completing with a garbage status and never returning from `IoCompleteRequest`.
+        self.set_u32_at(crate::measured::IRP_IOSTATUS, status as u32);
     }
 
     /// `IoStatus.Information`, the byte count.
     #[must_use]
     pub fn information(&self) -> usize {
-        self.usize_at(56)
+        self.usize_at(crate::measured::IRP_INFO)
     }
 
     /// Sets `IoStatus.Information`.
     pub fn set_information(&mut self, information: usize) {
-        self.set_usize_at(56, information);
+        self.set_usize_at(crate::measured::IRP_INFO, information);
     }
 }
 

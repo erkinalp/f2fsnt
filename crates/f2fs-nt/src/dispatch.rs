@@ -296,7 +296,12 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     }));
     // SAFETY: the I/O manager owns the FILE_OBJECT for the request, and the context is leaked
     // deliberately: it lives until IRP_MJ_CLOSE releases it, which is not written yet.
-    unsafe { (*file).set_fs_context(context.cast()) };
+    // TEMPORARY DIAGNOSTIC: the completion stalls only for creates, and a create is the only request
+    // here that hands the I/O manager a `FileObject` with a context.  Skipped to see whether the stall
+    // follows the context or the completion itself.
+    if !skip_context {
+        unsafe { (*file).set_fs_context(context.cast()) };
+    }
     // `Information` is a `usize`; the action is a `u32` and widens without loss.
     irp::finish(irp, ffi::STATUS_SUCCESS, outcome.action as usize);
     {
@@ -308,6 +313,15 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     }
     // SAFETY: completing is the last thing a handler does with its IRP.
     unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    // Deliberately after the completion, only while this is being diagnosed: it separates "the
+    // completion does not return" from "something after the handler does not return".
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: create completed\n");
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     ffi::STATUS_SUCCESS
 }
 
@@ -695,6 +709,9 @@ unsafe extern "system" fn file_system_control(device: Pvoid, irp_ptr: Pvoid) -> 
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a mount request.
+/// Diagnostic switch: whether the create installs its file context before completing.
+const skip_context: bool = false;
+
 /// The longest name this driver will believe: one page of UTF-16, which is far more than any
 /// filesystem name and small enough that a corrupt `Length` cannot make it walk memory.
 const MAXIMUM_NAME_BYTES: usize = 4096;

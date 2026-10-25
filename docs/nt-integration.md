@@ -1285,3 +1285,33 @@ query that follows would) and the file object's state that was just set.
 
 Two traces and a status line are what it took to get here, and the root open is now correct and tested
 independently of the target -- the failure is in the NT completion path, not in the filesystem.
+
+### `IoStatus` was being written at the x86-64 offsets -- that was the create stall
+
+`irp::set_status` wrote at literal `48` and `set_information`/`information` used `56`.  Those are the
+**x86-64** offsets of `IoStatus.Status` and `IoStatus.Information`; on i386 they are **24 and 28**
+(`IRP_IOSTATUS`, `IRP_INFO`).  So on the target the real status field was never written, the request
+completed with whatever was there, and **`IoCompleteRequest` never returned** -- which is why the create
+stalled at exactly that call and why no `exit` line appeared after it.
+
+With the measured constants in place:
+
+```
+f2fs.sys: create completing ino=3 action=1
+f2fs.sys: create completed
+f2fs.sys: exit major=0  status=0x00000000     # CREATE succeeds
+f2fs.sys: exit major=5  status=0x00000000     # QUERY_INFORMATION
+f2fs.sys: exit major=18 status=0x00000000
+f2fs.sys: exit major=2  status=0x00000000     # CLOSE
+f2fs.sys: create completing ino=3 action=1    # and the next entry begins
+```
+
+The create succeeds, the handle gets its context, `dir` starts walking the directory, and the driver
+serves create/query/set/close in sequence.  The remaining stall is now in the **directory query**, which is
+a later and far more ordinary place to be.
+
+**This is the same class as the pointer-width bugs, and the guard test missed it.**  That guard looks for
+`+ 8]`; a literal *offset* is a different mistake with the same signature -- it works on the machine the
+code was written on and is wrong on the target.  The lesson from the two together: in `irp.rs`, every
+offset and every width must come from `measured::*` and `size_of`, and a scan for numeric literals in
+accessors would catch both.
