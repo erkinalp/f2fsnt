@@ -22,15 +22,20 @@ lands with it green.
 
 ## What does not work yet
 
-* **The listing's entries have no names** and a zero timestamp.  The record layout itself is verified
-  against `dump.f2fs` by the oracle suite, so the defect is in what the driver passes to the record builder,
-  not in the layout.
+* **The listing's entries have no names** and a zero timestamp on ReactOS.  The records themselves are
+  **proven correct on the host**: `the_listing_records_carry_name_inode_and_type` walks the listing over a
+  volume this project formatted and finds `dir` by name, with the right inode and
+  `FILE_ATTRIBUTE_DIRECTORY`.  So what `dir` prints is not what the driver builds -- the defect is between
+  the record and ReactOS's display, not in the layout.
 * **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
   `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`; the number printed
   is larger than any 256 MB volume can be, so either the cast or the value it casts is wrong.
 * **File data has not been read or written through the driver.**  `IRP_MJ_READ` and `IRP_MJ_WRITE` both
   complete with `STATUS_SUCCESS`, but no test reads a file's contents through the driver and compares them
   with the image.  Until that exists, "read+write path" is a claim about the core, not about NT.
+  Measured since: `type D:\hello.txt` -- a 17-byte file the host reads as `hello from linux` -- **hangs**
+  rather than printing, so opening a file by name, or the read that follows it, does not complete.  Directory
+  enumeration and root open both work, so this is specifically the file path.
 * **`uf2fs.dll` does not exist.**  The objective allows "WinFsp **and/or** NT kernel driver", and the kernel
   driver is the one that exists; the WinFsp SDK is not on this machine.
 * **VSS shadow copies, the property page, the libparted plugin, `FormatEx`/`ChkdskEx`** are all unstarted.

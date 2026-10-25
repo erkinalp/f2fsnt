@@ -892,6 +892,44 @@ mod tests {
         assert_ne!(back.gid, Some(8), "and neither was the group");
     }
 
+    /// Every record carries its entry's name, inode and type.
+    ///
+    /// `dir D:\` on ReactOS printed an entry with no name, a 1601 timestamp and "1 File" for a directory, so
+    /// this walks the whole listing on a volume made by this project's own `format` -- where the truth is
+    /// known by construction -- and finds the child by name rather than assuming which record is which.
+    #[test]
+    fn the_listing_records_carry_name_inode_and_type() {
+        let volume = volume();
+        let mut buffer = alloc::vec![0u8; 16384];
+        let listing = read_directory(&volume, 3, 0, None, &mut buffer).expect("list the root");
+        assert!(listing.information > 0, "the root has entries");
+        let record = &buffer[..listing.information];
+        let at = |i: usize, r: &[u8]| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
+        let mut found: Option<(alloc::string::String, u32, u32)> = None;
+        let mut offset = 0usize;
+        while offset + 94 <= record.len() {
+            let rest = &record[offset..];
+            let name_len = at(60, rest) as usize;
+            let name: alloc::vec::Vec<u16> = (0..name_len / 2)
+                .map(|i| u16::from_le_bytes([rest[94 + 2 * i], rest[94 + 2 * i + 1]]))
+                .collect();
+            let text = alloc::string::String::from_utf16(&name).unwrap_or_default();
+            if text == "dir" {
+                found = Some((text, at(4, rest), at(56, rest)));
+            }
+            let next = at(0, rest) as usize;
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+        let (name, ino, attributes) =
+            found.expect("the root's `dir` entry is listed, and by its own name");
+        assert_eq!(name, "dir");
+        assert_ne!(ino, 3, "the child, not the root");
+        assert_eq!(attributes & 0x10, 0x10, "FILE_ATTRIBUTE_DIRECTORY");
+    }
+
     /// The descriptor a query returns is built from the inode, not from a default.
     #[test]
     fn the_security_descriptor_comes_from_the_inode() {
