@@ -21,7 +21,7 @@
 //! Small directories keep their dentries inside the inode, starting at
 //! `inline_data_addr` (byte 364 of the node body).  The geometry differs — slot
 //! count, bitmap size and the reserved gap are all functions of the inode's
-//! extra-attribute and inline-xattr sizes — so [`DentryView::inline`] computes
+//! extra-attribute and inline-xattr sizes — so [`DentryView::inline`] takes the resolved
 //! them with the reference macros rather than assuming the block layout.
 //!
 //! # Large directories
@@ -32,10 +32,7 @@
 //! bounds the levels searched.
 
 use crate::error::{Error, FsError, Result};
-use crate::layout::{
-    dentry_slots, F2fsDirEntry, F2fsInode, BLK_SIZE, DENTRY_OFF, FILENAME_OFF, F2FS_NAME_LEN,
-    MAX_DIR_BUCKETS, MAX_DIR_HASH_DEPTH, NR_DENTRY_IN_BLOCK,
-};
+use crate::layout::{BLK_SIZE, DENTRY_OFF, F2FS_NAME_LEN, F2fsDirEntry, F2fsInode, FILENAME_OFF, InodeLayout, MAX_DIR_BUCKETS, MAX_DIR_HASH_DEPTH, NR_DENTRY_IN_BLOCK, dentry_slots};
 
 /// `F2FS_FT_*`, the file type stored in a directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +107,15 @@ impl<'a> DentryView<'a> {
     /// `area` must be the inline data region, i.e. starting at
     /// [`F2fsInode::inline_data_offset`] of the node body.
     #[must_use]
-    pub fn inline(inode: &F2fsInode, area: &'a [u8]) -> Self {
-        let bitmap = inode.inline_dentry_bitmap_size();
-        let reserved = inode.inline_reserved_size();
-        let max = inode.nr_inline_dentry();
+    pub fn inline(layout: &InodeLayout, area: &'a [u8]) -> Self {
+        // **Geometry from the resolved layout, never from the raw inode.**  `i_inline_xattr_size` is
+        // only meaningful when the volume has `FLEXIBLE_INLINE_XATTR`; without it the kernel assumes
+        // `DEFAULT_INLINE_XATTR_ADDRS` and those two bytes of `i_addr[0]` are a data pointer.  Reading
+        // the raw field gives 192 slots instead of 182 on every kernel-created inline directory with
+        // inline xattrs, which shifts the dentry and filename areas and makes the directory unreadable.
+        let bitmap = layout.inline_dentry_bitmap_size();
+        let reserved = layout.inline_reserved_size();
+        let max = layout.nr_inline_dentry();
         let dentry_off = bitmap + reserved;
         Self {
             data: area,
@@ -387,21 +389,34 @@ mod tests {
         assert!(matches!(v.find(1, b"x", true), Err(Error::Corrupt(FsError::CorruptedDirent))));
     }
 
+    /// **The kernel's rule, not the raw field.**  Without `FLEXIBLE_INLINE_XATTR` the kernel ignores
+    /// `i_inline_xattr_size` and assumes 50, so the geometry must not move when that field does.  The
+    /// previous version of this test set the field to 50 -- the one value at which the raw read and the
+    /// kernel rule agree -- which is why it passed while real volumes failed.
     #[test]
-    fn inline_view_geometry_matches_the_inode() {
-        use crate::layout::{F2fsInode, INLINE_XATTR, NODE_BODY_SIZE};
+    fn inline_view_follows_the_kernel_rule_not_the_raw_field() {
+        use crate::layout::{F2fsInode, InodeLayout, INLINE_XATTR, NODE_BODY_SIZE};
         let mut raw = [0u8; NODE_BODY_SIZE];
         let mut ino = F2fsInode::read(&raw);
         ino.i_inline = INLINE_XATTR;
-        ino.i_addr[0] = 50 << 16; // i_inline_xattr_size = 50 descriptors
         ino.write(&mut raw);
-        let ino = F2fsInode::read(&raw);
-        let area = alloc::vec![0u8; ino.max_inline_data()];
-        let v = DentryView::inline(&ino, &area);
-        assert_eq!(v.max, 182);
-        assert_eq!(v.dentry_off, 23 + 7);
-        assert_eq!(v.filename_off, 30 + 182 * 11);
-        assert_eq!(v.bitmap().len(), 23);
+
+        for field in [0u32, 50, 999] {
+            let mut ino = F2fsInode::read(&raw);
+            ino.i_addr[0] = field << 16;
+            ino.write(&mut raw);
+            let ino = F2fsInode::read(&raw);
+            // No `FLEXIBLE_INLINE_XATTR` in this feature word: 50 applies whatever the field says.
+            let layout = InodeLayout::new(&ino, 0).expect("layout");
+            assert_eq!(layout.inline_xattr_addrs, 50, "field {field} must be ignored");
+            let area = alloc::vec![0u8; layout.max_inline_data()];
+            let v = DentryView::inline(&layout, &area);
+            assert_eq!(v.max, 182, "182 slots, not 192, for field {field}");
+            assert_eq!(v.dentry_off, 23 + 7);
+            assert_eq!(v.filename_off, 30 + 182 * 11);
+            assert_eq!(v.bitmap().len(), 23);
+            ino.write(&mut raw);
+        }
     }
 
     #[test]

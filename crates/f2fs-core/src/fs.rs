@@ -626,7 +626,7 @@ impl<'d> F2fs<'d> {
         if base + n > dir.node.bytes.len() {
             return Err(Error::Corrupt(FsError::CorruptedInode));
         }
-        Ok(DentryView::inline(&dir.i, &dir.node.bytes[base..base + n]))
+        Ok(DentryView::inline(&dir.layout, &dir.node.bytes[base..base + n]))
     }
 
     /// Reads dentry block `bidx` of `dir`, or `None` for a hole.
