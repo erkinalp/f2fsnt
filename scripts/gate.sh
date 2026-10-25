@@ -21,7 +21,7 @@ fail=0
 total=0
 declare -A per_crate
 
-for crate in f2fs-core f2fs-host f2fs-cli f2fs-nt; do
+for crate in f2fs-core f2fs-host f2fs-cli f2fs-install f2fs-nt; do
     out=$(cargo test -j "$JOBS" -p "$crate" 2>&1)
     suites=$(grep -cE '^test result:' <<<"$out")
     passed=$(grep -E '^test result:' <<<"$out" | awk '{s+=$4; if ($2 != "ok") bad=1} END {print s+0}')
