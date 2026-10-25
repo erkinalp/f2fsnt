@@ -1416,3 +1416,28 @@ ordinary one than the NT plumbing that came before it.
 
 This is the point the objective was aiming at: a real `mkfs.f2fs` image read through the driver's own core
 on a foreign kernel.  What is left is making the enumeration finish.
+
+### The directory listing works end to end
+
+Stage traces inside `read_directory` show the whole walk completing on the target:
+
+```
+rd: mounted / rd: inode / rd: readdir
+rd: entries=4
+rd: entry ino=4 -> rd: inode ok=4 -> rd: record ok=4
+rd: entry ino=5 -> rd: inode ok=5 -> rd: record ok=5
+rd: entry ino=6 -> rd: inode ok=6 -> rd: record ok=6
+rd: placing
+rd: placed
+```
+
+Four entries with the right inodes, each resolved through NAT and its inode block read, a
+`FILE_BOTH_DIR_INFORMATION` record built for each, and the whole set placed into the caller's 16 KiB
+buffer.  **The enumeration itself works**; the fault is now in what happens after it, in the request's
+completion.  That is the same place the create's stall was, and the same fix (measured `IoStatus`
+offsets) applied there -- so there is a known-good shape to compare this against.
+
+The earlier attribution of the fault to the listing was wrong: `fs.readdir`, the per-entry inode reads and
+`place` all finish.  What is left is `irp::finish` plus `IoCompleteRequest` for a *directory* request,
+where the create's completion was for a create -- so the difference is what the completion does with
+`Information` and the file object, not the filesystem.

@@ -236,7 +236,9 @@ pub fn read_directory(
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
     let fs = mount.open()?;
+    trace("rd: mounted");
     let directory = fs.inode(ino).map_err(map_error)?;
+    trace("rd: inode");
     if !directory.is_dir() {
         // A directory query on something that is not a directory is the caller asking the wrong
         // question, and fastfat answers it the same way.
@@ -250,6 +252,8 @@ pub fn read_directory(
         Ok(())
     })
     .map_err(map_error)?;
+    trace("rd: readdir");
+    trace_num("rd: entries", names.len() as u32);
 
     let mut records = Vec::new();
     let mut seen = 0u32;
@@ -265,10 +269,15 @@ pub fn read_directory(
                 continue;
             }
         }
+        trace_num("rd: entry ino", *entry_ino);
         let inode = fs.inode(*entry_ino).map_err(map_error)?;
+        trace_num("rd: inode ok", *entry_ino);
         records.push(crate::info::BothDirInformation::from_inode(&inode, *entry_ino, name));
+        trace_num("rd: record ok", *entry_ino);
     }
+    trace("rd: placing");
     let placed = crate::dirquery::place(&records, buffer);
+    trace("rd: placed");
     Ok(Listing {
         status: crate::dirquery::status_of(&placed),
         information: placed.written,
@@ -471,6 +480,20 @@ fn trace(label: &str) {
     // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
     unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
 }
+
+/// Prints a label and a number, for placing a fault in a loop.
+#[cfg(windows)]
+fn trace_num(label: &str, value: u32) {
+    use core::fmt::Write;
+    let mut line = crate::allocator::PanicBuffer::new();
+    let _ = write!(line, "f2fs.sys: {label}={value}\n");
+    // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
+    unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
+}
+
+/// The host build has no kernel to print to.
+#[cfg(not(windows))]
+fn trace_num(_label: &str, _value: u32) {}
 
 /// The host build has no kernel to print to.
 #[cfg(not(windows))]
