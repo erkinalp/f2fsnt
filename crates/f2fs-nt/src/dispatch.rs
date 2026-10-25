@@ -617,6 +617,40 @@ unsafe extern "system" fn directory_control(device: Pvoid, irp_ptr: Pvoid) -> NT
     }
 }
 
+/// Serves `IRP_MJ_QUERY_SECURITY`.
+///
+/// The descriptor comes from the inode through `perform::query_security`, which is tested against a
+/// formatted volume -- so this handler is only the IRP plumbing around a mapping that is already known to
+/// say what the filesystem stores.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn query_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let length = stack.security_length() as usize;
+    let Some(context) = (unsafe { FileContext::from_fs_context_mut(file_context_of(stack)) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    match crate::perform::query_security(volume, context.ino, buffer) {
+        Ok(written) => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, written);
+            // SAFETY: completing is the last thing a handler does with its IRP.
+            unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
+}
+
 /// Serves `IRP_MN_QUERY_DIRECTORY`.
 ///
 /// The record builder, the buffer protocol and the wildcard match are all tested; what this adds is
@@ -805,7 +839,7 @@ const MAXIMUM_NAME_BYTES: usize = 4096;
 
 /// The handlers that exist, by major.  `DriverEntry` installs [`through_big_stack`] for every major
 /// and this table is what it consults.
-static IMPLEMENTED: [(u8, IrpHandler); 11] = [
+static IMPLEMENTED: [(u8, IrpHandler); 12] = [
     (majors::IRP_MJ_CREATE, create),
     (majors::IRP_MJ_CLOSE, close),
     (majors::IRP_MJ_READ, read),
@@ -817,6 +851,7 @@ static IMPLEMENTED: [(u8, IrpHandler); 11] = [
     (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
     (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
     (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
+    (majors::IRP_MJ_QUERY_SECURITY, query_security),
 ];
 
 /// Prints one line to the kernel debugger, for placing a stall.

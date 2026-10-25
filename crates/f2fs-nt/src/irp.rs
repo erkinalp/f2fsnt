@@ -211,6 +211,15 @@ impl IoStackLocation {
 
     /// `Parameters.QueryDirectory.FileName`.
     #[must_use]
+    /// `Parameters.QuerySecurity.Length`.
+    ///
+    /// The same offset as the directory query's: both are the first member of their `Parameters` arm,
+    /// which is why one measured constant answers for both.
+    #[must_use]
+    pub fn security_length(&self) -> u32 {
+        self.u32_at(crate::measured::QD_LENGTH)
+    }
+
     /// The address of `Parameters.QueryDirectory.FileName`.
     ///
     /// Embedded, like `FILE_OBJECT.FileName` and for the same reason: a pointer read here returns the

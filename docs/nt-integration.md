@@ -1547,3 +1547,18 @@ a `SECURITY_DESCRIPTOR` invented from defaults would pass a shape test and fail 
 Still to wire: the `IRP_MJ_QUERY_SECURITY` handler itself (which needs `Parameters.QuerySecurity.Length`) and
 `SET_SECURITY`, which needs a mode-writing path in the core.  The volume keeps not claiming
 `FILE_PERSISTENT_ACLS` until both exist.
+
+### `IRP_MJ_QUERY_SECURITY` is served
+
+The handler is the IRP plumbing around `perform::query_security`: it takes the length from
+`Parameters.QuerySecurity.Length` (the same measured offset as the directory query's, because both are the
+first member of their `Parameters` arm), recovers the handle's inode from the file context, and completes
+with the descriptor and its byte count.
+
+`IRP_MJ_QUERY_SECURITY` is now `Implemented` in the majors table and listed in `INSTALLED_MAJORS`, which is
+what makes the driver's *claims* match what it installs.  Two tests pinned the old counts and both had to be
+updated -- which is the honesty mechanism working: the table's state cannot drift from the dispatch table
+without a test noticing, even when the change is a legitimate addition.
+
+`FILE_PERSISTENT_ACLS` still is **not** claimed, because `SET_SECURITY` does not exist yet and the flag is a
+promise that ACLs round-trip both ways.
