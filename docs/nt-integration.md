@@ -1453,3 +1453,25 @@ That is a one-line window now, and it is not the filesystem: `read_directory` re
 `next_cursor` is written into the `FileContext` the create installed.  Either the context pointer is not
 what it was, or the write through it is not safe at this point in the request -- and both are answerable by
 looking at how the create boxed the context and how `from_fs_context_mut` recovers it.
+
+### The file context is what faults, proven with the switch
+
+The `skip_context` switch turns the question into an experiment.  With the create **not** installing a
+file context:
+
+```
+dirctl: entered / class ok / exit major=12 status=0xc000000d
+```
+
+A clean `INVALID_PARAMETER` and **no fault**.  With it installed, the query faults.  So the fault is in the
+file-context path -- `(*file).fs_context()` returning something that is not the box the create allocated,
+and the write through it in `context.directory_cursor = ...`.
+
+Both ends of that path use the same measured constant (`FO_FSCONTEXT`) and the same
+`Box::into_raw`/`&mut *ptr`, so the suspects are narrow: either `FILE_OBJECT.FsContext` is not where it is
+measured to be on ReactOS, or the `FILE_OBJECT` a directory query carries is not the one the create
+returned.  The first is checkable by printing the pointer the create stores and the pointer the query
+reads; the second by comparing the `FILE_OBJECT` addresses across the two requests.
+
+The switch stays at `false` -- a driver that does not give a handle its context cannot answer anything
+about that handle, so the faulting behaviour is the correct behaviour and the bug is in the plumbing.
