@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod gpt;
+pub mod populate;
 
 /// The conventional first usable offset for a GPT-partitioned disk: LBA 2048, one mebibyte in.
 pub const FIRST_USABLE_BYTE: u64 = 2048 * 512;
