@@ -68,6 +68,10 @@ pub type IrpHandler = unsafe extern "system" fn(PVOID, PVOID) -> NTSTATUS;
 
 unsafe extern "system" {
     /// Registers the driver with the I/O manager so it is offered volumes.
+    /// Asks the I/O manager to deliver `IRP_MJ_SHUTDOWN` to this device.  Without the registration
+    /// the handler exists but never runs, which is worse than not having one: the volume would look
+    /// clean-down capable and silently never be marked clean.
+    pub fn IoRegisterShutdownNotification(DeviceObject: PVOID) -> PVOID;
     pub fn IoRegisterFileSystem(DeviceObject: PVOID);
     /// Allocates from a pool.
     pub fn ExAllocatePoolWithTag(PoolType: POOL_TYPE, NumberOfBytes: usize, Tag: ULONG) -> PVOID;

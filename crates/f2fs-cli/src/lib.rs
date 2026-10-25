@@ -340,13 +340,15 @@ pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
         report.free_segments_before,
         report.free_segments_after
     );
-    let touched = report.changed() || report.journal_segments > 0 || report.was_dirty;
-    if touched {
-        w.commit()?;
-        let _ = writeln!(out, "wrote one clean checkpoint");
-    } else {
-        let _ = writeln!(out, "nothing to repair");
-    }
+    let touched = report.changed() || report.journal_segments > 0;
+    // An offline tool is not mounting the volume, so it leaves it **clean**.  The driver's mount path
+    // does the opposite on purpose: it marks the volume dirty because it is about to be used.
+    w.checkpoint(true)?;
+    let _ = writeln!(
+        out,
+        "{}",
+        if touched { "repaired; wrote one clean checkpoint" } else { "nothing to repair; checkpointed clean" }
+    );
     Ok(usize::from(report.changed()))
 }
 

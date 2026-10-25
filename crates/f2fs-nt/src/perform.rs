@@ -826,11 +826,31 @@ pub fn repair_at_mount(
     device: &dyn BlockDevice,
 ) -> core::result::Result<Option<f2fs_core::RepairReport>, i32> {
     let (mut writer, report) = f2fs_core::Writer::open_repairing(device).map_err(map_error)?;
-    if report.changed() || report.journal_segments > 0 || report.was_dirty {
+    // `was_dirty` alone is *not* a repair: a volume mounted read-write is dirty by design, and every
+    // mount of one would otherwise report that something was fixed.  Only replaying journals or
+    // reconciling counters is a repair.
+    let touched = report.changed() || report.journal_segments > 0;
+    if touched {
         writer.commit().map_err(map_error)?;
-        return Ok(Some(report));
     }
-    Ok(None)
+    // **The volume is now in use, so it must say so.**  Without this every checkpoint would keep
+    // claiming "cleanly unmounted", a crash would look clean, and the repair that just ran would never
+    // have been reachable -- the dirty/clean pair is only meaningful if mounting is what dirties.
+    writer.checkpoint(false).map_err(map_error)?;
+    Ok(if touched { Some(report) } else { None })
+}
+
+/// Marks the volume cleanly unmounted, which is what a clean shutdown owes the next boot.
+///
+/// Every commit is already a complete checkpoint, so this adds no recovery information -- what it adds
+/// is the *claim*, and the claim is what a boot-time check reads.  Without it the next mount pays for a
+/// repair that has nothing to repair, and `FSCTL_IS_VOLUME_DIRTY` reports a volume as dirty forever.
+///
+/// # Errors
+/// The mapped status: a volume that cannot be opened for repair is not one we should claim is clean.
+pub fn clean_shutdown(device: &dyn BlockDevice) -> core::result::Result<(), i32> {
+    let (mut writer, _report) = f2fs_core::Writer::open_repairing(device).map_err(map_error)?;
+    writer.checkpoint(true).map_err(map_error)
 }
 
 /// Leaks a device into a mount, which is what a driver does with the device it owns.
@@ -907,10 +927,19 @@ mod tests {
             bumped,
             "and the SIT total it was reconciled to"
         );
-        assert!(Writer::open(&dev).is_ok(), "afterwards the volume opens");
+        // The repair leaves the volume **dirty on purpose**: it is about to be mounted, and a
+        // mounted volume must not claim to be cleanly unmounted.
+        assert!(Writer::open(&dev).is_err(), "mounting marks the volume dirty");
         assert!(
             repair_at_mount(&dev).expect("second pass").is_none(),
-            "and the repair is idempotent"
+            "the *repair* is idempotent even though the dirty marking is not"
+        );
+        // A clean shutdown is what makes it openable strictly again -- the pair that gives "dirty"
+        // its meaning.
+        clean_shutdown(&dev).expect("clean shutdown");
+        assert!(
+            Writer::open(&dev).is_ok(),
+            "after a clean shutdown the volume opens strictly"
         );
     }
 

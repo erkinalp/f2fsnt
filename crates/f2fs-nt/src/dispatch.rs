@@ -428,6 +428,39 @@ unsafe extern "system" fn cleanup(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
 /// so this goes down to it rather than answering from the filesystem's own (empty) buffers.
 ///
 /// # Safety
+/// Serves `IRP_MJ_SHUTDOWN`: state the volume cleanly unmounted, which is what the next boot reads.
+///
+/// Every commit is already a complete checkpoint, so this adds no recovery information -- it adds the
+/// *claim*.  Without it the volume stays dirty forever and every mount pays for a repair with nothing
+/// to repair; with it, "dirty" means something when it does appear.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn shutdown(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, _stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(mount) = volume.mount.as_ref() else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) };
+    };
+    let dev = crate::perform::Mount::device_of(mount);
+    match crate::perform::clean_shutdown(dev) {
+        Ok(()) => {
+            // SAFETY: a NUL-terminated byte string with no format arguments.
+            unsafe {
+                crate::ffi::DbgPrint(b"f2fs.sys: clean shutdown; volume marked clean\0".as_ptr());
+            }
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            ffi::STATUS_SUCCESS
+        }
+        Err(status) => unsafe { fail(irp, status) },
+    }
+}
+
 /// Called by the I/O manager with a live `IRP`.
 unsafe extern "system" fn flush_buffers(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the caller is the I/O manager.
@@ -947,7 +980,7 @@ const MAXIMUM_NAME_BYTES: usize = 4096;
 
 /// The handlers that exist, by major.  `DriverEntry` installs [`through_big_stack`] for every major
 /// and this table is what it consults.
-static IMPLEMENTED: [(u8, IrpHandler); 14] = [
+static IMPLEMENTED: [(u8, IrpHandler); 15] = [
     (majors::IRP_MJ_CREATE, create),
     (majors::IRP_MJ_CLOSE, close),
     (majors::IRP_MJ_READ, read),
@@ -955,6 +988,7 @@ static IMPLEMENTED: [(u8, IrpHandler); 14] = [
     (majors::IRP_MJ_SET_INFORMATION, set_information),
     (majors::IRP_MJ_CLEANUP, cleanup),
     (majors::IRP_MJ_FLUSH_BUFFERS, flush_buffers),
+    (majors::IRP_MJ_SHUTDOWN, shutdown),
     (majors::IRP_MJ_QUERY_INFORMATION, query_information),
     (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
     (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
@@ -1143,6 +1177,12 @@ unsafe extern "system" fn mount_body(
     if status < 0 || volume.is_null() {
         return unsafe { fail(irp, if status < 0 { status } else { ffi::STATUS_INSUFFICIENT_RESOURCES }) };
     }
+    // **Register for shutdown, per volume device.**  `IRP_MJ_SHUTDOWN` is delivered to the device
+    // object that asked for it, and the handler needs *this* device's extension to find the volume.
+    // Without the registration the handler would exist and never run -- and the volume would stay
+    // dirty forever, which is the failure mode that makes a clean shutdown worth having.
+    // SAFETY: the device object was just created and belongs to this driver for its lifetime.
+    unsafe { ffi::IoRegisterShutdownNotification(volume) };
     // The mount itself, over a device the driver now owns: the same object the probe used, with the
     // size the superblock reported.
     let device: alloc::boxed::Box<dyn f2fs_core::blockdev::BlockDevice> =

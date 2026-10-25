@@ -14,7 +14,7 @@ pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 /// The majors `dispatch.rs` installs handlers for.  This is the code's side of the
 /// correspondence that `nothing_claims_to_be_implemented_that_is_not` checks against the table's
 /// documented states, so neither can drift ahead of the other.
-pub const INSTALLED_MAJORS: [u8; 14] = [
+pub const INSTALLED_MAJORS: [u8; 15] = [
     IRP_MJ_DEVICE_CONTROL,
     IRP_MJ_CREATE,
     IRP_MJ_CLOSE,
@@ -29,6 +29,7 @@ pub const INSTALLED_MAJORS: [u8; 14] = [
     IRP_MJ_FILE_SYSTEM_CONTROL,
     IRP_MJ_QUERY_SECURITY,
     IRP_MJ_SET_SECURITY,
+    IRP_MJ_SHUTDOWN,
 ];
 
 /// `IRP_MJ_QUERY_SECURITY`: read a handle's security descriptor.
@@ -39,6 +40,9 @@ pub const IRP_MJ_SET_SECURITY: u8 = 0x15;
 pub const IRP_MJ_CLEANUP: u8 = 0x12;
 /// `IRP_MJ_FLUSH_BUFFERS`: make what has been written durable.
 pub const IRP_MJ_FLUSH_BUFFERS: u8 = 0x09;
+
+/// `IRP_MJ_SHUTDOWN`: the system is going down, so state the volume cleanly unmounted.
+pub const IRP_MJ_SHUTDOWN: u8 = 0x10;
 /// `IRP_MJ_SET_INFORMATION`: truncate and delete, from `Parameters.SetFile`.
 pub const IRP_MJ_SET_INFORMATION: u8 = 0x06;
 /// `IRP_MJ_WRITE`: a write, at the byte offset in `Parameters.Write.ByteOffset`.
@@ -123,8 +127,8 @@ pub const MAJORS: &[Major] = &[
         why: "IRP_MN_MOUNT_VOLUME creates the volume device, fills its extension and links the VPB; IRP_MN_VERIFY_VOLUME compares the superblock UUID.  Every other minor function is refused" },
     Major { code: 0x0e, name: "IRP_MJ_DEVICE_CONTROL", state: Dispatch::Delegating,
         why: "answers FSCTL_IS_VOLUME_DIRTY from the last checkpoint and accepts FSCTL_MARK_VOLUME_DIRTY; refuses a recognised code it does not perform with STATUS_NOT_SUPPORTED (FSCTL_MOVE_FILE is declined because a move on a log-structured volume is a rewrite) and an unknown one with STATUS_INVALID_DEVICE_REQUEST" },
-    Major { code: 0x10, name: "IRP_MJ_SHUTDOWN", state: Dispatch::Scaffold,
-        why: "flush and checkpoint so the volume is cleanly unmounted" },
+    Major { code: 0x10, name: "IRP_MJ_SHUTDOWN", state: Dispatch::Implemented,
+        why: "writes a checkpoint with CP_UMOUNT_FLAG set, so the next boot does not pay for a repair with nothing to repair; the volume device is registered through IoRegisterShutdownNotification, without which the handler would exist and never run" },
     Major { code: 0x11, name: "IRP_MJ_LOCK_CONTROL", state: Dispatch::Scaffold,
         why: "FsRtlProcessFileLock; NT byte-range locks" },
     Major { code: 0x12, name: "IRP_MJ_CLEANUP", state: Dispatch::Implemented,
@@ -225,8 +229,8 @@ mod tests {
         }
         assert_eq!(
             MAJORS.iter().filter(|m| m.state == Dispatch::Implemented).count(),
-            12,
-            "everything that reaches the volume: create, close, read, write, set-information, cleanup, flush, the two query majors, directory control and the two security majors"
+            13,
+            "everything that reaches the volume -- create, close, read, write, set-information, cleanup, flush, the two query majors, directory control and the two security majors -- plus shutdown, which states the volume cleanly unmounted"
         );
         // The policy that *is* implemented lives in f2fs-core and is tested
         // there against real images: volume probing, attributes and volume flags.
@@ -254,7 +258,7 @@ mod tests {
         );
         assert_eq!(
             count(Dispatch::Implemented),
-            12,
+            13,
             "and read, write, set-information, cleanup, flush, close and the two security majors"
         );
         assert_eq!(count(Dispatch::Delegated), 0, "no major is delegated to the I/O manager");

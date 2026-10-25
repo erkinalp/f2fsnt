@@ -2207,6 +2207,29 @@ impl<'d> Writer<'d> {
         Ok(true)
     }
 
+    /// Writes a checkpoint that states whether the volume is **cleanly unmounted**.
+    ///
+    /// This is the pair the repair path depends on: a volume mounted read-write is *dirty* until it
+    /// says otherwise, because a crash between commits must be visible as such.  So the mount path
+    /// commits `clean = false`, and a clean shutdown commits `clean = true` -- the same contract NTFS
+    /// has via its volume dirty bit, and the reason `FSCTL_IS_VOLUME_DIRTY` can report something
+    /// true.
+    ///
+    /// A volume left dirty this way is still *consistent*: every commit is a complete checkpoint, so
+    /// what remains for the mount path is replaying the journals and reconciling the counters, not
+    /// reconstructing data.
+    ///
+    /// # Errors
+    /// As [`Writer::commit`].
+    pub fn checkpoint(&mut self, clean: bool) -> Result<()> {
+        if clean {
+            self.ck.raw.ckpt_flags |= crate::layout::CP_UMOUNT_FLAG;
+        } else {
+            self.ck.raw.ckpt_flags &= !crate::layout::CP_UMOUNT_FLAG;
+        }
+        self.commit()
+    }
+
     /// Writes the SIT, SSA and checkpoint changes.
     ///
     /// # Errors
@@ -3262,6 +3285,42 @@ mod tests {
     /// the double-indirect node lives.  Before this, three different numbers applied to the same file:
     /// writes stopped at 11.56 MiB, `truncate` refused at 3.7 MiB and `unlink` at 7.58 MiB -- so a
     /// volume shared with Linux could hold a file NT could read and neither shrink nor remove.
+    /// **Dirty on mount, clean on shutdown.**  A volume in use must not claim to be cleanly
+    /// unmounted, or a crash leaves nothing for the repair path to notice; and a clean shutdown must
+    /// leave it claiming clean, or every boot pays for a repair that has nothing to do.
+    #[test]
+    fn mounting_marks_dirty_and_shutdown_clears_it() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            let file = w.create_file(3, b"payload", b"written while mounted").unwrap();
+            w.write_at(file, 0, b"x").unwrap();
+            w.checkpoint(false).unwrap();
+        }
+        // Dirty: the strict entry point refuses, the repairing one accepts and reconciles.
+        assert!(
+            Writer::open(&dev).is_err(),
+            "a mounted volume must not look cleanly unmounted"
+        );
+        {
+            let (mut w, _report) = Writer::open_repairing(&dev).unwrap();
+            w.checkpoint(true).unwrap();
+        }
+        // Clean again: the strict path opens, and the data is where it was left.
+        {
+            let w = Writer::open(&dev).expect("a cleanly unmounted volume opens strictly");
+            drop(w);
+            let fs = crate::fs::F2fs::mount(&dev).unwrap();
+            let root = fs.inode(fs.root_ino()).unwrap();
+            let ino = fs.lookup(&root, b"payload", false).unwrap().unwrap();
+            let inode = fs.inode(ino).unwrap();
+            let mut buf = alloc::vec![0u8; 1];
+            fs.read(&inode, 0, &mut buf).unwrap();
+            assert_eq!(buf, [b'x'], "the data survived the dirty/clean cycle");
+        }
+    }
+
     #[test]
     fn write_truncate_and_unlink_all_reach_the_whole_address_space() {
         let dev = VecDevice::zeroed(32768); // 128 MiB, enough for two sparse files
