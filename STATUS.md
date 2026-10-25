@@ -59,6 +59,21 @@ and completes: `read: ino=5`, `mounted`, `inode`, `done`, and `type D:\hello.txt
 are misaligned (the first character is the *last* of the file, then NULs), so the data placement is wrong
 while the path works -- which is a different and much smaller bug than where this round started.
 
+## Limits worth knowing
+
+* **Minimum volume: 64 MiB.**  Below that the formatter refuses.  The floor is not arbitrary: it is where
+  the reference tools stop accepting our volumes.  Measured by formatting, then running `fsck.f2fs` and
+  `sload.f2fs` on the result -- 48 MiB leaves three user segments and `sload` runs out of blocks; 62 MiB
+  leaves seven and `sload` fails an assertion while relocating a current segment; 64 MiB leaves eight and
+  both accept it.  `mkfs.f2fs` itself formats down to 45 MiB; we do not claim to match that, and refusing is
+  better than emitting a volume the tools reject.
+* **Maximum volume: bounded by `u32` block counts** -- about 16 TiB at 4 KiB blocks -- and verified by
+  acceptance from 64 MiB up to 16 GiB, including that the geometry is *identical* to `mkfs.f2fs` at 1 GiB
+  and 16 GiB (NAT and SSA areas are sized from capacity, and the checkpoint's version bitmaps are derived
+  rather than fixed at 64 bytes).
+* **Deliberate extensions** -- the shadow-copy feature bit and our other superblock fields -- are kept: they
+  fail neither a mount nor a check.
+
 ## Where the driver has been
 
 Seventy-three rounds of bring-up produced eighteen distinct defects, **every one invisible on an x86-64

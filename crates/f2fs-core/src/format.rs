@@ -314,11 +314,17 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
     // Overprovision and the reserved segments, by `mkfs.f2fs`'s own policy.
     let (overprov, reserved) = overprovision_policy(segment_count_main, opts);
     // `mkfs.f2fs`'s sufficiency checks, plus one the tools impose but do not document: **the user area
-    // must be big enough to write into.**  Bisected on this machine: a 48 MiB volume of ours passes
-    // `fsck.f2fs` and then dies in `sload.f2fs` with `reserve_new_block: Can't find free block`, because
-    // overprovision left it three user segments; 64 MiB leaves six and is accepted.  Rather than emit a
-    // volume the reference tools refuse, this refuses to format one.
-    const MIN_USER_SEGMENTS: u32 = 6;
+    // must be big enough to write into.**  Measured on this machine, by formatting and then running
+    // `fsck.f2fs` and `sload.f2fs` on the result:
+    //
+    //   48 MiB  user 3 segments -> sload: "reserve_new_block: Can't find free block"
+    //   62 MiB  user 7 segments -> sload: shuffles curseg[3] 0 -> 5 and then fails an assertion in
+    //                                    `move_one_curseg_info` -- it needs room to relocate a log
+    //   64 MiB  user 8 segments -> fsck clean, sload ok
+    //
+    // So the floor is eight user segments, and this refuses to format a volume the reference tools would
+    // refuse to use.  A test pins both sides of it, so the constant cannot drift from the measurement.
+    const MIN_USER_SEGMENTS: u32 = 8;
     if overprov == 0
         || reserved == 0
         || overprov >= segment_count_main
@@ -829,6 +835,25 @@ mod tests {
 
     /// The formatted volume must pass the same validation a mounted volume does,
     /// and its geometry must round-trip through the superblock.
+    /// **The smallest volume we will format.**  64 MiB, because that is the smallest the reference tools
+    /// accept from us: at 62 MiB `sload.f2fs` has to relocate a current segment and its assertion fires.
+    /// Both sides of the boundary are pinned so the floor and the code cannot drift apart.
+    #[test]
+    fn the_smallest_formatable_volume_is_64_mib() {
+        // One mebibyte is 256 blocks of 4096 bytes.
+        let fits = |mib: u64| plan(mib * 256, &FormatOptions::default()).is_ok();
+        assert!(!fits(48), "48 MiB leaves three user segments; sload runs out of blocks");
+        assert!(!fits(62), "62 MiB leaves seven; sload cannot relocate a current segment");
+        assert!(fits(64), "64 MiB is the measured floor");
+        let geo = plan(64 * 256, &FormatOptions::default()).expect("64 MiB plans");
+        let (over, _reserved) = overprovision_policy(geo.segment_count_main, &FormatOptions::default());
+        assert_eq!(
+            geo.segment_count_main - over,
+            8,
+            "the user area the floor is stated in"
+        );
+    }
+
     #[test]
     fn formatting_produces_a_volume_our_own_reader_accepts() {
         let dev = VecDevice::zeroed(16384);
