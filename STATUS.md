@@ -52,8 +52,11 @@ first round and nothing else did.**  The asymmetry was visible for twenty rounds
 special".
 
 With that fixed, `type D:\hello.txt` now gets further every time it is traced: the create resolves inode 5
-correctly, the read IRP **arrives**, and the read handler is entered.  It stalls inside that handler, before
-its buffer is found -- so what is left is the read handler's own context/buffer plumbing, not the filesystem.
+correctly, the read IRP **arrives**, and the read handler is entered.  Its `read_offset` built a twenty-byte slice on i386 and panicked inside an eight-byte array --
+**the same literal-offset class as the rest of this project.**  Fixed, the read runs through the filesystem
+and completes: `read: ino=5`, `mounted`, `inode`, `done`, and `type D:\hello.txt` prints the file.  The bytes
+are misaligned (the first character is the *last* of the file, then NULs), so the data placement is wrong
+while the path works -- which is a different and much smaller bug than where this round started.
 
 ## Where the driver has been
 

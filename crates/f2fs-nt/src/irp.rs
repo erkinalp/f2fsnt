@@ -125,7 +125,12 @@ impl IoStackLocation {
     /// `Parameters.Read.ByteOffset`, a `LARGE_INTEGER`: the position in the file, in bytes.
     #[must_use]
     pub fn read_offset(&self) -> u64 {
-        u64::from_le_bytes(self.bytes[crate::measured::READ_OFFSET..32].try_into().expect("eight bytes"))
+        // The end is `READ_OFFSET + 8`, not a literal: 32 is the x86-64 end, and on i386 it made this a
+        // twenty-byte slice going into an eight-byte array -- which panicked, which is what "the read
+        // stalls in the handler" looked like for two rounds.
+        let at = crate::measured::READ_OFFSET;
+        let width = core::mem::size_of::<u64>();
+        u64::from_le_bytes(self.bytes[at..at + width].try_into().expect("a u64's worth of bytes"))
     }
 
     /// `Parameters.Create.SecurityContext`, the first member of the create block.

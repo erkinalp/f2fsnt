@@ -359,6 +359,18 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         return ffi::STATUS_INVALID_PARAMETER;
     };
     note("read: handler entered");
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(
+            line,
+            "f2fs.sys: read length={} offset={:?}\n",
+            stack.read_length(),
+            stack.read_offset()
+        );
+        // SAFETY: NUL-terminated by `as_c_str`.  Before the completion, as this project learned.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     let length = stack.read_length() as usize;
     let offset = stack.read_offset();
     let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
