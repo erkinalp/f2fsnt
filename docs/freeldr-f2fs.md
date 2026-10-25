@@ -31,6 +31,32 @@ Read-only is not a limitation here, it is the whole job: the bootloader never wr
    boots only by luck.  This is why the "aware reads" decision matters beyond the driver: it is a *boot*
    requirement.
 
+## Case-aware lookup: a consequence of human-edited configs
+
+`freeldr.ini` is meant to be edited by humans, like `boot.ini` and `grub.cfg` -- and that makes case
+folding a robustness requirement rather than a nicety, in two places:
+
+* **the filename itself**: someone will write `FreeLDR.ini` or `FREELDR.INI`;
+* **every path inside it**, which is also typed by a person: `\reactos\SystemRoot=...` pointing at
+  `\ntoskrnl.exe` that the installer wrote in another case.  This is a one-line edit that looked correct
+  on Windows -- where the NT driver folds the case for them -- and stops the machine booting.
+
+So the rule is: resolve **every component** exact-match first, then case-insensitive.  Exact-first is not
+politeness: a f2fs volume may legitimately hold `README` and `readme`, and folding must never shadow the
+exact name.  Where several entries fold to the same match, take the lexicographically smallest and be
+deterministic.
+
+And the failure has to be useful, because the person reading it is in recovery holding the config they just
+edited:
+
+```
+f2fs: not found: \reactos\ntoskrnl.exe  (no case-insensitive match either)
+      \reactos contains 14 entries
+```
+
+That distinguishes the three things it could be -- wrong path, wrong case, or wrong volume -- where
+"file not found" distinguishes none of them.
+
 ## Boot-relevant constraints
 
 * 4 KiB f2fs blocks are eight 512-byte sectors; reads go through FreeLoader's `disk_read` (INT 13h on
