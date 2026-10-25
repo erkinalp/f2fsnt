@@ -314,6 +314,47 @@ pub fn xattr(dev: &dyn BlockDevice, path: &str, out: &mut dyn Write) -> CliResul
 ///
 /// # Errors
 /// I/O, or a volume that cannot be mounted at all.
+/// Repairs **derived** state in place, so a volume left dirty by a crash can be mounted read-write.
+///
+/// This is the boot path's operation, exposed for use off-boot: it replays the checkpoint journals,
+/// reconciles `valid_block_count` and `free_segment_count` with what the SIT actually holds, and writes
+/// one clean checkpoint when anything had to change.  It never alters a data block, an inode or a SIT
+/// entry -- a disagreement that would require that is reported as corruption instead.
+///
+/// The printed report is exactly what an event log entry should carry: the counters **before** the
+/// repair, which is the evidence that disappears once the volume is marked clean.
+///
+/// # Errors
+/// [`f2fs_core::Error::Corrupt`] when the contradiction is structural rather than in derived counters,
+/// plus I/O errors.
+pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
+    let dev = f2fs_host::FileDevice::open(path, true)?;
+    let (mut w, report) = f2fs_core::Writer::open_repairing(&dev)?;
+    let _ = writeln!(
+        out,
+        "was_dirty={} journal_segments={} valid_blocks={}->{} free_segments={}->{}",
+        report.was_dirty,
+        report.journal_segments,
+        report.valid_blocks_before,
+        report.valid_blocks_after,
+        report.free_segments_before,
+        report.free_segments_after
+    );
+    let touched = report.changed() || report.journal_segments > 0 || report.was_dirty;
+    if touched {
+        w.commit()?;
+        let _ = writeln!(out, "wrote one clean checkpoint");
+    } else {
+        let _ = writeln!(out, "nothing to repair");
+    }
+    Ok(usize::from(report.changed()))
+}
+
+/// Read-only consistency audit: reports every problem it finds and repairs nothing.
+///
+/// # Errors
+/// Mount, I/O and corruption errors, plus [`f2fs_core::Error::NeedsRepair`] when the checkpoint counters
+/// disagree with the SIT -- a volume that `repair` can settle.
 pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
     let fs = F2fs::mount(dev)?;
     let g = *fs.geometry();

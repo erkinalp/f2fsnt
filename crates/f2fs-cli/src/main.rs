@@ -97,6 +97,14 @@ fn dispatch() -> CliResult<ExitCode> {
                 ExitCode::from(1)
             })
         }
+        // In-place repair of derived state: the operation a boot-time check performs automatically.
+        "repair" => {
+            let path = pos
+                .first()
+                .ok_or_else(|| String::from("repair: a volume path is required"))?;
+            f2fs_cli::repair(std::path::Path::new(path), &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
         "extract" => {
             let dest = pos
                 .get(2)
@@ -125,6 +133,7 @@ fn usage() {
          \x20 stat    <volume> <path>       one inode in detail\n\
          \x20 xattr   <volume> <path>       list extended attributes\n\
          \x20 check   <volume>              read-only consistency audit\n\
+         \x20 repair  <volume>              reconcile derived state so a dirty volume opens\n\
          \x20 extract <volume> <path> <dir>  copy a file or tree out of the volume\n\
          \x20 version\n\
          \n\

@@ -199,6 +199,14 @@ impl Sit {
         ))
     }
 
+    /// Does `segno` hold at least one live block?
+    #[must_use]
+    pub fn segment_is_live(&self, segno: u32) -> bool {
+        self.entries
+            .get(segno as usize)
+            .is_some_and(|e| e.valid_blocks() != 0)
+    }
+
     /// The entry for `segno`, or `None` if out of range.
     /// Replaces a segment's entry.
     ///

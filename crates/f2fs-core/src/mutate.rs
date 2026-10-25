@@ -227,6 +227,35 @@ struct BlockWrite<'a> {
     data: &'a [u8],
 }
 
+/// What an in-place repair did, so the caller can log it.
+///
+/// The pre-repair counters are kept because they are the evidence a rescue tool would want: once the
+/// volume is marked clean, nothing on disk remembers that it was ever inconsistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepairReport {
+    /// The checkpoint did not say "cleanly unmounted".
+    pub was_dirty: bool,
+    /// SIT entries applied from the checkpoint's journal (and therefore to be flushed).
+    pub journal_segments: usize,
+    /// `valid_block_count` read from the checkpoint, before reconciling.
+    pub valid_blocks_before: u64,
+    /// Sum observed from the SIT -- what the counter is set to.
+    pub valid_blocks_after: u64,
+    /// `free_segment_count` read from the checkpoint.
+    pub free_segments_before: u32,
+    /// Recomputed from the SIT and the six current segments.
+    pub free_segments_after: u32,
+}
+
+impl RepairReport {
+    /// Did anything have to change?
+    #[must_use]
+    pub const fn changed(&self) -> bool {
+        self.valid_blocks_before != self.valid_blocks_after
+            || self.free_segments_before != self.free_segments_after
+    }
+}
+
 /// Is this pointer/entry empty?  F2FS uses both `0` and `NULL_ADDR` for "nothing here".
 fn is_empty(ptr: u32) -> bool {
 ptr == 0 || ptr == NULL_ADDR
@@ -268,6 +297,30 @@ impl<'d> Writer<'d> {
     /// [`Error::Unsupported`] for a volume that is not cleanly unmounted or uses
     /// unsupported features, plus the usual mount errors.
     pub fn open(dev: &'d dyn BlockDevice) -> Result<Self> {
+        Self::open_with(dev, false).map(|(w, _)| w)
+    }
+
+    /// Opens a volume for writing, **reconciling derived state** when the journals replay into a state
+    /// that disagrees with the checkpoint's counters.
+    ///
+    /// This is the boot-path entry point: a crash leaves a volume dirty, and refusing to write it makes
+    /// a root filesystem unmountable, so what cannot be read is repaired -- but only where the repair
+    /// cannot lose data.  The rule is that **the areas are observed and the counters are derived**:
+    /// `valid_block_count` and `free_segment_count` are rewritten from the SIT, and no data block, inode
+    /// or SIT entry is ever altered.  Counters therefore only ever ratchet toward the areas; a live SIT
+    /// bit is never dropped to make a counter smaller, because that is the direction that orphans data.
+    ///
+    /// Structural disagreements still refuse: a `valid_map` contradicting its own count, a journal
+    /// segment outside the main area, or a NAT entry outside the volume cannot be reconciled without
+    /// deciding something about data, which is a tool's job, not a boot path's.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] for those structural cases, plus the usual mount errors.
+    pub fn open_repairing(dev: &'d dyn BlockDevice) -> Result<(Self, RepairReport)> {
+        Self::open_with(dev, true)
+    }
+
+    fn open_with(dev: &'d dyn BlockDevice, repair: bool) -> Result<(Self, RepairReport)> {
         if !dev.is_writable() {
             return Err(Error::ReadOnly);
         }
@@ -277,13 +330,21 @@ impl<'d> Writer<'d> {
             return Err(Error::UnsupportedFeature { feature: unsupported });
         }
         let ck = Checkpoint::read(dev, &sb)?;
-        if !ck.is_umount() {
+        let was_dirty = !ck.is_umount();
+        if was_dirty && !repair {
             return Err(Error::unsupported(
-                "volume was not cleanly unmounted; journal replay is not implemented",
+                "volume was not cleanly unmounted; the repairing entry point replays its journals",
             ));
         }
         let geo = sb.geometry;
-        let sit = Sit::load(dev, &geo, &ck)?;
+        // A repairing open reports what it observed instead of comparing, because a disagreement in
+        // the counters is reconcilable and one in an area is not.
+        let (sit, observation) = if repair {
+            let (sit, obs) = Sit::load_observed(dev, &geo, &ck)?;
+            (sit, Some(obs))
+        } else {
+            (Sit::load(dev, &geo, &ck)?, None)
+        };
         // **Journal replay.**  A checkpoint may carry NAT and SIT updates in its summary blocks
         // instead of the areas, and `mkfs.f2fs` does exactly that with its first two blocks -- which
         // is why a bare freshly formatted volume has an all-zero SIT area.  The journals are
@@ -303,7 +364,41 @@ impl<'d> Writer<'d> {
         let mut cur_data_blkoff = [0u16; 3];
         cur_data_blkoff.copy_from_slice(&ck.raw.cur_data_blkoff[..3]);
 
-        Ok(Self {
+        let mut counters = Counters {
+            valid_blocks: ck.raw.valid_block_count,
+            valid_nodes: ck.raw.valid_node_count,
+            valid_inodes: ck.raw.valid_inode_count,
+            free_segments: ck.raw.free_segment_count,
+        };
+        let mut report = RepairReport {
+            was_dirty,
+            journal_segments: journal_sit_segs.len(),
+            valid_blocks_before: counters.valid_blocks,
+            valid_blocks_after: counters.valid_blocks,
+            free_segments_before: counters.free_segments,
+            free_segments_after: counters.free_segments,
+        };
+        if let Some(obs) = observation {
+            // **Reconcile derived state to observed state.**  The SIT is what is on the volume; the
+            // counters are what a checkpoint claimed.  Only the counters move.
+            counters.valid_blocks = obs.total_valid_blocks;
+            // `free_segment_count` counts main segments the allocator may hand out: the six current
+            // segments are never free, and neither is any other segment holding a live block.
+            let current = [
+                cur_node_segno[0], cur_node_segno[1], cur_node_segno[2],
+                cur_data_segno[0], cur_data_segno[1], cur_data_segno[2],
+            ];
+            let live_not_current = (0..geo.segment_count_main)
+                .filter(|seg| sit.segment_is_live(*seg) && !current.contains(seg))
+                .count() as u32;
+            counters.free_segments = geo
+                .segment_count_main
+                .saturating_sub(crate::layout::NR_CURSEG_PERSIST_TYPE as u32)
+                .saturating_sub(live_not_current);
+            report.valid_blocks_after = counters.valid_blocks;
+            report.free_segments_after = counters.free_segments;
+        }
+        Ok((Self {
             dev,
             geo,
             next_pack: match ck.pack {
@@ -311,12 +406,7 @@ impl<'d> Writer<'d> {
                 Pack::Two => Pack::One,
             },
             next_ver: ck.raw.checkpoint_ver + 1,
-            counters: Counters {
-                valid_blocks: ck.raw.valid_block_count,
-                valid_nodes: ck.raw.valid_node_count,
-                valid_inodes: ck.raw.valid_inode_count,
-                free_segments: ck.raw.free_segment_count,
-            },
+            counters,
             next_free_nid: ck.raw.next_free_nid,
             cur_node_segno,
             cur_node_blkoff,
@@ -332,7 +422,7 @@ impl<'d> Writer<'d> {
             initial_data_blkoff: cur_data_blkoff,
             initial_node_blkoff: cur_node_blkoff,
             dirty_sit_segs: journal_sit_segs,
-        })
+        }, report))
     }
 
     /// The counters as they stand, for tests and diagnostics.
