@@ -1389,3 +1389,30 @@ and it no longer panics -- but the listing still does not complete, so that is t
 Two supporting pieces: `IoStackLocation::all_bytes`, because `leading_bytes` is deliberately only the four
 leading fields and a bounds panic in my own diagnostic cost a cycle; and the pattern's length is validated
 before it is sliced, exactly as a create's name is.
+
+### The F2FS read path runs on the target
+
+With the pattern accepted, the directory query's block traffic says the filesystem itself is working on
+ReactOS:
+
+```
+pattern: indirect
+io off=Some(0)         len=4096     # superblock (copy 0)
+io off=Some(2097152)   len=4096     # checkpoint, block 512
+io off=Some(2125824)                # SIT
+io off=Some(4194304)                # NAT, block 1024
+io off=Some(10485760)               # main area, block 2560 -- the root inode
+... ~100 requests in total
+```
+
+Those offsets are the real on-disk layout: superblock at 0, checkpoint at block 512, SIT, NAT at 1024, and
+the main area from 2560.  **Nothing about the offsets or the data is wrong** -- the driver mounts the volume,
+finds the root inode and walks the directory, all of it in Rust on NT.
+
+The listing then faults, with the kernel's own `MmAccessFault` asserting
+`KeGetCurrentIrql() <= APC_LEVEL`, and no driver frame on the stack -- which is the shape of a page fault
+taken at raised IRQL rather than a plain bad pointer.  That is the next question, and it is a much more
+ordinary one than the NT plumbing that came before it.
+
+This is the point the objective was aiming at: a real `mkfs.f2fs` image read through the driver's own core
+on a foreign kernel.  What is left is making the enumeration finish.

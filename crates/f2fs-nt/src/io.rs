@@ -26,6 +26,10 @@
 //! not have to be cleared because it is never reused, which is also why either event type
 //! would do here.
 
+/// Prints every block request, for placing a stall.  One line per read is a lot of console for a
+/// working volume, so it is a switch rather than an edit.
+const TRACE_IO: bool = false;
+
 use core::ffi::c_void;
 
 use f2fs_core::blockdev::BlockDevice;
@@ -73,6 +77,13 @@ impl IrpBlockDevice {
         // SAFETY: `KeGetCurrentIrql` reads a per-processor value; it has no preconditions and
         // is callable at any IRQL.
         let irql = unsafe { ffi::current_irql() };
+        if TRACE_IO {
+            use core::fmt::Write;
+            let mut line = crate::allocator::PanicBuffer::new();
+            let _ = write!(line, "f2fs.sys: io off={:?} len={length}\n", offset);
+            // SAFETY: NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
+            unsafe { ffi::DbgPrint(line.as_c_str()) };
+        }
         if irql != ffi::PASSIVE_LEVEL {
             // A wait above PASSIVE_LEVEL faults, so refuse instead.
             return Err(IoError::other(i64::from(
