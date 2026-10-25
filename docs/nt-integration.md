@@ -9,6 +9,34 @@ Evidence for every claim about ReactOS is a file path in `reactos/reactos` on
 
 ---
 
+## Trim, GC and the FTL: what the driver guarantees
+
+The device's erase block is the unit f2fs is shaped around: a segment is written once, front to back,
+and reclaimed whole. Three consequences govern the driver:
+
+- **We control write shape, not the FTL.** Discard is a hint the drive may ignore, cache or reorder, and
+  a full-block write may still cost an erase the FTL does internally. Correctness therefore never depends
+  on discard; the lever is sequential, segment-sized writes, which an LFS produces by construction.
+- **Trim only pays on fully free segments.** A file-level trim leaves holes inside live segments: the SIT
+  knows those blocks are free, the device cannot erase them, and nothing improves until GC empties the
+  segment. So the order is **GC, then discard** -- discard alone buys almost nothing on an LFS.
+- **Freeing is durable before discard.** A SIT bit may only be cleared after the moved pointer and its
+  summary are committed, because the FTL can reorder. Getting this backwards can erase the only copy. It
+  is the same rule as the node-block release.
+
+Consequently the Windows Optimize path maps to **Retrim** (`FSCTL_IS_TRIM_SUPPORTED`,
+`FSCTL_FILE_LEVEL_TRIM`, DSA passed down), and `FSCTL_MOVE_FILE` is declined: on an LFS a move is a
+rewrite that consumes free segments ahead of releasing the old ones and adds flash wear -- the opposite
+of optimisation. `FSCTL_GET_VOLUME_BITMAP` is served at **segment granularity**, which is the truth and
+makes "already optimised" legible rather than mysterious.
+
+A foreground GC pass (f2fs's "Insta-GC") is **not implemented**. When it is, it must be online-safe: a
+volume-level write exclusion, one victim segment per atomic unit with a commit per segment, and a
+segment budget per request so a clicked button cannot rewrite the volume. Each segment is either live or
+free, matching the erase block; and a crash mid-GC leaves a valid volume with, at worst, a leaked block
+-- which the boot-time reconcile reclaims, which is why that repair path made this safer rather than
+just faster.
+
 ## Special files, and why the default is "show it inert"
 
 f2fs can carry every POSIX file type because `i_mode` preserves the type; NT has no representation for

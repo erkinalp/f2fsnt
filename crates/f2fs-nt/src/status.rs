@@ -55,6 +55,10 @@ pub const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002u32 as NTSTATUS;
 pub const STATUS_UNRECOGNIZED_VOLUME: NTSTATUS = 0xC000_014Fu32 as NTSTATUS;
 /// `STATUS_FILE_CORRUPT_ERROR`.
 pub const STATUS_FILE_CORRUPT_ERROR: NTSTATUS = 0xC000_0102u32 as NTSTATUS;
+
+/// Verified against ReactOS `ntstatus.h`.  Dirty is *repairable*, corruption is not: this is the
+/// status the mount path returns when `open_repairing` would succeed.
+pub const STATUS_VOLUME_DIRTY: i32 = 0xC000_0806_u32 as i32;
 /// `STATUS_IO_DEVICE_ERROR`.
 pub const STATUS_IO_DEVICE_ERROR: NTSTATUS = 0xC000_0185u32 as NTSTATUS;
 /// `STATUS_INVALID_PARAMETER`.

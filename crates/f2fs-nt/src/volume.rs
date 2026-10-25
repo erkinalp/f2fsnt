@@ -102,6 +102,9 @@ pub fn ntstatus_for(error: &Error) -> i32 {
         Error::ReadOnly => ffi::STATUS_MEDIA_WRITE_PROTECTED,
         Error::OutOfRange => ffi::STATUS_INVALID_PARAMETER,
         Error::Corrupt(_) => ffi::STATUS_FILE_CORRUPT_ERROR,
+        // Dirty is repairable; corruption is not.  Falling through to STATUS_NOT_SUPPORTED hid
+        // that the repair path would have worked.
+        Error::NeedsRepair { .. } => ffi::STATUS_VOLUME_DIRTY,
         Error::BadSuperblock { .. } | Error::UnsupportedFeature { .. } => {
             ffi::STATUS_UNRECOGNIZED_VOLUME
         }
