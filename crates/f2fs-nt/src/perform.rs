@@ -320,6 +320,8 @@ pub fn set_security(
 ) -> core::result::Result<(), i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
+    // A read-only mount answers like a write-protected volume rather than pretending to write.
+    require_writable(volume)?;
 
     let parsed = crate::security::parse(descriptor).map_err(|_| status::STATUS_INVALID_SECURITY_DESCR)?;
     let Some(mount) = volume.mount.as_ref() else {
@@ -456,6 +458,8 @@ pub fn write(
 ) -> core::result::Result<usize, i32> {
     // Serialised against every other request on this volume, like the read path.
     let _held = crate::gate::enter();
+    // A read-only mount answers like a write-protected volume rather than pretending to write.
+    require_writable(volume)?;
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
@@ -489,6 +493,8 @@ pub fn set_end_of_file(
     size: u64,
 ) -> core::result::Result<(), i32> {
     let _held = crate::gate::enter();
+    // A read-only mount answers like a write-protected volume rather than pretending to write.
+    require_writable(volume)?;
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
@@ -629,6 +635,10 @@ pub fn create(
 ) -> core::result::Result<Outcome, i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
+    // Opening an existing file is a read; anything that would create or replace is a write.
+    if step != Step::Open {
+        require_writable(volume)?;
+    }
 
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
@@ -810,6 +820,46 @@ pub fn with_mount(facts: crate::serve::VolumeFacts, mount: Mount) -> VolumeConte
     VolumeContext { facts, mount: Some(mount), ..Default::default() }
 }
 
+/// How a volume ends up mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Repaired if it needed it; fully usable.
+    ReadWrite,
+    /// Too damaged to repair losslessly: readable, and writes refused.
+    ReadOnly,
+}
+
+/// Decides how to mount a volume: **repair if that is enough, otherwise read-only, never nothing.**
+///
+/// A power cut can leave damage that no loss-free repair can fix.  Refusing to mount then turns a
+/// filesystem problem into a machine that will not boot, which is the worst available outcome; mounting
+/// read-only keeps the system usable and the data readable, and lets a tool run later with the volume
+/// quiescent.
+pub fn mount_and_repair(
+    device: &dyn BlockDevice,
+) -> (Access, Option<f2fs_core::RepairReport>) {
+    match repair_at_mount(device) {
+        Ok(report) => (Access::ReadWrite, report),
+        // Nothing was written on this path: `open_repairing` refuses before committing.
+        Err(_status) => (Access::ReadOnly, None),
+    }
+}
+
+/// The decision alone, for callers that do not need the report.
+#[must_use]
+pub fn mount_access(device: &dyn BlockDevice) -> Access {
+    mount_and_repair(device).0
+}
+
+/// Refuses a write on a read-only mount, the way a write-protected volume answers.
+fn require_writable(volume: &VolumeContext) -> core::result::Result<(), i32> {
+    if volume.read_only {
+        Err(status::STATUS_MEDIA_WRITE_PROTECTED)
+    } else {
+        Ok(())
+    }
+}
+
 /// Reconciles a volume left dirty by a crash, before it is mounted.
 ///
 /// This is the boot path's decision, kept out of `leak` so it is testable on the host: a crash leaves
@@ -889,6 +939,58 @@ pub fn verify(mount: &Mount) -> core::result::Result<(), i32> {
 
 #[cfg(test)]
 mod tests {
+    /// **No black screen after a power cut.**  Damage that no loss-free repair can fix must not stop the
+    /// volume mounting: it mounts read-only, the user gets their files, and writes answer
+    /// `STATUS_MEDIA_WRITE_PROTECTED` instead of making it worse.
+    #[test]
+    fn a_structurally_corrupt_volume_mounts_read_only() {
+        use f2fs_core::blockdev::VecDevice;
+
+        let dev = VecDevice::zeroed(16384);
+        f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).unwrap();
+        assert_eq!(mount_access(&dev), Access::ReadWrite, "a healthy volume is writable");
+
+        // Corrupt a SIT entry's `valid_map` so its popcount disagrees with its own count.  That is a
+        // structural contradiction: there is no loss-free way to decide which half is right.
+        let sb = f2fs_core::Superblock::read(&dev).expect("superblock");
+        let sit_at = u64::from(sb.geometry.sit_blkaddr);
+        let mut block = alloc::vec![0u8; f2fs_core::BLK_SIZE];
+        dev.read_block(sit_at, &mut block).expect("read the SIT");
+        block[2] ^= 0x0f; // first entry: vblocks is 2 bytes, valid_map starts at +2
+        dev.write_block(sit_at, &block).expect("write the SIT");
+
+        assert!(repair_at_mount(&dev).is_err(), "the repair must refuse it, not guess");
+        assert_eq!(
+            mount_access(&dev),
+            Access::ReadOnly,
+            "but it must still mount, read-only"
+        );
+        // And the attempt wrote nothing: the corruption is still exactly where it was.
+        let mut after = alloc::vec![0u8; f2fs_core::BLK_SIZE];
+        dev.read_block(sit_at, &mut after).expect("re-read");
+        assert_eq!(after[2], block[2], "a read-only mount does not touch the volume");
+    }
+
+    /// A read-only mount must **answer like a write-protected volume**, not fail oddly and not write.
+    #[test]
+    fn a_read_only_mount_refuses_writes() {
+        use f2fs_core::blockdev::VecDevice;
+
+        let dev = VecDevice::zeroed(16384);
+        f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).unwrap();
+        let boxed: alloc::boxed::Box<dyn BlockDevice> = alloc::boxed::Box::new(dev);
+        let mount = leak(boxed, 3).expect("mount");
+        let mut volume = with_mount(crate::serve::VolumeFacts::default(), mount);
+        volume.read_only = true;
+
+        let status = write(&volume, 3, 0, b"x").expect_err("a read-only mount refuses writes");
+        assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
+        let status = set_end_of_file(&volume, 3, 0).expect_err("truncate too");
+        assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
+        // Reading is what the volume is still for, so it must not be gated with the writes.
+        let _ = read(&volume, 3, 0, &mut [0u8; 1]);
+    }
+
     /// **The boot path, on the host.**  A torn commit leaves the checkpoint counters disagreeing with
     /// the areas; the strict entry point refuses such a volume, which on a root filesystem means it
     /// cannot boot.  The mount-time repair reconciles the counters *from* the SIT -- it touches no

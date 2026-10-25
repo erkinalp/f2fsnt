@@ -25,6 +25,13 @@ pub struct VolumeContext {
     pub facts: VolumeFacts,
     /// The volume's size in blocks, for the bounds every read and write is checked against.
     pub total_blocks: u64,
+    /// Set when the volume could not be repaired and was mounted **read-only** instead of refused.
+    ///
+    /// A power cut can leave a volume whose damage no loss-free repair can fix, and refusing to mount
+    /// it turns that into a machine that will not boot.  Mounting it read-only gives the user a
+    /// readable volume and a system that starts, and every write answers
+    /// `STATUS_MEDIA_WRITE_PROTECTED` instead of corrupting it further.
+    pub read_only: bool,
     /// The mounted volume, once `IRP_MN_MOUNT_VOLUME` has claimed one.  `None` means attached but
     /// not mounted, and every operation that needs the tree refuses rather than guessing.
     pub mount: Option<crate::perform::Mount>,

@@ -1189,21 +1189,37 @@ unsafe extern "system" fn mount_body(
         alloc::boxed::Box::new(crate::io::IrpBlockDevice::new(disk, block_count, true));
     // Before the volume is mounted: reconcile a volume a crash left dirty, so a root filesystem can
     // boot from it.  A structural disagreement fails the mount with the mapped status instead.
-    match crate::perform::repair_at_mount(unsafe { &*device }) {
-        Ok(Some(_report)) => {
-            // The numbers belong in the event log; `IoWriteErrorLogEntry` needs its offsets measured
-            // first, so for now the fact is recorded and `f2fsnt repair` reports the figures.
-            //
+    // **Enter the volume, read-write if it can be trusted and read-only if it cannot.**  Repairing
+    // what is repairable without touching data comes first; a volume whose damage no loss-free repair
+    // can fix mounts read-only instead of being refused, because a filesystem problem must not become
+    // a machine that will not boot.
+    let read_only = match crate::perform::mount_and_repair(unsafe { &*device }) {
+        (crate::perform::Access::ReadWrite, report) => {
+            if report.is_some() {
+                // The numbers belong in the event log; `IoWriteErrorLogEntry` needs its offsets
+                // measured first, so for now the fact is recorded and `f2fsnt repair` reports them.
+                //
+                // SAFETY: a NUL-terminated byte string with no format arguments.
+                unsafe {
+                    crate::ffi::DbgPrint(
+                        b"f2fs: dirty volume reconciled at mount; one clean checkpoint written\0"
+                            .as_ptr(),
+                    );
+                }
+            }
+            false
+        }
+        (crate::perform::Access::ReadOnly, _) => {
             // SAFETY: a NUL-terminated byte string with no format arguments.
             unsafe {
                 crate::ffi::DbgPrint(
-                    b"f2fs: dirty volume reconciled at mount; one clean checkpoint written\0".as_ptr(),
+                    b"f2fs: volume could not be repaired; mounting READ-ONLY, writes will be refused\0"
+                        .as_ptr(),
                 );
             }
+            true
         }
-        Ok(None) => {}
-        Err(status) => return status,
-    }
+    };
     let mount = match crate::perform::leak(device, 3) {
         Ok(mount) => mount,
         Err(status) => return unsafe { fail(irp, status) },
@@ -1223,7 +1239,12 @@ unsafe extern "system" fn mount_body(
         // and a garbage vtable.  It panicked on the first real mount.
         core::ptr::write(
             extension,
-            VolumeContext { facts, total_blocks: block_count, mount: Some(mount) },
+            VolumeContext {
+                facts,
+                total_blocks: block_count,
+                mount: Some(mount),
+                read_only,
+            },
         );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.
         (*vpb).set_device_object(volume);
