@@ -172,6 +172,15 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     if name.is_null() {
         return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
     }
+    // Printed because the create is where the kernel's memory-manager assertion lands, and the
+    // question is which of these two pointers is wrong before the first block read is ever issued.
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: create file={file:p} name={name:p}");
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     // SAFETY: a `FILE_OBJECT`'s name buffer holds `Length` readable bytes while its request is
     // being handled.
     let units = unsafe { (*name).as_units() };
@@ -644,6 +653,15 @@ static IMPLEMENTED: [(u8, IrpHandler); 11] = [
     (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
 ];
 
+/// Prints a handler's completion, pairing with [`trace_entry`].
+fn trace_exit(major: u8, status: i32) {
+    use core::fmt::Write;
+    let mut line = crate::allocator::PanicBuffer::new();
+    let _ = write!(line, "f2fs.sys: exit major={major} status={status:#010x}\n");
+    // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
+    unsafe { ffi::DbgPrint(line.as_c_str()) };
+}
+
 /// Prints one line to the kernel debugger, so a run can be read rather than guessed at.
 ///
 /// `DbgPrint` takes a C string, and formatting without the allocator is the same problem the panic
@@ -651,7 +669,7 @@ static IMPLEMENTED: [(u8, IrpHandler); 11] = [
 fn trace_entry(major: u8, irql: u8) {
     use core::fmt::Write;
     let mut line = crate::allocator::PanicBuffer::new();
-    let _ = write!(line, "f2fs.sys: entry major={major} irql={irql}");
+    let _ = write!(line, "f2fs.sys: entry major={major} irql={irql}\n");
     // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
     unsafe { ffi::DbgPrint(line.as_c_str()) };
 }
@@ -683,10 +701,15 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
         .map(|(_, handler)| *handler);
     let mut args = DispatchArgs { device, irp_ptr, handler };
     // SAFETY: PASSIVE_LEVEL with interrupts enabled, which is where the I/O manager calls a driver.
-    match unsafe { crate::bigstack::run_status((&raw mut args).cast(), DispatchArgs::run) } {
+    let status = match unsafe { crate::bigstack::run_status((&raw mut args).cast(), DispatchArgs::run) }
+    {
         Some(status) => status,
         None => unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) },
-    }
+    };
+    // Paired with `trace_entry`: a handler that prints `entry` but never `exit` is one that did not
+    // return, and that distinction is what separates "this driver broke" from "the kernel did".
+    trace_exit(major, status);
+    status
 }
 
 /// What [`through_big_stack`] hands to the handler it runs.

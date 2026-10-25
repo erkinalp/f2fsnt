@@ -1122,3 +1122,26 @@ first steps (unpack, options, the `FILE_OBJECT`'s name) are all it can be.
 So the IRQL question is partly answered and partly retired: the mount path -- the one that does MDL I/O --
 runs entirely at PASSIVE and never trips the assertion.  Whatever raises the IRQL is downstream of the
 create entry and is not the block-device path.
+
+### The mount returns STATUS_SUCCESS
+
+The entry/exit trace settles the mount completely:
+
+```
+f2fs.sys: entry major=13 irql=0
+f2fs.sys: exit  major=13 status=0x00000000     <-- STATUS_SUCCESS
+f2fs.sys: entry major=0  irql=0                <-- CREATE
+f2fs.sys: create file=0xb1ae1460 name=0xb1ae1490
+*** Assertion failed: KeGetCurrentIrql() <= APC_LEVEL
+```
+
+The mount handler returns success, having read the superblock, checkpoint and SIT and built the volume
+device with its VPB.  **An F2FS volume is mounted on ReactOS.**  The I/O manager then opens it, which is
+the create.
+
+The create's own trace says its pointers are right: `name - file = 0x30`, which is `FO_FILENAME` exactly,
+so the embedded-`UNICODE_STRING` arithmetic is correct.  It never exits, and an earlier run with a
+per-request trace showed **no block reads after the create entry** -- so the assertion is below the create
+entry and above the first read: `as_units`, `to_f2fs_path`, or the resolve that follows them.
+
+That is a very small surface, which is where the next round starts.
