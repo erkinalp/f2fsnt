@@ -1341,3 +1341,28 @@ which is the first thing in this whole bring-up that exercises the filesystem's 
 request rather than from the mount.
 
 That is the right place to be: everything above it is NT plumbing that now works.
+
+### The directory query reaches the listing, and the pattern it is given is not a `UNICODE_STRING`
+
+Stage traces put the query's failure past every check:
+
+```
+dirctl: entered / class ok / length=16384 / context ok / volume ok
+dirctl user=0x223698 system=0xb1a39000
+dirctl: buffered
+pattern length=65224 maximum=45475 buffer=0x3
+exit major=12 status=0xc0000033
+```
+
+The request is well formed and has both buffers, and then the **pattern** reads as nonsense: a length of
+65224, a maximum of 45475, and a buffer of `0x3`.  `0xB1A3` in the "maximum" is the high half of a kernel
+pointer, which says the bytes at `Parameters.QueryDirectory.FileName` are not the `UNICODE_STRING` this
+code assumes -- either the offset is wrong for i386 or ReactOS puts something else there.
+
+It used to *panic* on those bytes (`slice::from_raw_parts` precondition, via `as_units`), so the query now
+validates the pattern's length exactly as a create's name is validated and returns
+`OBJECT_NAME_INVALID` instead.  A refusal is honest where a panic is not, and the next round starts by
+reading the parameter block rather than assuming its layout.
+
+This is the same lesson as `IoStatus`: an offset that is right on the development machine and wrong on the
+target, discovered by printing the bytes rather than by reasoning about them.

@@ -671,15 +671,36 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     }
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
-    note("dirctl: buffered");
     };
+    note("dirctl: buffered");
     // The caller's pattern, if this is the first query rather than a continuation.
     let pattern_pointer = stack.query_directory_pattern();
     let pattern = if pattern_pointer.is_null() {
         None
     } else {
         // SAFETY: the parameter is a `PUNICODE_STRING` the I/O manager owns for this request.
-        let units = unsafe { (*pattern_pointer.cast::<irp::UnicodeString>()).as_units() };
+        let pattern_name = unsafe { &*pattern_pointer.cast::<irp::UnicodeString>() };
+        // **Validated before it is sliced**, exactly as a create's name is: `as_units` builds a slice
+        // from `Length`, and a corrupt one violates `from_raw_parts`'s preconditions -- which is the
+        // panic that took the directory query down, not a plain wrong answer.
+        let (length, maximum) =
+            unsafe { (pattern_name.byte_length(), pattern_name.maximum_length()) };
+        {
+            use core::fmt::Write;
+            let mut line = crate::allocator::PanicBuffer::new();
+            let _ = write!(
+                line,
+                "f2fs.sys: pattern length={length} maximum={maximum} buffer={:p}\n",
+                unsafe { pattern_name.buffer() }
+            );
+            // SAFETY: NUL-terminated by `as_c_str`.
+            unsafe { ffi::DbgPrint(line.as_c_str()) };
+        }
+        if !crate::create::name_length_is_plausible(length, maximum) {
+            return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+        }
+        // SAFETY: `Length` has just been checked against `MaximumLength` and a page.
+        let units = unsafe { pattern_name.as_units() };
         Some(String::from_utf16_lossy(units))
     };
     let listing = match crate::perform::read_directory(
