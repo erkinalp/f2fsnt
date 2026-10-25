@@ -71,6 +71,15 @@ impl IoStackLocation {
         self.bytes[..4].try_into().expect("four bytes")
     }
 
+    /// The whole stack location, for reading a `Parameters` layout off a live request.
+    ///
+    /// `leading_bytes` is deliberately only the four leading fields; this is the rest, and it exists
+    /// because guessing at an offset is what cost two rounds (see `docs/nt-integration.md`).
+    #[must_use]
+    pub fn all_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     fn u32_at(&self, offset: usize) -> u32 {
         u32::from_le_bytes(
             self.bytes[offset..offset + 4].try_into().expect("four bytes"),

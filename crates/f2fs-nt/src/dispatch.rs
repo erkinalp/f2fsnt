@@ -673,29 +673,55 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     note("dirctl: buffered");
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let bytes = stack.all_bytes();
+        let word = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let _ = write!(
+            line,
+            "f2fs.sys: params @8={:#010x} @12={:#010x} @16={:#010x} @20={:#010x} ptr={:#010x}\n",
+            word(8),
+            word(12),
+            word(16),
+            word(20),
+            stack.query_directory_pattern() as usize
+        );
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     // The caller's pattern, if this is the first query rather than a continuation.
     let pattern_pointer = stack.query_directory_pattern();
     let pattern = if pattern_pointer.is_null() {
         None
     } else {
-        // SAFETY: the parameter is a `PUNICODE_STRING` the I/O manager owns for this request.
-        let pattern_name = unsafe { &*pattern_pointer.cast::<irp::UnicodeString>() };
-        // **Validated before it is sliced**, exactly as a create's name is: `as_units` builds a slice
-        // from `Length`, and a corrupt one violates `from_raw_parts`'s preconditions -- which is the
-        // panic that took the directory query down, not a plain wrong answer.
+        // **Two layouts are in play.**  The documented `Parameters.QueryDirectory` embeds a
+        // `UNICODE_STRING`, and ReactOS 0.4.16 puts a *pointer* there instead -- measured: the word at
+        // the documented offset is `0xb1a545e8`, a kernel address, not a length.  Take the embedded
+        // form when it is plausible and follow the pointer when it is not, so neither guess can make
+        // the driver walk memory (that was the `from_raw_parts` panic this replaces).
+        // SAFETY: the parameter belongs to this request and the I/O manager keeps it live.
+        let embedded = unsafe { &*pattern_pointer.cast::<irp::UnicodeString>() };
+        let plausible = |string: &irp::UnicodeString| {
+            let (length, maximum) = unsafe { (string.byte_length(), string.maximum_length()) };
+            crate::create::name_length_is_plausible(length, maximum)
+        };
+        let pattern_name = if plausible(embedded) {
+            embedded
+        } else {
+            // SAFETY: the same slot, read as what ReactOS actually stores there.
+            let indirect = unsafe { *(pattern_pointer.cast::<*const irp::UnicodeString>()) };
+            if indirect.is_null() {
+                return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+            }
+            // SAFETY: a `UNICODE_STRING` the I/O manager owns for this request.
+            unsafe { &*indirect }
+        };
+        note(if core::ptr::eq(pattern_name, embedded) { "pattern: embedded" } else { "pattern: indirect" });
         let (length, maximum) =
             unsafe { (pattern_name.byte_length(), pattern_name.maximum_length()) };
-        {
-            use core::fmt::Write;
-            let mut line = crate::allocator::PanicBuffer::new();
-            let _ = write!(
-                line,
-                "f2fs.sys: pattern length={length} maximum={maximum} buffer={:p}\n",
-                unsafe { pattern_name.buffer() }
-            );
-            // SAFETY: NUL-terminated by `as_c_str`.
-            unsafe { ffi::DbgPrint(line.as_c_str()) };
-        }
         if !crate::create::name_length_is_plausible(length, maximum) {
             return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
         }

@@ -1366,3 +1366,26 @@ reading the parameter block rather than assuming its layout.
 
 This is the same lesson as `IoStatus`: an offset that is right on the development machine and wrong on the
 target, discovered by printing the bytes rather than by reasoning about them.
+
+### ReactOS puts a *pointer* at `Parameters.QueryDirectory.FileName`
+
+Reading the parameter words off a live request settled the layout question:
+
+```
+params @8=0xb1a545e8 @12=0x00000003 @16=0x00000000 @20=0xb1a4fea0 ptr=0xb2030d6c
+pattern length=17896 maximum=45477 buffer=0x3
+```
+
+`@8` is the documented offset of the embedded `UNICODE_STRING`'s `Length`/`MaximumLength`, and it holds
+**`0xb1a545e8`** -- a kernel address, not a length.  So ReactOS 0.4.16 stores a `PUNICODE_STRING` there
+where the DDK describes an embedded `UNICODE_STRING`.  (Two rounds of "the offset must be wrong" were the
+wrong hypothesis: the offset is right and the *shape* is different.)
+
+The driver now takes the embedded form when its length is plausible and follows the pointer when it is not,
+which is the only way to be right for both without a version check, and it logs which it used
+(`pattern: embedded` / `pattern: indirect`).  It takes the indirect path on ReactOS, the query proceeds,
+and it no longer panics -- but the listing still does not complete, so that is the next thing.
+
+Two supporting pieces: `IoStackLocation::all_bytes`, because `leading_bytes` is deliberately only the four
+leading fields and a bounds panic in my own diagnostic cost a cycle; and the pattern's length is validated
+before it is sliced, exactly as a create's name is.
