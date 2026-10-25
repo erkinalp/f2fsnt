@@ -1071,6 +1071,14 @@ mod tests {
         let facts = facts_of(&device).expect("facts");
         assert_eq!(facts.total_units, 16384, "the volume is the image");
         assert_eq!(facts.total_units * 4096, 16384 * 4096, "and a unit is a 4096-byte block");
+        // The free figure a caller prints is `available_units * sectors_per_unit * bytes_per_sector`;
+        // whatever that product is, it must never exceed the volume itself.
+        let free_bytes = facts.available_units * u64::from(facts.sectors_per_unit) * u64::from(facts.bytes_per_sector);
+        assert!(
+            free_bytes <= facts.total_units * 4096,
+            "free {free_bytes} exceeds the volume's {} bytes",
+            facts.total_units * 4096
+        );
         assert!(facts.available_units > 0, "a fresh volume has free space");
         assert!(facts.available_units <= facts.total_units);
         assert_eq!(

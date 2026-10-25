@@ -1,5 +1,8 @@
 # f2fsnt
 
+**Where it stands today: [STATUS.md](STATUS.md)** -- what works, what does not, and the evidence for each.
+
+
 An F2FS filesystem for Windows NT and ReactOS, written from scratch in
 idiomatic Rust against the Linux reference implementation.
 

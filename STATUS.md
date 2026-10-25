@@ -1,0 +1,60 @@
+# f2fsnt -- where it stands
+
+An F2FS implementation in Rust: a platform-independent core, and an NT kernel driver that mounts a real
+`mkfs.f2fs` image on ReactOS and lists its root. This file is the honest summary -- what works, what does
+not, and how each claim is checked.
+
+## What works, with the evidence
+
+| Capability | Evidence |
+| --- | --- |
+| Core read path: superblock, checkpoint, NAT, SIT, SSA, node, inode, dentry, data | 162 core tests, oracles against `dump.f2fs`/`fsck.f2fs` on real images |
+| Core write path: create, mkdir, write, truncate, unlink, rmdir, rename, xattr, commit | same suite; every written image re-checked with `fsck.f2fs` |
+| NT kernel driver loads and registers | VM: `f2fs.sys: registered as a filesystem; majors=17 handlers=13` |
+| Mounts a real image | VM: mount returns `STATUS_SUCCESS` after reading superblock, checkpoint and SIT |
+| Opens the root (inode 3) | VM: `create completing ino=3 action=1` |
+| Enumerates the root | VM: `dir D:\` prints `Directory of D:\` with the entry table |
+| ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
+| `FILE_PERSISTENT_ACLS` claimed | volume attributes; the flag was withheld for 70 rounds until the round trip existed |
+
+`scripts/gate.sh` runs every suite, clippy, and both driver images; it is the arbiter, and a commit only
+lands with it green.
+
+## What does not work yet
+
+* **The listing's entries have no names** and a zero timestamp.  The record layout itself is verified
+  against `dump.f2fs` by the oracle suite, so the defect is in what the driver passes to the record builder,
+  not in the layout.
+* **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
+  `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`; the number printed
+  is larger than any 256 MB volume can be, so either the cast or the value it casts is wrong.
+* **File data has not been read or written through the driver.**  `IRP_MJ_READ` and `IRP_MJ_WRITE` both
+  complete with `STATUS_SUCCESS`, but no test reads a file's contents through the driver and compares them
+  with the image.  Until that exists, "read+write path" is a claim about the core, not about NT.
+* **`uf2fs.dll` does not exist.**  The objective allows "WinFsp **and/or** NT kernel driver", and the kernel
+  driver is the one that exists; the WinFsp SDK is not on this machine.
+* **VSS shadow copies, the property page, the libparted plugin, `FormatEx`/`ChkdskEx`** are all unstarted.
+
+## Where the driver has been
+
+Seventy-three rounds of bring-up produced eighteen distinct defects, **every one invisible on an x86-64
+host**: decorated imports, an unexported kernel routine, a `&mut` that lied about exclusivity, four
+pointer-width reads, five literal x86-64 offsets, two embedded structs read as pointers, a 4 KB-frame stack
+overflow in a 12 KB kernel stack, a pool stack overrun, an uninitialised volume gate, and a `DbgPrint` after
+`IoCompleteRequest` at a raised IRQL -- that last one being a bug in the diagnostics rather than the driver.
+
+The pattern is worth stating because it is the project's main lesson: **an offset or a width that is right
+on the development machine and wrong on the target**.  Two rounds of that were found by printing the bytes
+rather than reasoning about them, and one was three rounds of debugging an instrument.
+
+## How to run it
+
+```
+scripts/gate.sh                       # every test, clippy, both driver images
+OPT_LEVEL=0 JOBS=1 scripts/build-driver.sh i686    # the VM build (see docs/nt-integration.md)
+docs/vm-runbook.md                    # the ReactOS VM recipe, and the traps
+scripts/stack-budget.py <image>       # frame sizes, because a kernel stack is 12 KB
+```
+
+The i386 driver must be built at `-O0`: at `-O1` and above the `IoCompleteRequest` import disappears, which
+is a codegen problem this project documented rather than worked around.
