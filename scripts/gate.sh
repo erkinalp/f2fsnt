@@ -46,6 +46,15 @@ for crate in f2fs-core f2fs-host f2fs-cli f2fs-install f2fs-nt; do
 done
 
 # The suites that must exist, by name, so a dropped one is a failure rather than a smaller number.
+# `cargo test` builds test binaries; it does not build the executable a user runs.  Without this the
+# gate could stay green while `target/debug/f2fsnt` was stale -- which happened, and sent a review chasing
+# a bug that was already fixed.  A green gate has to mean the artefact builds.
+if ! build_out=$(cargo build -j "$JOBS" -p f2fs-cli 2>&1); then
+    echo "GATE FAIL: the CLI binary does not build"
+    printf '%s\n' "$build_out" | tail -20
+    fail=1
+fi
+
 host_out=$(cargo test -j "$JOBS" -p f2fs-host 2>&1)
 for suite in oracle; do
     if ! grep -q "tests/$suite.rs" <<<"$host_out"; then

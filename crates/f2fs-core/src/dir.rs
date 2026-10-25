@@ -32,7 +32,7 @@
 //! bounds the levels searched.
 
 use crate::error::{Error, FsError, Result};
-use crate::layout::{BLK_SIZE, DENTRY_OFF, F2FS_NAME_LEN, F2fsDirEntry, F2fsInode, FILENAME_OFF, InodeLayout, MAX_DIR_BUCKETS, MAX_DIR_HASH_DEPTH, NR_DENTRY_IN_BLOCK, dentry_slots};
+use crate::layout::{BLK_SIZE, DENTRY_OFF, F2FS_NAME_LEN, F2fsDirEntry, FILENAME_OFF, InodeLayout, MAX_DIR_BUCKETS, MAX_DIR_HASH_DEPTH, NR_DENTRY_IN_BLOCK, dentry_slots};
 
 /// `F2FS_FT_*`, the file type stored in a directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +105,7 @@ impl<'a> DentryView<'a> {
     /// A view over an inode's inline dentry area.
     ///
     /// `area` must be the inline data region, i.e. starting at
-    /// [`F2fsInode::inline_data_offset`] of the node body.
+    /// [`crate::layout::F2fsInode::inline_data_offset`] of the node body.
     #[must_use]
     pub fn inline(layout: &InodeLayout, area: &'a [u8]) -> Self {
         // **Geometry from the resolved layout, never from the raw inode.**  `i_inline_xattr_size` is
