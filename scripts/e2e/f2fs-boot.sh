@@ -143,6 +143,56 @@ e2e_linux_probe_payload() {
 
 # Build an f2fs volume image at $1 from directory $2 (size MiB $3, label $4), populated with
 # sload.f2fs, and refuse to hand back something that is not an f2fs volume.
+# The same volume, made the way a user gets one: by `f2fsnt install`, the installer whose writer is the NT
+# driver's engine.  The harness wants a bare volume image for partition 2, so this installs into a small
+# throwaway disk and cuts the f2fs partition back out -- which also means every journey using it exercises
+# the installer's partition table, formatter and payload copy on the way.
+e2e_build_f2fs_volume_via_installer() {
+    local out=$1 src=$2 size_mib=$3 label=$4
+    local root tool work disk
+    root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+    tool=$root/target/debug/f2fsnt
+    work=$(dirname "$out")
+    disk=$work/install-disk.img
+    : "$label"   # `f2fsnt install` sets its own labels; kept in the signature for call-site symmetry
+    if [[ ! -x $tool ]]; then
+        printf '[e2e] error: %s is not built (cargo build -p f2fs-cli)\n' "$tool" >&2
+        return 1
+    fi
+    truncate -s "$(( size_mib + 48 ))M" "$disk" || return 1
+    if ! "$tool" install "$disk" --payload="$src" >"$out.install.log" 2>&1; then
+        cat "$out.install.log"
+        printf '[e2e] error: f2fsnt install failed (see %s)\n' "$out.install.log" >&2
+        return 1
+    fi
+    python3 - "$disk" "$out" "$size_mib" <<'EXTRACT'
+import struct, sys
+disk, out, want_mib = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(disk, "rb") as f:
+    f.seek(512); hdr = f.read(512)
+    if hdr[0:8] != b"EFI PART":
+        sys.exit("no GPT header at LBA 1")
+    entries_lba = struct.unpack_from("<Q", hdr, 72)[0]
+    f.seek(entries_lba * 512); entries = f.read(256)
+    first = struct.unpack_from("<Q", entries, 128 + 32)[0]
+    last = struct.unpack_from("<Q", entries, 128 + 40)[0]
+    f.seek(first * 512)
+    # The harness wants a volume of the size the journey asks for; the installer's partition may be larger
+    # (it decides its own boot-partition and tail sizes).  Everything beyond the superblock's block_count
+    # is outside the volume, so taking the first want_mib is exact rather than lossy.
+    remaining = min((last - first + 1) * 512, want_mib << 20)
+    with open(out, "wb") as o:
+        while remaining > 0:
+            chunk = f.read(min(1 << 20, remaining))
+            if not chunk:
+                sys.exit("short read while extracting the volume")
+            o.write(chunk)
+            remaining -= len(chunk)
+print("extracted the f2fs partition: %d bytes from LBA %d" % (min((last - first + 1) * 512, want_mib << 20), first))
+EXTRACT
+    printf 'wrote %s: %s MiB f2fs via f2fsnt install, populated from %s\n' "$out" "$size_mib" "$src"
+}
+
 e2e_build_f2fs_volume() {
     local out=$1 src=$2 size_mib=$3 label=$4
     mkdir -p "$(dirname "$out")"

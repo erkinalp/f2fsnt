@@ -81,7 +81,7 @@ INI
     rm -rf "$work/volume" && mkdir -p "$work/volume"
     # Stored upper case: this is what the installer would have written.
     cp "$payload" "$work/volume/PAYLOAD.BIN" || return 1
-    e2e_build_f2fs_volume "$work/payload.img" "$work/volume" \
+    e2e_build_f2fs_volume_via_installer "$work/payload.img" "$work/volume" \
         $(( JOURNEY_PART2_SECTORS / 2048 )) E2ECASE || return 1
     return 0
 }

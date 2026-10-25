@@ -72,7 +72,7 @@ INI
 
     rm -rf "$work/volume" && mkdir -p "$work/volume"
     cp "$payload" "$work/volume/PAYLOAD.BIN" || return 1
-    e2e_build_f2fs_volume "$work/payload.img" "$work/volume" \
+    e2e_build_f2fs_volume_via_installer "$work/payload.img" "$work/volume" \
         $(( JOURNEY_PART2_SECTORS / 2048 )) E2ECRASH || return 1
 
     # Clear CP_UMOUNT_FLAG in both packs and recompute each pack's checksum, so the volume reads as one a
