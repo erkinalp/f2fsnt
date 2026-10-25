@@ -1,0 +1,263 @@
+# The end-to-end boot test: FreeLoader reads a payload off a volume
+
+This is the harness that answers one question with the machine instead of with reasoning:
+**does FreeLoader, booted by the BIOS from the boot partition, actually read a file from the
+second partition and transfer control to it?** In Phase 2 the second partition is f2fs, and the
+same chain is the acceptance test for `contrib/freeldr-f2fs/`.
+
+It is deliberately not part of `scripts/gate.sh`: a boot test needs QEMU and a few seconds of
+wall clock, so it runs on demand, by name, and each journey builds its own disk image.
+
+```mermaid
+flowchart LR
+    A["BIOS (SeaBIOS)<br/>LBA 0"] --> B["MBR<br/>dosmbr.S, assembled here"]
+    B -->|"reads the active partition's<br/>first 4 sectors to 0:7C00<br/>DL = 0x80"| C["VBR<br/>fat.S, assembled here"]
+    C -->|"reads FREELDR.SYS<br/>into 0000:F800"| D["FREELDR.SYS<br/>stage 1"]
+    D -->|"mounts the boot FAT volume,<br/>loads and calls ROSLOAD.EXE"| E["ROSLOAD.EXE<br/>stage 2, the boot manager"]
+    E -->|"reads freeldr.ini,<br/>then opens BootSectorFile on<br/>partition(2)"| F["payload partition<br/>FAT today, f2fs in Phase 2"]
+    F -->|"512 bytes to 0:7C00,<br/>0xAA55 check, jump"| G["PAYLOAD.BIN<br/>prints E2E:PAYLOAD:ALIVE"]
+```
+
+The payload is the only component that can print the pass marker, and its bytes exist only on
+the second partition, so a green run cannot be produced by loader progress messages alone.
+
+## Running it
+
+```sh
+# one-time (and after changing the FreeLoader source or the toolchain):
+scripts/e2e/f2fs-boot.sh prepare
+
+scripts/e2e/f2fs-boot.sh list                    # journeys, risk, phase, pending reasons
+scripts/e2e/f2fs-boot.sh run 01-fat-payload-probe
+scripts/e2e/f2fs-boot.sh all                     # every implemented journey + a pending summary
+
+# options
+--keep          keep the disk image on success (it is always kept on failure)
+--dry-run       build and assemble the image, do not boot it
+--verbose       print the freeldr.ini and the exact QEMU command
+--timeout N     override the journey's hard timeout
+--accel kvm|tcg force an accelerator (default: kvm when /dev/kvm is usable, else tcg)
+--boot-files D  use a FreeLoader build from directory D instead of the reference extraction
+--freeldr-image IMG, --libernt-src DIR, --image-offset BYTES
+                where to take the reference FreeLoader and the boot-sector sources from
+```
+
+Exit codes: `0` pass, `1` fail (with the serial log, image and QEMU command printed),
+`2` usage/configuration problem, `77` journey declared pending.
+
+`E2E_CACHE` relocates the cache and run directory (default `<repo>/target/e2e`, gitignored).
+Everything else is fixed: same partition geometry, same MBR/VBR bytes, same volume serial and
+timestamps, so **two runs of the same journey produce byte-identical images** (verified: two
+consecutive runs of journey 01 gave `sha256 1028ac70…8e5f8d` for both).
+
+### What must be on the host
+
+`qemu-system-x86_64` (10.2 here), `python3` (3.11+ for `diskimg.py`), `nasm` (the probe
+payload), `gcc`/`ld`/`objcopy` (the boot sectors), and — only if you want the reference
+FreeLoader extracted rather than supplied — an image that carries it (`/var/tmp/libernt/ReactOS.img`
+by default). `mkfs.f2fs`/`sload.f2fs` are needed by Phase 2 journeys only.
+
+There is **no mtools on this host and no root**, which is why `scripts/e2e/diskimg.py` exists:
+it writes FAT16/FAT32 volumes and MBRs from nothing but the standard library. Its `self-test`
+covers the FAT16 and FAT32 round trips, subdirectories, cluster geometry, determinism and the
+partition-table encoding; every image it writes in the harness is additionally read back with
+its own reader before booting, and its output was cross-checked against `7z` as an independent
+FAT reader (both agree: file system, cluster size, file name, size).
+
+## The disk the harness builds
+
+| piece | value | why |
+|---|---|---|
+| sector size | 512 B | what both the boot code and QEMU's IDE assume |
+| partition 1 | LBA 2048, 16 MiB, type 0x06, **active** | FAT16, holds `FREELDR.SYS`, `ROSLOAD.EXE`, `FREELDR.INI` |
+| partition 2 | LBA 34816, size per journey, type 0x06 (FAT) or 0x83 (f2fs) | the payload volume |
+| MBR | `dosmbr.S`, assembled from the LiberNT tree at 0x7C00 | finds the active partition, reads 4 sectors to 0:7C00, jumps with DL |
+| VBR | `fat.S`, assembled from the LiberNT tree at 0x7C00 | FAT12/16 loader for FREELDR.SYS |
+
+The BPB's **hidden-sectors field is the partition's start LBA**, not zero. This is not
+cosmetic: FreeLoader's boot sectors compute their absolute LBA reads as `sector + hidden`, so a
+volume that lies about where it starts makes the loader read the MBR gap and jump into zeros.
+That single field cost more debugging time than anything else in this harness.
+
+## Journeys
+
+| # | risk | phase | what it proves | state |
+|---|---|---|---|---|
+| 01 | HIGH | 1 | FreeLoader reads a file from partition 2 and jumps to it (payload prints its own marker on COM1) | **green** (≈1.8 s) |
+| 02 | MEDIUM | 1 | the harness goes red when the payload never runs, and only after the loader demonstrably reached the payload volume | **green** (≈8 s, it waits out its own short deadline) |
+| 10 | HIGH | 2 | a >11.56 MiB payload from f2fs (indirect node levels) is loaded and reached | pending |
+| 11 | HIGH | 2 | `FreeLDR.INI` and wrong-case paths inside it still boot (exact match first, then fold) | pending |
+| 12 | HIGH | 2 | a volume with an unsupported feature bit is refused **by name** and does not hang | pending |
+| 13 | MEDIUM | 2 | a bare `mkfs.f2fs` volume (root inode only in the NAT journal) boots | pending |
+| 14 | MEDIUM | 2 | a crashed volume (`CP_UMOUNT_FLAG` clear) boots read-only | pending |
+| 15 | LOW | 2 | a subdirectory and an inline-data file read correctly | pending |
+
+Pending is a **tracked gap, not a skip**: each pending journey file names the exact blocker in
+`JOURNEY_PENDING_REASON`, `list` prints it, `all` prints it and counts it, and the run exits 77.
+None of them is silently green.
+
+### Writing a journey
+
+A journey is one sourced shell file in `scripts/e2e/journeys/`, and the harness owns everything
+else. It may set:
+
+| variable | meaning |
+|---|---|
+| `JOURNEY_TITLE`, `JOURNEY_RISK`, `JOURNEY_PHASE` | what `list` and the summary show |
+| `JOURNEY_TIMEOUT` | hard timeout in seconds (the only time-based bound) |
+| `JOURNEY_PAYLOAD_PART` | `fat` (type 0x06) or `f2fs` (type 0x83) for partition 2 |
+| `JOURNEY_PART2_SECTORS` | payload partition size, in 512-byte sectors |
+| `JOURNEY_EXPECT` | markers that must all appear (hard) |
+| `JOURNEY_EXPECT_SOFT` | markers recorded but never fatal (TRACE-dependent) |
+| `JOURNEY_DONE` | marker that ends the run early (default: last of `JOURNEY_EXPECT`) |
+| `JOURNEY_FORBID` | markers that fail the run as soon as they appear |
+| `JOURNEY_EXPECT_FAILURE` | a serial signature: the journey passes only if the harness *fails* with it |
+| `JOURNEY_EXPECT_HARNESS_FAILURE` | 1 = pass iff the loader reached the payload stage, the payload never ran, and the harness failed |
+| `JOURNEY_MUST_NOT_APPEAR` | for the two failure modes: content that must not have run |
+| `JOURNEY_IGNORE_GLOBAL_FORBID` | 1 = do not treat the always-fatal loader messages as fatal |
+| `journey_build WORKDIR` | must write `$WORKDIR/freeldr.ini` and `$WORKDIR/payload.img` |
+
+Two rules, both learned by breaking them:
+
+* **Build shared fixtures through a harness helper, never a private copy of the path.**
+  `e2e_probe_payload` exists because journey 02 kept its own idea of where the probe binary
+  lived, passed on its own, and failed inside `all` once journey 01 moved it.
+* **Run `all` from a cold cache (`rm -rf target/e2e/payloads target/e2e/runs`) and run each
+  journey alone.** `all` caught the above; a single-journey run could not.
+
+### Journey 01 in detail (the Phase 1 deliverable)
+
+The fixture is the reference FreeLoader — `FREELDR.SYS`, `ROSLOAD.EXE` and `FREELDR.INI`
+extracted unmodified from the ESP of `/var/tmp/libernt/ReactOS.img` — plus a 512-byte
+real-mode probe payload (`scripts/e2e/payloads/probe-sector.S`) on partition 2 and this
+`freeldr.ini` on partition 1:
+
+```ini
+[FREELOADER]
+DefaultOS=E2E
+TimeOut=1
+Debug=/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200
+[Operating Systems]
+E2E="E2E payload probe on partition 2"
+[E2E]
+BootType=BootSector
+BootPath=multi(0)disk(0)rdisk(0)partition(2)
+BootSectorFile=\PAYLOAD.BIN
+```
+
+Hard assertions: `E2E:PAYLOAD:ALIVE` and `E2E:PAYLOAD:END` (both exist only inside the payload
+file on partition 2). Soft assertions, recorded but never fatal because a release build emits no
+TRACE: `Loading second stage loader`, `FsRegisterDevice(…partition(2))`,
+`BootPath=multi(0)disk(0)rdisk(0)partition(2)`, `OemName: E2EPAYLO` — the last one is the mount
+probe dumping *that* volume's boot sector, i.e. direct evidence that partition 2 is the volume
+being read.
+
+The observed chain in the passing log (`target/e2e/runs/01-fat-payload-probe/serial.log`):
+
+```
+freeldr.c:102  trace: BootMain() called.
+freeldr.c:50   trace: Loading second stage loader 'multi(0)disk(0)rdisk(0)partition(1)\rosload.exe'
+fat.c:1666     trace: FatMount(0) success
+bootmgr.c:259  trace: Argv[4]: 'BootPath=multi(0)disk(0)rdisk(0)partition(2)'
+bootmgr.c:259  trace: Argv[5]: 'BootSectorFile=\PAYLOAD.BIN'
+fat.c:236      trace: OemName: E2EPAYLO
+fat.c:1666     trace: FatMount(0) success
+E2E:PAYLOAD:ALIVE dl=0x80
+E2E:PAYLOAD:END
+```
+
+`dl=0x80` is the payload's own report of the BIOS drive it was booted from, printed after
+saving DL before the UART writes clobber DX (an earlier version of the probe printed `0xf8`,
+the low byte of the UART port — see the traps below).
+
+## Deterministic stopping, and what a red run looks like
+
+* The stop condition is **log content**, polled every 50 ms; the only time-based bound is a hard
+  timeout. The guest runs under `timeout --foreground -k 5`, so the limit is enforced by an
+  independent process even if the polling loop is disturbed.
+* On success the run stops the moment the payload's marker appears (journey 01 takes **~1.8 s**
+  wall clock; the whole suite, `prepare` from a cold cache included, is **~10 s**).
+* On failure the harness prints the reason, every expected marker that is missing, the **absolute
+  path of the serial log**, the absolute path of the disk image, the QEMU command line, the last
+  80 lines of the serial log and the last 20 lines of QEMU's own output. The image is always kept
+  on failure; on success it is deleted unless `--keep` is given.
+* Every always-fatal loader message (`Unable to open`, `Invalid boot sector magic`,
+  `Unable to load boot sector file`, `Error opening freeldr.ini`, …, see `GLOBAL_FORBID`) ends a
+  run in about a second instead of burning the timeout. A journey that *wants* a failure clears
+  the list with `JOURNEY_IGNORE_GLOBAL_FORBID=1`.
+* Liveness is asked of `/proc/<pid>`, never of `kill -0` (see the traps). Waiting is never done
+  with `wait` on a process that may still be alive.
+
+Artifacts per journey live in `target/e2e/runs/<journey>/`: `serial.log`, `disk.img` (kept on
+failure or with `--keep`), `boot.fat`, `payload.img`, `freeldr.ini.used`, `qemu.cmd`,
+`qemu.out`, `result.env`.
+
+## Environment limits and traps (each one cost a cycle)
+
+1. **No mtools, no root.** `mcopy`/`mdir`/`mformat` are absent and loop-mounting needs root, so
+   FAT handling is `scripts/e2e/diskimg.py`. It writes 8.3 names only and refuses a name it would
+   have to mangle: a mangled name would look like a filesystem bug.
+2. **The boot sectors must be linked at 0x7C00, not at 0.** They mix position-independent code
+   with absolute 16-bit references (`ljmp16 1FE0, cont`). Linked at 0, `dosmbr.S` produces
+   `jmp 1FE0:0022` instead of `jmp 1FE0:7C22` and the machine hangs with no message at all. The
+   toolchain now asserts the encoded bytes (`ea 22 7c`) so this cannot come back silently.
+3. **The BPB must tell the truth about where the volume starts** (see the table note above).
+   Getting it wrong is silent: the read lands in the MBR gap, `0000:7E00` stays zeroed, and the
+   CPU executes zeros.
+4. **A multi-sector VBR does not live in the next sector.** FreeLoader's `fat32.S` is 1024 bytes,
+   and its boot sector reads the helper from absolute LBA `hidden + 14` into `0000:7E00`. The
+   reference ESP has exactly that helper at its partition-relative sector 14 (the two builds
+   differ by one jump displacement).
+5. **FreeLoader classifies a volume by cluster count, not by the BPB's FAT32 fields.**
+   `fat.c:FatDetermineFatType()` says `<4085 FAT12`, `<65525 FAT16`, else FAT32. A 32 MiB
+   "FAT32" volume has ~16300 clusters, so FreeLoader reads it with FAT16 field offsets and
+   cannot follow a file past its first cluster. The boot partition is therefore **FAT16**
+   (~32 000 clusters at one sector per cluster), where the VBR's view and `fat.c`'s view agree.
+6. **The reference image is not as healthy as the brief suggested.** `/var/tmp/libernt/ReactOS.img`
+   does boot its FreeLoader — its ESP carries `fat32.S` code over a `mkfs.fat` BPB — but
+   FreeLoader then *fails to load `rosload.exe`* off that volume, for reason 5: the volume has
+   4095 clusters, so it is mounted as FAT16. The serial log ends in a drive-geometry loop. It is
+   a boot-sector reference, not a working stage-2 reference.
+7. **`BootType=BootSector` + `BootSectorFile` reads exactly 512 bytes** (`miscboot.c`: one
+   `ArcRead` of 512, then an `0xAA55` check). It is the right instrument for "read a file from
+   another partition and jump", and the wrong one for a multi-megabyte payload — journey 10 needs
+   the Linux boot protocol or the NT path.
+8. **A missing payload file is invisible on the serial port.** FreeLoader reports it with a VGA
+   message box and no TRACE, so journey 02 asserts "the loader reached the payload volume, the
+   marker never appeared, and the harness failed" with a short deadline instead of grepping for
+   an error string. The mirrored case (a volume nothing can mount) is *not* a good substitute
+   either: this build's ext driver hangs while probing 16 MiB of 0xFF.
+9. **`kill -0` is unreliable from this shell** — it was observed reporting "no such process" for
+   a live background child (a `sleep 3`), which makes a poll loop report a phantom early exit and
+   then block forever in `wait`. Use `/proc/<pid>`, and never `wait` a process that might live.
+10. **`local SECONDS=0` freezes bash's timer.** The first version of the timeout never fired; the
+    harness now uses an absolute `date +%s` deadline.
+11. **QEMU's `-serial file:` does not rate-limit.** A guest that loops writing to port 0x3F8
+    produced 216 KB of NUL bytes in a few seconds. If a serial log is suspiciously large and
+    binary, the guest is executing garbage rather than the loader; `-monitor unix:…` plus
+    `info registers` / `xp` is what identified both the wrong link base and the hidden-sector
+    bug.
+12. **`pkill -f qemu` is not used anywhere.** The runbook records that a `-f` pattern matching the
+    launcher's own command line kills the job; the harness kills by exact pid and, as a fallback,
+    by the run-specific `file=<image>` string only.
+
+## What is *not* verified by this harness
+
+* **Nothing about f2fs yet.** No Phase 2 journey is implemented; the f2fs reader
+  (`contrib/freeldr-f2fs/`) and the FreeLoader build that carries it do not exist as a bootable
+  artifact at the time of writing. Journeys 10–15 are declared pending with their blockers.
+* **The payload is synthetic.** It is a real 512-byte real-mode program, but it is not a kernel:
+  no `ntoskrnl.exe`, no `hal.dll`, no SYSTEM hive. "A real kernel reaches its first output" is
+  journey 10's job and needs one of the whole-file boot types.
+* **No real hardware.** Everything here is QEMU/SeaBIOS with KVM. The specific BIOS behaviour
+  that shaped this harness (DL at VBR entry, `int 13h` LBA support) is SeaBIOS's, not a claim
+  about a physical machine.
+* **The reference FreeLoader is a debug build.** Its TRACE output is what the soft markers read;
+  a release build will silently drop them (the hard markers do not depend on TRACE).
+* **gcc 14+ assembles `fat.S`/`fat32.S`/`dosmbr.S` without the ROS `native-obj2bin` step.**
+  Byte-compatibility with what ROS's own build would produce is checked only where a reference
+  exists: `dosmbr.bin` matches the reference MBR up to a redundant `ds:` prefix, and `fat32.bin`'s
+  helper matches the reference's except one jump displacement.
+* **No quarantine is in place** because no flake has been observed: journey 01 and 02 have each
+  run green repeatedly, and the disk images are byte-identical across runs. If a journey ever
+  flakes, the rule is a tracked reason in the journey file — never a bare skip.
