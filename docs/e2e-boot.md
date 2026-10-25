@@ -319,6 +319,36 @@ failure or with `--keep`), `boot.fat`, `payload.img`, `freeldr.ini.used`, `qemu.
   flakes, the rule is a tracked reason in the journey file — never a bare skip.
 
 
+
+
+### The upward relocation is unreachable in this loader (measured, not assumed)
+
+I intended to force `reloc_up` with a crafted bzImage `pref_address` above the staging address.  That does
+not work: **this loader never reads `pref_address`.**  `boot/freeldr/freeldr/linuxboot.c:284` chooses the
+target as
+
+```c
+? (PVOID)LINUX_KERNEL_LOAD_ADDRESS /* == 0x100000 */   // LOAD_HIGH kernels
+: (PVOID)0x10000);                                     // everything else
+```
+
+Both targets are *below* every possible staging address: the loader heap starts at 0x100000 and the staging
+buffer is the first free run above rosload.exe (measured at 0x245000).  So `reloc_up` -- `target > source` --
+cannot be reached through the boot flow at all, for either class of kernel.  The FIXME upstream carries on
+that path is real, but it is dead code in this loader rather than a latent crash.
+
+Consequences, stated plainly:
+
+* **The upward case cannot be covered by a boot journey.**  Not for lack of a clever payload: the arithmetic
+  rules it out until the loader honours an address above its own staging buffer.
+* The shared-stub change therefore *anticipates* that fix rather than repairing a live bug.  It is kept
+  because it costs nothing and becomes load-bearing the day `pref_address` support lands -- but it is not
+  evidence of a fixed crash, and it must not be described as one.
+* A test that does exercise it would have to run the stub **directly**, outside the boot flow: extract the
+  bytes from the built object and execute them under an x86 emulator (`unicorn`), checking both copy
+  directions.  That is feasible -- the stub is position independent and its inputs are three registers -- but
+  it needs an emulator, which this host does not have and pip refuses to install system-wide.
+
 ### Release-built loaders: unverified, and why
 
 A `CMAKE_BUILD_TYPE=Release` build of FreeLoader in this tree does **not compile** on this host: it stops at
