@@ -90,7 +90,7 @@ That single field cost more debugging time than anything else in this harness.
 | 10 | HIGH | 2 | a >11.56 MiB payload from f2fs (indirect node levels) is loaded and reached | **green** — the loader was fixed: `BootLinuxKernel` now copies its copy loop into a page above `max(src,dst)+size` before relocating, so the destination (fixed at 0x100000 by the protocol) can no longer be reached through its own code. Verified at 13.6 MiB and 24 MiB |
 | 11 | HIGH | 2 | `FreeLDR.INI` and wrong-case paths inside it still boot (exact match first, then fold) | pending |
 | 12 | HIGH | 2 | a volume with an unsupported feature bit is refused **by name** and does not hang | pending |
-| 13 | MEDIUM | 2 | a bare `mkfs.f2fs` volume (root inode only in the NAT journal) boots | pending |
+| 13 | MEDIUM | 2 | a bare `mkfs.f2fs` volume (nothing but the formatter touched it) mounts and diagnoses | **green** — the reader reports `mounted ... root ino 3` on a volume whose root inode exists only in the checkpoint's NAT journal, then reports `f2fs: not found: \PAYLOAD.BIN (no case-insensitive match either)` as an **err:** line, so a release loader prints it too |
 | 14 | MEDIUM | 2 | a crashed volume (`CP_UMOUNT_FLAG` clear) boots read-only | pending |
 | 15 | LOW | 2 | a subdirectory and an inline-data file read correctly | pending |
 
