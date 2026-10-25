@@ -84,6 +84,17 @@ elif [ -f oracle/img/f2fs-base.img ]; then
 fi
 rm -rf "$probe_tmp"
 
+# Two independent implementations of the same case policy (the NT driver via f2fs-core, and the boot-stage
+# reader in C) must agree on the same volume -- and must both keep `PAYLOAD.BIN` and `payload.bin` distinct.
+# Out of band: no boot, no QEMU, a couple of seconds.
+if ! cross_out=$(scripts/e2e/cross-layer-case.sh 2>&1); then
+    echo "GATE FAIL: the two readers disagree about the same volume"
+    printf '%s\n' "$cross_out" | tail -20
+    fail=1
+else
+    echo "CROSS-LAYER: $(printf '%s\n' "$cross_out" | grep 'identical entries' | tail -1)"
+fi
+
 for suite in oracle; do
     if ! grep -q "tests/$suite.rs" <<<"$host_out"; then
         echo "GATE FAIL: the $suite suite did not run"
