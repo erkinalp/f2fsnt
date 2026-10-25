@@ -199,6 +199,18 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: a `FILE_OBJECT`'s name buffer holds `Length` readable bytes while its request is
     // being handled, and `Length` has just been checked against `MaximumLength` and a page.
     let units = unsafe { (*name).as_units() };
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(
+            line,
+            "f2fs.sys: create units={} first={:#06x}\n",
+            units.len(),
+            units.first().copied().unwrap_or(0)
+        );
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     let path = match crate::path::to_f2fs_path(units) {
         Ok(path) => path,
         Err(status) => return unsafe { fail(irp, status) },

@@ -1216,3 +1216,23 @@ precondition ("must be called once, before any `acquire`") had no caller -- `gre
 nothing.  The instrumentation that got close cost several VM cycles; the `grep` that found it cost one
 command.  Checks of the form *"is this documented precondition actually satisfied anywhere?"* are worth
 running before instrumenting.
+
+### Two ordinary bugs left, and what they are
+
+With the gate fixed the driver serves requests, and the remaining failures are its own opinions:
+
+```
+f2fs.sys: create units=1 first=0x005c     # the name is a single backslash
+f2fs.sys: create resolving
+f2fs.sys: exit  major=0  status=0xc0000033  # OBJECT_NAME_INVALID
+f2fs.sys: exit  major=12 status=0xc000000d  # INVALID_PARAMETER, from the directory query
+```
+
+The create is asked for `\\`, which `to_f2fs_path` maps to `/` -- the volume root, exactly right.  The
+`OBJECT_NAME_INVALID` therefore comes from `resolve(volume, "/")` or from `create::decide` after it, not
+from the name: the name is validated, one unit, and a legal path.  And the directory query's
+`INVALID_PARAMETER` is almost certainly a *consequence* -- `query_directory` needs a file context, and a
+create that failed leaves the handle without one.
+
+So the next single thing to fix is the root lookup in `resolve`, and the directory query may follow for
+free.
