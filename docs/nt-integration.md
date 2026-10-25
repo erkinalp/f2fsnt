@@ -1236,3 +1236,29 @@ create that failed leaves the handle without one.
 
 So the next single thing to fix is the root lookup in `resolve`, and the directory query may follow for
 free.
+
+### The create was refusing the volume root
+
+Tracing each create stage found it in one call:
+
+```
+f2fs.sys: create units=1 first=0x005c
+f2fs.sys: create resolved text='/' disposition=1     # resolve succeeded
+f2fs.sys: create decided                             # the decision succeeded
+f2fs.sys: exit  major=0  status=0xc0000033           # ... and perform::create refused
+```
+
+`perform::create` splits a path into parent and leaf, and `/` has neither -- so opening the **volume
+root**, which is the *first* thing `dir D:\` asks for and the request every later one on the handle
+depends on, was refused as an invalid name.  It now returns the root's own inode for a plain open,
+`OBJECT_NAME_COLLISION` for a create that insists on making it, and `ACCESS_DENIED` for a replace.  The
+test that used to assert the old refusal now asserts the open hands back exactly the inode
+`resolve("/")` reports.
+
+**But the fix hangs on the target.**  With it in place `dir D:\` stops producing an error and never
+returns; there is no `exit major=0`.  The new call is `mount.open()` inside `perform::create`, which is
+`F2fs::mount` on a device that is already mounted -- and that is the next thing to chase, and the reason
+this is committed with the hang rather than without the fix: the refusal was wrong, and a wrong refusal
+that happens to fail quickly is not progress.
+
+Whatever it is, it is *not* the gate: `perform::create` holds it, and the event is initialised now.

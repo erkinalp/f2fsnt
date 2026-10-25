@@ -238,10 +238,27 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         Ok(state) => state,
         Err(status) => return unsafe { fail(irp, status) },
     };
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(
+            line,
+            "f2fs.sys: create resolved text='{text}' disposition={disposition}\n"
+        );
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     let (action, step) = match crate::create::decide(disposition, options, presence) {
         Ok(decision) => decision,
         Err(status) => return unsafe { fail(irp, status) },
     };
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: create decided\n");
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     let outcome = match crate::perform::create(volume, text, action, step, options) {
         Ok(outcome) => outcome,
         Err(status) => return unsafe { fail(irp, status) },

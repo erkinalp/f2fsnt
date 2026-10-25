@@ -482,6 +482,19 @@ pub fn create(
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
+    // **The volume root is not created -- it exists.**  `split` has no parent and leaf for `/` and
+    // refuses, but opening the root is the most ordinary request there is: `dir D:\` starts with it,
+    // and every later request on the handle depends on that create having succeeded.
+    if path == "/" {
+        let fs = mount.open()?;
+        return match step {
+            Step::Open => Ok(Outcome { ino: fs.root_ino(), action }),
+            // It is already there, which is what a create-without-overwrite should be told.
+            Step::Create => Err(status::STATUS_OBJECT_NAME_COLLISION),
+            // Replacing a volume's root is not a request this driver will honour.
+            Step::Replace => Err(status::STATUS_ACCESS_DENIED),
+        };
+    }
     let (parent_path, name) = split(path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
     let name = name.as_bytes();
     if name.is_empty() {
@@ -801,11 +814,19 @@ mod tests {
             create(&volume, "/new.txt/child", action, step, 0),
             Err(status::STATUS_NOT_A_DIRECTORY)
         );
-        // The root has no name, so there is nothing to create.
+        // **The root is opened, not created.**  A create that insists on making it is told it is
+        // already there, and a plain open hands back the root -- which is the request `dir D:\`
+        // starts with, and the one every later request on the handle depends on.
         assert_eq!(
             create(&volume, "/", action, step, 0),
-            Err(status::STATUS_OBJECT_NAME_INVALID)
+            Err(status::STATUS_OBJECT_NAME_COLLISION)
         );
+        // `FILE_OPEN_IF` on something that exists opens it, which is the case `dir` sends.
+        let (open_action, open_step) =
+            create::decide(FILE_OPEN_IF, 0, Presence::Directory).unwrap();
+        let root = create(&volume, "/", open_action, open_step, 0).expect("the root opens");
+        let (_, resolved) = super::resolve(&volume, "/").expect("resolve the root");
+        assert_eq!(root.ino, resolved, "the same inode the path resolves to");
         let long = alloc::format!("/{}", "x".repeat(300));
         assert_eq!(
             create(&volume, &long, action, step, 0),
