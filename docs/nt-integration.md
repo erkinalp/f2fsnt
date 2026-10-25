@@ -1040,3 +1040,35 @@ again.  It is the only kind of test that can catch this from an x86-64 host.
 
 One bug remains and it is not a width: `create` dereferences the file name pointer and gets `0x40002`,
 so some pointer *value* is wrong rather than mis-sized.  That is where the next session starts.
+
+### Every handler now runs on the big stack, and the mount reaches a new class of problem
+
+`DriverEntry` installs **one** entry point for all 28 majors -- `through_big_stack` -- which reads the
+major from the first byte of the stack location, looks the real handler up in a module-level table, and
+runs it on a 64 KiB pool stack.  Routing everything through one trampoline keeps the stack decision in
+one place instead of a wrapper per handler, and `bigstack` allocates per call, so concurrent requests do
+not share it.
+
+That removed the last crash.  The mount no longer panics or faults; it **hangs**, and the kernel debug
+log says why:
+
+```
+*** Assertion failed: KeGetCurrentIrql() <= APC_LEVEL
+***   Source File: ../ntoskrnl/mm/ARM3/miarm.h, line 1161
+```
+
+A memory-manager call is being made from above `APC_LEVEL` -- the shape of an MBZ/MDL operation
+(`MmProbeAndLockPages` and friends) that requires `PASSIVE_LEVEL`.  The most likely route is the
+block-device path's `IoBuildSynchronousFsdRequest`, which locks an MDL for a read.  Either ReactOS
+calls a filesystem's `IRP_MN_MOUNT_VOLUME` at a raised IRQL, or this driver's own `current_irql()` read
+(`fs:[0x24]`) is answering `PASSIVE_LEVEL` when it is not -- which would defeat the guard in `issue`
+that is supposed to refuse exactly this.  Distinguishing those two is the next measurement.
+
+Two more bugs fixed on the way, both the same shape as the others and both now tested:
+
+* **`FILE_OBJECT.FileName` and `Parameters.QueryDirectory.FileName` are *embedded*** `UNICODE_STRING`s,
+  not pointers to one.  Reading a pointer at those offsets returned the header's `Length` and
+  `MaximumLength` -- `0x0004_0002` for a two-character name -- and the mount followed that as an
+  address.  They return the field's *address* now, and a test asserts the accessor lands inside the
+  object it was asked about.
+* `Irp::device_object` was an unused accessor with a literal x86-64 offset; deleted rather than fixed.

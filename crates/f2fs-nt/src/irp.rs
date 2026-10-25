@@ -202,8 +202,15 @@ impl IoStackLocation {
 
     /// `Parameters.QueryDirectory.FileName`.
     #[must_use]
-    pub fn query_directory_pattern(&self) -> *mut c_void {
-        self.ptr_at(crate::measured::QD_NAME)
+    /// The address of `Parameters.QueryDirectory.FileName`.
+    ///
+    /// Embedded, like `FILE_OBJECT.FileName` and for the same reason: a pointer read here returns the
+    /// `UNICODE_STRING` header's `Length`/`MaximumLength` and hands it on as an address.
+    #[must_use]
+    pub fn query_directory_pattern(&self) -> *const c_void {
+        // SAFETY: `self` is a live stack location and `QD_NAME` is inside it by measurement.
+        let base = core::ptr::from_ref(self).cast::<u8>();
+        unsafe { base.add(crate::measured::QD_NAME).cast() }
     }
 
     /// `Parameters.QueryDirectory.FileInformationClass`.
@@ -452,15 +459,18 @@ impl FileObject {
         raw as *mut c_void
     }
 
-    /// `FileName`.
+    /// The address of `FileName`.
+    ///
+    /// **`FileName` is an embedded `UNICODE_STRING`, not a pointer to one.**  Reading a pointer here
+    /// returns the structure's first four bytes instead -- its `Length` and `MaximumLength` packed as
+    /// `0x0004_0002` for a two-character name, which is exactly the value that reached
+    /// `as_units` as a "misaligned pointer" on the first successful mount.  What a caller wants is the
+    /// field's *address*, so that is what this returns.
     #[must_use]
-    pub fn file_name(&self) -> *mut c_void {
-        let raw = usize::from_le_bytes(
-            self.bytes[crate::measured::FO_FILENAME..crate::measured::FO_FILENAME + core::mem::size_of::<usize>()]
-                .try_into()
-                .expect("a pointer-sized slice"),
-        );
-        raw as *mut c_void
+    pub fn file_name(&self) -> *const c_void {
+        // SAFETY: `self` is a live `FILE_OBJECT`, and `FO_FILENAME` is inside it by measurement.
+        let base = core::ptr::from_ref(self).cast::<u8>();
+        unsafe { base.add(crate::measured::FO_FILENAME).cast() }
     }
 }
 
@@ -721,3 +731,26 @@ fn no_pointer_field_is_hard_coded_to_eight_bytes() {
         "a pointer-sized slice is hard-coded to eight bytes; use size_of::<usize>()"
     );
 }
+
+    /// **An embedded structure is addressed, not dereferenced.**
+    ///
+    /// `FILE_OBJECT.FileName` and `Parameters.QueryDirectory.FileName` are `UNICODE_STRING`s *inside*
+    /// their parents.  Reading a pointer at those offsets yields the header's `Length`/`MaximumLength`
+    /// -- for a two-character name, `0x0004_0002` -- and the first successful mount followed that value
+    /// as an address.  These assert the accessor lands *inside* the object it was asked about.
+    #[test]
+    fn embedded_names_are_addressed_rather_than_read() {
+        let mut file = FileObject { bytes: [0u8; crate::measured::FO_SIZE] };
+        // A two-character name: Length 4, MaximumLength 6, in the embedded `UNICODE_STRING`.
+        let at = crate::measured::FO_FILENAME;
+        file.bytes[at..at + 2].copy_from_slice(&4u16.to_le_bytes());
+        file.bytes[at + 2..at + 4].copy_from_slice(&6u16.to_le_bytes());
+        let base = core::ptr::from_ref(&file).cast::<u8>() as usize;
+        let name = file.file_name_string() as usize;
+        assert_eq!(name - base, at, "the address of the field, not the value in it");
+
+        let stack = IoStackLocation { bytes: [0u8; crate::measured::IOSL_SIZE] };
+        let base = core::ptr::from_ref(&stack).cast::<u8>() as usize;
+        let pattern = stack.query_directory_pattern() as usize;
+        assert_eq!(pattern - base, crate::measured::QD_NAME);
+    }

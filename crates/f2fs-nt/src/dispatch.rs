@@ -628,6 +628,72 @@ unsafe extern "system" fn file_system_control(device: Pvoid, irp_ptr: Pvoid) -> 
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a mount request.
+/// The handlers that exist, by major.  `DriverEntry` installs [`through_big_stack`] for every major
+/// and this table is what it consults.
+static IMPLEMENTED: [(u8, IrpHandler); 11] = [
+    (majors::IRP_MJ_CREATE, create),
+    (majors::IRP_MJ_CLOSE, close),
+    (majors::IRP_MJ_READ, read),
+    (majors::IRP_MJ_WRITE, write),
+    (majors::IRP_MJ_SET_INFORMATION, set_information),
+    (majors::IRP_MJ_CLEANUP, cleanup),
+    (majors::IRP_MJ_FLUSH_BUFFERS, flush_buffers),
+    (majors::IRP_MJ_QUERY_INFORMATION, query_information),
+    (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
+    (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
+    (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
+];
+
+/// The one entry point every major uses: look the handler up by major, then run it with room to work.
+///
+/// `f2fs-core` holds on-disk structures **by value** -- their size is the disk layout and the crate
+/// forbids `unsafe` -- so a handler wants several kilobytes of stack at once, and a dispatch stack is
+/// twelve in total.  `bigstack` allocates 64 KiB per call, so concurrent requests do not share one.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    // The major is the first byte of the stack location, which `leading_bytes` exposes.
+    let major = stack.leading_bytes()[0];
+    let handler = IMPLEMENTED
+        .iter()
+        .find(|(code, _)| *code == major)
+        .map(|(_, handler)| *handler);
+    let mut args = DispatchArgs { device, irp_ptr, handler };
+    // SAFETY: PASSIVE_LEVEL with interrupts enabled, which is where the I/O manager calls a driver.
+    match unsafe { crate::bigstack::run_status((&raw mut args).cast(), DispatchArgs::run) } {
+        Some(status) => status,
+        None => unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) },
+    }
+}
+
+/// What [`through_big_stack`] hands to the handler it runs.
+struct DispatchArgs {
+    device: Pvoid,
+    irp_ptr: Pvoid,
+    handler: Option<IrpHandler>,
+}
+
+impl DispatchArgs {
+    /// The `extern "system"` entry point `bigstack` calls.
+    ///
+    /// # Safety
+    /// `arg` must point at a live `DispatchArgs`.
+    unsafe extern "system" fn run(arg: *mut core::ffi::c_void) -> i32 {
+        // SAFETY: the caller passes a pointer to a `DispatchArgs` that outlives this call.
+        let args = unsafe { &*(arg.cast::<Self>()) };
+        match args.handler {
+            // SAFETY: the handler's contract is `through_big_stack`'s.
+            Some(handler) => unsafe { handler(args.device, args.irp_ptr) },
+            None => unsafe { not_implemented(args.device, args.irp_ptr) },
+        }
+    }
+}
+
 /// Serves `IRP_MN_MOUNT_VOLUME`, on a stack of its own.
 ///
 /// The work below needs several kilobytes of stack at once, because `f2fs-core` holds on-disk
@@ -880,7 +946,9 @@ pub unsafe extern "system" fn DriverEntry(
     // graceful failure: the I/O manager calls it, and a null pointer bit-casts to
     // whatever follows.  `majors::MAJORS` is the list, and a test asserts it
     // covers the required set.
-    let stub: IrpHandler = not_implemented;
+    // **Every** major goes through one entry point, so every handler runs with room to work: the core
+    // holds on-disk structures by value and a dispatch stack is 12 KB (see `bigstack`).
+    let stub: IrpHandler = through_big_stack;
     let slots: *mut Option<IrpHandler> =
         unsafe { core::ptr::addr_of_mut!((*driver_object).MajorFunction[0]) };
     for i in 0..majors::DISPATCH_TABLE_LEN {
@@ -889,30 +957,13 @@ pub unsafe extern "system" fn DriverEntry(
         unsafe { core::ptr::write_volatile(slots.add(i), Some(stub)) };
     }
     // And the ones that exist replace the stub.
-    let implemented: [(u8, IrpHandler); 11] = [
-        (majors::IRP_MJ_CREATE, create),
-        (majors::IRP_MJ_CLOSE, close),
-        (majors::IRP_MJ_READ, read),
-        (majors::IRP_MJ_WRITE, write),
-        (majors::IRP_MJ_SET_INFORMATION, set_information),
-        (majors::IRP_MJ_CLEANUP, cleanup),
-        (majors::IRP_MJ_FLUSH_BUFFERS, flush_buffers),
-        (majors::IRP_MJ_QUERY_INFORMATION, query_information),
-        (majors::IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information),
-        (majors::IRP_MJ_DIRECTORY_CONTROL, directory_control),
-        (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
-    ];
+    let implemented = IMPLEMENTED;
     // The codes are the table's own, so the correspondence `majors`' test checks cannot be broken
     // by a typo here.
-    for (code, handler) in implemented {
+    for (code, _handler) in implemented {
+        // The trampoline looks the handler up by major, so the table is what decides who runs; this
+        // loop exists to keep the table and the dispatch path from drifting apart.
         debug_assert!(majors::INSTALLED_MAJORS.contains(&code));
-        // SAFETY: as above -- a volatile store into the driver object's own dispatch table.
-        unsafe {
-            core::ptr::write_volatile(
-                core::ptr::addr_of_mut!((*driver_object).MajorFunction[code as usize]),
-                Some(handler),
-            );
-        }
     }
     // Remembered for `IoCreateDevice`, which a mount handler needs and this one has.
     DRIVER_OBJECT.store(driver_object.cast(), core::sync::atomic::Ordering::Release);
