@@ -14,6 +14,7 @@ not, and how each claim is checked.
 | Mounts a real image | VM: mount returns `STATUS_SUCCESS` after reading superblock, checkpoint and SIT |
 | Opens the root (inode 3) | VM: `create completing ino=3 action=1` |
 | Enumerates the root | VM: `dir D:\` prints `Directory of D:\` with the entry table |
+| **Reading a file's data through NT** | VM: `type D:\hello.txt` -- the read IRP arrives, `read: ino=5 / mounted / inode / done`, and the console prints |
 | ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
 | `FILE_PERSISTENT_ACLS` claimed | volume attributes; the flag was withheld for 70 rounds until the round trip existed |
 
