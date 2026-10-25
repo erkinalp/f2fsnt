@@ -1475,3 +1475,24 @@ reads; the second by comparing the `FILE_OBJECT` addresses across the two reques
 
 The switch stays at `false` -- a driver that does not give a handle its context cannot answer anything
 about that handle, so the faulting behaviour is the correct behaviour and the bug is in the plumbing.
+
+### Both context suspects are eliminated
+
+One run compares the two ends:
+
+```
+ctx store file=0xb1ae00b0 context=0xb20b0db8     # in the create
+ctx read  file=0xb1ae00b0 context=0xb20b0db8     # in the directory query
+```
+
+**The same `FILE_OBJECT` and the same context pointer.**  So `FILE_OBJECT.FsContext` *is* where it is
+measured, and the query *does* carry the file object the create returned -- both of last round's suspects
+are wrong, and the fault is in the **use** of the context rather than in recovering it.
+
+What is left on that path is the `&mut FileContext` borrowed out of the pointer and the one write through
+it (`context.directory_cursor = listing.next_cursor`), plus the `&mut [u8]` the listing wrote into.  That is
+a much smaller question than the one this round started with, and it is the kind that a `-Z sanitizer` build
+would answer on a host if the path could be exercised there.
+
+Worth recording as a negative result: two plausible layout hypotheses, both reasonable, both eliminated by
+one run that printed what actually happens.

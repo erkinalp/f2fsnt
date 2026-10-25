@@ -301,6 +301,13 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // follows the context or the completion itself.
     if !skip_context {
         unsafe { (*file).set_fs_context(context.cast()) };
+        {
+            use core::fmt::Write;
+            let mut line = crate::allocator::PanicBuffer::new();
+            let _ = write!(line, "f2fs.sys: ctx store file={file:p} context={context:p}\n");
+            // SAFETY: NUL-terminated by `as_c_str`.
+            unsafe { ffi::DbgPrint(line.as_c_str()) };
+        }
     }
     // `Information` is a `usize`; the action is a `u32` and widens without loss.
     irp::finish(irp, ffi::STATUS_SUCCESS, outcome.action as usize);
@@ -646,6 +653,13 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     let length = stack.query_directory_length() as usize;
     // The handle's context: which inode, whether it is a directory, and where the scan is.
     let raw_context = unsafe { file_context_of(stack) };
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: ctx read file={:p} context={raw_context:p}\n", stack.file_object());
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     let Some(context) = (unsafe { FileContext::from_fs_context_mut(raw_context) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
