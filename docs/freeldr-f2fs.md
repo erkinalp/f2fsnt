@@ -45,10 +45,16 @@ Read-only is not a limitation here, it is the whole job: the bootloader never wr
 ## The stability contract (this is the hard requirement)
 
 On Apple Silicon the **internal ESP is the only boot source**, so booting anything else means copying the
-EFI loader onto that ESP.  That has a consequence people usually learn the hard way: the loader cannot be
-updated by the thing it fails to boot.  A bug in `f2fs.c` is therefore *permanent* until the user boots
-some other way to replace the file -- and if the volume it cannot read is the only system on the machine,
-there is no other way.
+EFI loader onto that ESP.  A bug in `f2fs.c` is then not *permanent* -- recovery mode (or another OS, or a
+USB on other hardware) can delete the boot entry and replace the file -- but it costs a recovery boot on
+the very machine that will not start, which on a headless or kiosk system is a site visit.
+
+So the standard is not "it never breaks"; it is two things that survive the correction:
+
+* **it never breaks silently**: a version string and a named reason on screen, because the person reading
+  them is in recovery wondering what to replace;
+* **it is updated only for on-disk format changes**, since the format is what actually stays put -- a
+  two-year-old loader reading a current volume is the normal case, and that is the property to protect.
 
 So the reader is written to a **frozen contract**, not to the current code's convenience:
 
