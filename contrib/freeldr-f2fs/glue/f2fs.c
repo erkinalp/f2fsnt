@@ -430,12 +430,20 @@ F2FsMount(
     rc = f2fs_probe(DeviceId, Volume);
     if (rc != F2FS_OK)
     {
+        /*
+         * Copy the diagnostic BEFORE freeing: the reader keeps its message inside the volume
+         * structure, so reading it afterwards prints freed memory.  Found by the refusal journey --
+         * every other journey takes the success path, which is exactly why this survived.
+         */
+        char diag[F2FS_DIAG_LEN];
+        memcpy(diag, f2fs_diag(Volume), sizeof(diag));
+        diag[sizeof(diag) - 1] = '\0';
         FrLdrTempFree(Volume, TAG_F2FS_VOLUME);
         /* Not F2FS at all is the common case (every other probe returns NULL quietly). */
         if (rc == -2)
             return NULL;
         ERR("F2FS: device %lu looks like f2fs but the probe failed (%d): %s\n",
-            DeviceId, rc, f2fs_diag(Volume));
+            DeviceId, rc, diag);
         return NULL;
     }
 

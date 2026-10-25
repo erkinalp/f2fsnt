@@ -51,6 +51,31 @@
 #define F2FS_NAME_LEN			255u
 #define F2FS_MAX_PATH			260u
 #define F2FS_MAX_NODE_CACHE		8
+
+/*
+ * **An allowlist, not a denylist.**  These are the feature bits whose effect on the read path this reader
+ * implements; anything else -- including a bit the format gains after this loader was written -- is
+ * refused by name (F2FS_ENOTSUP).  A loader that boots a volume it does not understand reports success
+ * wrongly, and that is the one failure there is no recovering from: the user is told nothing and the bytes
+ * come from a format this code does not implement.
+ *
+ * Deliberately absent, each because it changes what the bytes *mean*:
+ *   ENCRYPT (0x1)     the bytes on disk are not the file's bytes;
+ *   BLKZONED (0x2)    block addressing goes through zones, so a linear read is not the file;
+ *   VERITY (0x400)    the bytes are not what a reader may hand over unverified;
+ *   COMPRESS (0x8000) handled by COMPRESS_ADDR in the inode, which the data path refuses separately.
+ */
+#define F2FS_FEATURE_EXTRA_ATTR		0x00000008u
+#define F2FS_FEATURE_PRJQUOTA		0x00000010u
+#define F2FS_FEATURE_INODE_CHKSUM	0x00000020u
+#define F2FS_FEATURE_QUOTA_INO		0x00000080u
+#define F2FS_FEATURE_INODE_CRTIME	0x00000100u
+#define F2FS_FEATURE_LOST_FOUND		0x00000200u
+#define F2FS_FEATURE_SB_CHKSUM		0x00000800u
+#define F2FS_BOOT_SUPPORTED		(F2FS_FEATURE_EXTRA_ATTR | F2FS_FEATURE_PRJQUOTA | \
+					 F2FS_FEATURE_INODE_CHKSUM | F2FS_FEATURE_FLEXIBLE_INLINE_XATTR | \
+					 F2FS_FEATURE_QUOTA_INO | F2FS_FEATURE_INODE_CRTIME | \
+					 F2FS_FEATURE_LOST_FOUND | F2FS_FEATURE_SB_CHKSUM)
 #define F2FS_MAX_SYMLINK		4096u
 #define F2FS_DIAG_LEN			256u
 

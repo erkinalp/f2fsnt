@@ -9,6 +9,7 @@
  * arrays are 923*4 and 5*4 bytes before the 24-byte node footer at 4072.
  */
 #include "f2fs_boot.h"
+#include <stdio.h>
 #include <string.h>
 
 /* Compile-time checks on the derived geometry: if one of these is a negative array size, an
@@ -251,6 +252,29 @@ int f2fs_probe(uint32_t device, struct f2fs_volume *vol)
 
 	if (f2fs_dev_read(device, F2FS_SUPER_OFFSET, sb, F2FS_BLK)) return -1;
 	if (rd32(sb) != F2FS_MAGIC) return -2;
+
+	/*
+	 * `feature` at 0x884, derived rather than remembered: `root_ino` is at 0x60 (the reader already
+	 * uses it), and the field order in `layout.rs` puts feature after uuid[16], volume_name[512],
+	 * extension_count, extension_list[64][8], cp_payload, version[256] and init_version[256].
+	 * Confirmed against the Rust oracle -- patching a copy at this offset makes `f2fsnt info` report
+	 * `features: 0x00000400`, and at 0x6C (which is uuid) it does not.
+	 */
+	vol->feature = rd32(sb + 0x884);
+	/*
+	 * **Refuse by name.**  A loader that boots a volume it cannot honour reports success wrongly, which
+	 * is the one failure mode there is no recovering from: the user is told nothing and the bytes are
+	 * from a format this code does not implement.  Naming the bits is what makes the refusal actionable.
+	 */
+	{
+		uint32_t bits = vol->feature & ~F2FS_BOOT_SUPPORTED;
+		if (bits) {
+			(void)snprintf(vol->diag, sizeof(vol->diag),
+				"f2fs: unsupported feature bits 0x%08x: this loader cannot read this volume "
+				"(use a newer boot loader, or format without those features)", bits);
+			return -6;
+		}
+	}
 
 	vol->block_count = rd64(sb + 0x24);
 	vol->blocks_per_seg = 1u << rd32(sb + 0x14);
