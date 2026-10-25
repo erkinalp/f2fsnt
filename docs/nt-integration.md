@@ -1072,3 +1072,28 @@ Two more bugs fixed on the way, both the same shape as the others and both now t
   address.  They return the field's *address* now, and a test asserts the accessor lands inside the
   object it was asked about.
 * `Irp::device_object` was an unused accessor with a literal x86-64 offset; deleted rather than fixed.
+
+### The trace that narrowed the IRQL assertion
+
+The trampoline now prints `major` and this driver's own `current_irql()` on entry, and the run says:
+
+```
+f2fs.sys: entry major=13 irql=0     # IRP_MJ_FILE_SYSTEM_CONTROL -- the mount
+f2fs.sys: entry major=0  irql=0     # IRP_MJ_CREATE -- the `dir`
+*** Assertion failed: KeGetCurrentIrql() <= APC_LEVEL
+```
+
+So the **mount is entered at PASSIVE_LEVEL** and so is the create, and the assertion comes *later*, from
+inside the work rather than from the entry.  That rules out "ReactOS mounts a filesystem at
+DISPATCH_LEVEL" -- but it does **not** yet rule out the other hypothesis, because the number printed is
+this driver's own read of `fs:[0x24]`, and that read is the thing being trusted.  If ReactOS's KPCR puts
+`Irql` elsewhere, or the read is otherwise wrong, it answers zero while the truth is higher, and the
+guard in `Issue::issue` that is supposed to refuse exactly this would never fire.
+
+The honest state: two candidates left, and the measurement that separates them is a way to observe the
+IRQL that does not go through this driver's own arithmetic -- `KeGetCurrentIrql` is not exported by
+ReactOS, so that means either reading another KPCR field whose value is independently predictable, or
+printing the IRQL from a point the kernel itself has already validated.
+
+What *is* settled: the mount handler runs, returns, and the crash is in the block-I/O path the create
+path drives, not in mount setup.

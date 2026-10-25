@@ -644,6 +644,18 @@ static IMPLEMENTED: [(u8, IrpHandler); 11] = [
     (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
 ];
 
+/// Prints one line to the kernel debugger, so a run can be read rather than guessed at.
+///
+/// `DbgPrint` takes a C string, and formatting without the allocator is the same problem the panic
+/// handler solves, so it borrows that machinery.
+fn trace_entry(major: u8, irql: u8) {
+    use core::fmt::Write;
+    let mut line = crate::allocator::PanicBuffer::new();
+    let _ = write!(line, "f2fs.sys: entry major={major} irql={irql}");
+    // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
+    unsafe { ffi::DbgPrint(line.as_c_str()) };
+}
+
 /// The one entry point every major uses: look the handler up by major, then run it with room to work.
 ///
 /// `f2fs-core` holds on-disk structures **by value** -- their size is the disk layout and the crate
@@ -659,6 +671,12 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
     };
     // The major is the first byte of the stack location, which `leading_bytes` exposes.
     let major = stack.leading_bytes()[0];
+    // **What IRQL is this driver actually entered at?**  ReactOS asserted
+    // `KeGetCurrentIrql() <= APC_LEVEL` inside the memory manager during a mount, which means some
+    // path here runs above APC -- and this driver's own `current_irql()` reads the KPCR directly
+    // rather than calling the (unexported) `KeGetCurrentIrql`, so its answer has to be checked before
+    // that guard is trusted.
+    trace_entry(major, unsafe { ffi::current_irql() });
     let handler = IMPLEMENTED
         .iter()
         .find(|(code, _)| *code == major)

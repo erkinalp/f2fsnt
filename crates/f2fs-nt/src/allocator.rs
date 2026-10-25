@@ -95,9 +95,23 @@ static GLOBAL: PoolAllocator = PoolAllocator;
 /// A panic message has to reach `DbgPrint` without allocating, because the allocator is one of the
 /// things that can be what panicked.  `DbgPrint` takes a C string, so a NUL inside the message would
 /// truncate it and is replaced.
-struct PanicBuffer {
+pub(crate) struct PanicBuffer {
     bytes: [u8; 320],
     len: usize,
+}
+
+impl PanicBuffer {
+    /// An empty buffer.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self { bytes: [0; 320], len: 0 }
+    }
+
+    /// The text written so far, NUL-terminated for `DbgPrint`.
+    pub(crate) fn as_c_str(&mut self) -> *const u8 {
+        self.bytes[self.len] = 0;
+        self.bytes.as_ptr()
+    }
 }
 
 impl core::fmt::Write for PanicBuffer {
