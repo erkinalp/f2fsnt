@@ -810,6 +810,29 @@ pub fn with_mount(facts: crate::serve::VolumeFacts, mount: Mount) -> VolumeConte
     VolumeContext { facts, mount: Some(mount), ..Default::default() }
 }
 
+/// Reconciles a volume left dirty by a crash, before it is mounted.
+///
+/// This is the boot path's decision, kept out of `leak` so it is testable on the host: a crash leaves
+/// the checkpoint dirty, and refusing to write such a volume makes a root filesystem unmountable.  What
+/// is reconciliable *without touching data* is replayed and reconciled -- the checkpoint journals, and
+/// the counters against what the SIT holds.  A structural disagreement is refused, and the mount then
+/// fails with `STATUS_FILE_CORRUPT_ERROR` rather than writing to a volume we do not understand.
+///
+/// Returns the report when anything was replayed or reconciled, so the caller can log it.
+///
+/// # Errors
+/// The mapped status: [`Error::Corrupt`] for a structural disagreement, plus I/O errors.
+pub fn repair_at_mount(
+    device: &dyn BlockDevice,
+) -> core::result::Result<Option<f2fs_core::RepairReport>, i32> {
+    let (mut writer, report) = f2fs_core::Writer::open_repairing(device).map_err(map_error)?;
+    if report.changed() || report.journal_segments > 0 || report.was_dirty {
+        writer.commit().map_err(map_error)?;
+        return Ok(Some(report));
+    }
+    Ok(None)
+}
+
 /// Leaks a device into a mount, which is what a driver does with the device it owns.
 ///
 /// # Errors
@@ -846,6 +869,51 @@ pub fn verify(mount: &Mount) -> core::result::Result<(), i32> {
 
 #[cfg(test)]
 mod tests {
+    /// **The boot path, on the host.**  A torn commit leaves the checkpoint counters disagreeing with
+    /// the areas; the strict entry point refuses such a volume, which on a root filesystem means it
+    /// cannot boot.  The mount-time repair reconciles the counters *from* the SIT -- it touches no
+    /// data -- after which the volume opens normally and a second pass finds nothing to do.
+    #[test]
+    fn a_miscounted_volume_is_reconciled_before_mount() {
+        use f2fs_core::blockdev::VecDevice;
+        use f2fs_core::layout::CP_CHKSUM_OFFSET;
+        use f2fs_core::layout::F2fsCheckpoint;
+
+        let dev = VecDevice::zeroed(16384); // 64 MiB
+        f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+        // Over-count by one, with a valid checksum: the shape a torn commit leaves, and something the
+        // writer can never produce, so it has to be fabricated to test the repair at all.
+        let sb = f2fs_core::Superblock::read(&dev).expect("superblock");
+        let pack = u64::from(sb.geometry.cp_blkaddr);
+        let mut block = alloc::vec![0u8; f2fs_core::BLK_SIZE];
+        dev.read_block(pack, &mut block).expect("read the checkpoint");
+        let before = u64::from_le_bytes(block[0x10..0x18].try_into().expect("valid_block_count"));
+        let bumped = before + 1;
+        block[0x10..0x18].copy_from_slice(&bumped.to_le_bytes());
+        let crc = F2fsCheckpoint::checksum(&block).expect("checksum");
+        block[CP_CHKSUM_OFFSET..CP_CHKSUM_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        dev.write_block(pack, &block).expect("write the checkpoint");
+
+        assert!(
+            Writer::open(&dev).is_err(),
+            "the strict entry point must refuse an inconsistent volume"
+        );
+        let report = repair_at_mount(&dev).expect("repair").expect("it had something to do");
+        assert!(report.changed());
+        assert_eq!(report.valid_blocks_before, bumped, "the counter as the checkpoint held it");
+        assert_eq!(
+            report.valid_blocks_after + 1,
+            bumped,
+            "and the SIT total it was reconciled to"
+        );
+        assert!(Writer::open(&dev).is_ok(), "afterwards the volume opens");
+        assert!(
+            repair_at_mount(&dev).expect("second pass").is_none(),
+            "and the repair is idempotent"
+        );
+    }
+
     use super::*;
     use crate::create::{FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OVERWRITE_IF};
     use f2fs_core::blockdev::VecDevice;

@@ -94,6 +94,7 @@ pub use error::{Error, FsError, IoError, IoErrorKind, Result};
 pub use layout::BLK_SIZE;
 pub use checkpoint::Checkpoint;
 pub use hash::{dentry_hash, tea_hash_name};
+pub use mutate::RepairReport;
 pub use mutate::{max_inline_content, Writer};
 pub use nat::Nat;
 pub use dir::FileType;

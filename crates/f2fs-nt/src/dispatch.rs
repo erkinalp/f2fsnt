@@ -1147,6 +1147,23 @@ unsafe extern "system" fn mount_body(
     // size the superblock reported.
     let device: alloc::boxed::Box<dyn f2fs_core::blockdev::BlockDevice> =
         alloc::boxed::Box::new(crate::io::IrpBlockDevice::new(disk, block_count, true));
+    // Before the volume is mounted: reconcile a volume a crash left dirty, so a root filesystem can
+    // boot from it.  A structural disagreement fails the mount with the mapped status instead.
+    match crate::perform::repair_at_mount(unsafe { &*device }) {
+        Ok(Some(_report)) => {
+            // The numbers belong in the event log; `IoWriteErrorLogEntry` needs its offsets measured
+            // first, so for now the fact is recorded and `f2fsnt repair` reports the figures.
+            //
+            // SAFETY: a NUL-terminated byte string with no format arguments.
+            unsafe {
+                crate::ffi::DbgPrint(
+                    b"f2fs: dirty volume reconciled at mount; one clean checkpoint written\0".as_ptr(),
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(status) => return status,
+    }
     let mount = match crate::perform::leak(device, 3) {
         Ok(mount) => mount,
         Err(status) => return unsafe { fail(irp, status) },
