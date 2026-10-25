@@ -75,6 +75,25 @@ So the reader is written to a **frozen contract**, not to the current code's con
 * **Bounded loops and no trusting of counts**: a corrupt `n_nats`, name length or block count must end in
   a message, not a walk off the end.
 
+### Recovery is a FAT operation, and the layout should keep it that way
+
+The recovery procedure is: delete the boot entry, copy a working loader onto the ESP, add the entry back.
+Note what that does *not* involve -- f2fs tooling, a Linux live image, or a working f2fs reader.  That is a
+property of the layout, not of luck, and it should be preserved deliberately:
+
+* **Everything needed to reach the diagnostic lives on FAT**: the loader itself and its config
+  (`freeldr.ini`).  Only the *payload* -- `ntkrnlmp.exe`/`ntoskrnl.exe`, `SystemRoot` -- comes from the
+  f2fs volume.  If the config lived on f2fs, a reader bug would also take away the file that tells the
+  loader what to do, and recovery would need f2fs tools -- exactly the dependency we are trying to avoid.
+* **The loader is one file with no sidecars**, no install-time state, and nothing written back to the ESP.
+  Replacing it is a copy, not a reinstall.
+* **The diagnostic names the file and its version**: "f2fs: unsupported feature bits 0x… (loader 1.3), use
+  a newer boot loader" tells someone in recovery precisely which file to replace.  A hang tells them
+  nothing, and a wrong-but-alive boot tells them less.
+
+This is also why the f2fs reader must be *hungry for nothing*: the less it needs from the volume to start
+talking, the more of the failure surface fits on the one partition any OS can mount.
+
 ### What that means for our formatter
 
 `f2format` must keep a **boot-safe baseline** it never crosses by accident: `inline_data` and
