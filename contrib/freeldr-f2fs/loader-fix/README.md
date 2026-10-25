@@ -290,3 +290,23 @@ cd output-GCC-i386-debug && ninja freeldr rosload
 
 (The scratch tree had no other modification to either file, so `git checkout` on those two
 paths is equivalent to reverting.)
+
+## Checking the stub's size (the guard the assembler would not do)
+
+`check-stub-size.sh <build-dir>` measures the relocation stub in the built object and fails if it has grown
+past `LINUX_STUB_REGS_OFFSET` (256), the offset inside its scratch page where the REGS block for
+`Relocator16Boot` lives.  Overrunning that offset would overwrite the very block being handed to real mode,
+and the symptom would be "the kernel does not start", a long way from the cause.
+
+The assembly-time guard (`.if (End - Start) > LIMIT` / `.error`) cannot be used any more: since the stub
+gained its direction branch the expression reports **"non-constant expression"**, with a literal bound as
+well as the `HEX()` macro, so the cause is the labels rather than the macro.  The labels are therefore
+`.globl` and measured from outside:
+
+```
+$ contrib/freeldr-f2fs/loader-fix/check-stub-size.sh /var/tmp/libernt-src/output-GCC-i386-debug
+stub size: 54 bytes of 256 (0xd0..0x106)
+```
+
+A guard that runs outside the assembler cannot be defeated by the assembler's constant folding, which is the
+only reason it is a shell script and not an `.if`.

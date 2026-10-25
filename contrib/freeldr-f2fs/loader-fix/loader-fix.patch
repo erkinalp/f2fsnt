@@ -12,7 +12,7 @@ index c857e319..dfc3e6f8 100644
      lib/fs/fs.c
      lib/fs/iso.c
 diff --git a/boot/freeldr/freeldr/arch/i386/linux.S b/boot/freeldr/freeldr/arch/i386/linux.S
-index 66682f3a..894c6357 100644
+index 66682f3a..1c855316 100644
 --- a/boot/freeldr/freeldr/arch/i386/linux.S
 +++ b/boot/freeldr/freeldr/arch/i386/linux.S
 @@ -23,12 +23,21 @@
@@ -63,7 +63,7 @@ index 66682f3a..894c6357 100644
       */
  
      /* Get KernelSize in ECX */
-@@ -76,42 +98,126 @@ _BootLinuxKernel:
+@@ -76,42 +98,128 @@ _BootLinuxKernel:
  //  jb reloc_down   // target  < source: relocate down (default)
  
  reloc_down:
@@ -197,15 +197,17 @@ index 66682f3a..894c6357 100644
 +/* NB: ".if" cannot be used here -- asm.inc #defines "if" (the "." and the "if"
 +   are separate preprocessor tokens), so the MASM-compatible spelling is required. */
 +/*
-+ * INVARIANT, unchecked: the stub must fit below LINUX_STUB_REGS_OFFSET (256) inside its page, or it
-+ * overwrites the REGS block it hands to Relocator16Boot.
++ * The stub must fit below LINUX_STUB_REGS_OFFSET (256) inside its page, or it overwrites the REGS block it
++ * hands to Relocator16Boot.
 + *
-+ * The assembly-time guard that used to enforce this (`.if (End - Start) > LINUX_STUB_REGS_OFFSET` /
-+ * `.error`) now fails with "non-constant expression", and it still fails with a plain literal bound -- so
-+ * the cause is the labels spanning the new direction branch, not the `HEX()` macro.  Rather than keep
-+ * guessing at the assembler, it is left out and named here.  The stub is currently well under a quarter of
-+ * the slot; the day it grows, this comment is the thing to re-read.
++ * The assembly-time guard that used to enforce this (`.if (End - Start) > LIMIT` / `.error`) fails with
++ * "non-constant expression" once the stub spans the direction branch, and it fails the same way with a plain
++ * literal bound -- so the cause is the labels, not the `HEX()` macro.  The labels are exported instead, and
++ * `contrib/freeldr-f2fs/loader-fix/check-stub-size.sh` measures them from the built object.  A guard outside
++ * the assembler cannot be defeated by its constant folding, which is the point.
 + */
++.globl LinuxRelocationStub
++.globl LinuxRelocationStubEnd
  
  END
 diff --git a/boot/freeldr/freeldr/include/freeldr.h b/boot/freeldr/freeldr/include/freeldr.h
