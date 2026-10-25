@@ -80,13 +80,34 @@ So the reader is written to a **frozen contract**, not to the current code's con
 **Scope, because the two platforms differ -- but less than it looks.**  This section holds for BIOS and
 UEFI on PC hardware, where the boot partition is FAT by the firmware's rule.
 
-On **Apple Silicon the internal ESP is APFS**, but that is *iBoot's* business rather than ours: iBoot is
-what reads APFS, loads the loader it finds there, and after that the loader has ordinary EFI block access
-to every partition -- so it reads f2fs exactly as it does on a PC.  **Hosting is not reading.**  The
-consequence is that no APFS support is needed anywhere, and the extra work is purely install-time: placing
-the loader where iBoot looks (blessing it into the APFS container with macOS tooling), and replacing it
-there if it ever misbehaves.  Recovery on that platform is therefore macOS/recoveryOS, not "replace one
-FAT file".
+On **Apple Silicon there is no FAT partition on the internal disk at all**: iBoot understands only APFS,
+and every partition of the internal GPT is an APFS container.  But the chain is one link longer than "iBoot
+loads our loader":
+
+```
+SecureROM -> iBoot (NOR stage, understands APFS) -> iBoot stage 2 (macOS's bootloader)
+          -> a macOS-shaped "shell" volume whose *kernel* slot holds our first stage
+             (signed per machine, installed with macOS tooling)
+          -> our shim, which has ordinary block access, chainloads the real loader
+          -> FreeLoader, and from there the payload
+```
+
+Per Asahi's platform documentation, iBoot's second stage cannot be replaced but the kernel can, so a
+third-party OS bootstraps from "a volume with just iBoot and a few files to convince Apple's boot
+infrastructure that it is a legitimate OS", and after that stage "we can chainload to anything we want
+from filesystems more standard in Linux land".
+
+Two consequences that matter here:
+
+* **Hosting is still not reading.**  Nothing we write needs an APFS parser: iBoot does the APFS part, and
+  from the shim onward we have full block access.
+* **On Apple Silicon, f2fs can host FreeLoader itself** -- there is no requirement for a FAT partition,
+  because the shim is the thing that reads.  So the "boot files on FAT" rule is a *PC* rule, not a
+  property of the reader.
+
+Recovery is recoveryOS (a fuller macOS with a root shell, though SIP/AMFI restrict what may touch the boot
+policy), with DFU below it for the cases where iBoot itself is gone -- so "not brickable" holds, and the
+cost of a bad loader is a recovery boot either way.
 
 What still holds everywhere: the *f2fs* side of the dependency graph is only the payload, and the reader
 is a self-contained thing with a `f2fs_dev_read` callback, so it does not care who hosts it.
