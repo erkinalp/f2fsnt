@@ -38,6 +38,7 @@ scripts/e2e/f2fs-boot.sh all                     # every implemented journey + a
 --timeout N     override the journey's hard timeout
 --accel kvm|tcg force an accelerator (default: kvm when /dev/kvm is usable, else tcg)
 --boot-files D  use a FreeLoader build from directory D instead of the reference extraction
+--payload-image F  payload for journeys 09/10 from another workstream (else one is generated)
 --freeldr-image IMG, --libernt-src DIR, --image-offset BYTES
                 where to take the reference FreeLoader and the boot-sector sources from
 ```
@@ -85,7 +86,8 @@ That single field cost more debugging time than anything else in this harness.
 |---|---|---|---|---|
 | 01 | HIGH | 1 | FreeLoader reads a file from partition 2 and jumps to it (payload prints its own marker on COM1) | **green** (≈1.8 s) |
 | 02 | MEDIUM | 1 | the harness goes red when the payload never runs, and only after the loader demonstrably reached the payload volume | **green** (≈8 s, it waits out its own short deadline) |
-| 10 | HIGH | 2 | a >11.56 MiB payload from f2fs (indirect node levels) is loaded and reached | pending |
+| 09 | HIGH | 2 | a **whole file** read from f2fs (768 KiB, 128 KiB chunks) is entered and its content checksums correct | **green**, with a f2fs-capable `--boot-files` |
+| 10 | HIGH | 2 | a >11.56 MiB payload from f2fs (indirect node levels) is loaded and reached | **pending, blocked on the loader** (measured: `load=0x245000`, the relocation to 0x100000 overwrites rosload.exe at 0x200000; parked rather than red so that red stays meaningful, and runnable with `run 10-f2fs-happy-big-payload`) |
 | 11 | HIGH | 2 | `FreeLDR.INI` and wrong-case paths inside it still boot (exact match first, then fold) | pending |
 | 12 | HIGH | 2 | a volume with an unsupported feature bit is refused **by name** and does not hang | pending |
 | 13 | MEDIUM | 2 | a bare `mkfs.f2fs` volume (root inode only in the NAT journal) boots | pending |
@@ -95,6 +97,41 @@ That single field cost more debugging time than anything else in this harness.
 Pending is a **tracked gap, not a skip**: each pending journey file names the exact blocker in
 `JOURNEY_PENDING_REASON`, `list` prints it, `all` prints it and counts it, and the run exits 77.
 None of them is silently green.
+
+### The two f2fs journeys, and the loader limit between them
+
+Both use the same shape: FAT16 boot partition with a two-stage FreeLoader, `BootType=Linux` with
+`Kernel=\PAYLOAD.BIN` and `BootPath=multi(0)disk(0)rdisk(0)partition(2)`, and partition 2 is a
+volume built by `mkfs.f2fs` + `sload.f2fs` (`e2e_build_f2fs_volume` checks the superblock magic
+before handing it over).
+
+`BootType=Linux` is used because it is the only boot type in this tree that reads a **whole file**
+(`BootSectorFile` reads exactly 512 bytes).  Two payloads are involved, and the reason they are
+different sizes is not performance:
+
+* **journey 09 -- 768 KiB, green.** The generated probe (`payloads/linux-probe.py`) prints
+  `E2E:F2FS:PAYLOAD:ALIVE`, then checksums every dword of the image it was handed *folded with its
+  own address*, and prints `E2E:F2FS:PAYLOAD:CHECKSUM:OK sum=0x…`.  The address folding matters: a
+  plain sum is blind to blocks trading places, which is exactly the reader bug this must catch.
+  Passing this journey means FreeLoader resolved `\PAYLOAD.BIN` on the f2fs volume, read the whole
+  file in 128 KiB chunks, entered it, and the bytes were correct.
+* **journey 10 -- 13 MiB (>12 120 064, the first size that walks `i_nid[2]`), red today.** The
+  reader is fine at this size: the red run's serial log contains all 104 `F2FS: read 131072 bytes`
+  lines.  The *loader* is what breaks: `MmAllocateMemoryAtAddress(13 MiB, 0x100000)` fails, the
+  fallback places the image at **0x245000**, and relocating it down to 0x100000 copies through
+  **rosload.exe at 0x200000** (and the loader's heap), so the code doing the copy is destroyed --
+  exception 0D with `EIP` inside rosload, captured in `screen.ppm`.  Bisected at 128 KiB: an image
+  ending at 0x200000 is entered, one ending at 0x220000 is not.  Until rosload's image is reserved
+  in the loader's memory map (or the image is placed elsewhere), no boot type that relocates to
+  0x100000 can carry more than 1 MiB.
+
+Neither journey is a skip: with no `--boot-files` both report `PENDING` (77) with the reason, and
+with a f2fs-capable build journey 09 goes green and journey 10 goes red with the diagnostics above.
+
+Building the volume has one non-obvious constraint, measured: **64 MiB is too small for a
+>11.56 MiB payload.** `mkfs.f2fs` reserves segments for overprovision and `sload.f2fs` then fails
+with `[ASSERT] reserve_new_block: Can't find free block`, even with `-o 0`.  96 MiB works with
+mkfs defaults (128 MiB also does), which is why journey 10 uses `PART2_SECTORS=196608`.
 
 ### Writing a journey
 
@@ -116,6 +153,7 @@ else. It may set:
 | `JOURNEY_MUST_NOT_APPEAR` | for the two failure modes: content that must not have run |
 | `JOURNEY_IGNORE_GLOBAL_FORBID` | 1 = do not treat the always-fatal loader messages as fatal |
 | `journey_build WORKDIR` | must write `$WORKDIR/freeldr.ini` and `$WORKDIR/payload.img` |
+| `journey_prereq` | optional; prints a reason and returns non-zero when the journey cannot run (missing artifacts, a build without f2fs). The harness then reports `PENDING` + that reason and exits 77 |
 
 Two rules, both learned by breaking them:
 
@@ -179,7 +217,10 @@ the low byte of the UART port — see the traps below).
   wall clock; the whole suite, `prepare` from a cold cache included, is **~10 s**).
 * On failure the harness prints the reason, every expected marker that is missing, the **absolute
   path of the serial log**, the absolute path of the disk image, the QEMU command line, the last
-  80 lines of the serial log and the last 20 lines of QEMU's own output. The image is always kept
+  80 lines of the serial log and the last 20 lines of QEMU's own output.  It also photographs the
+  **VGA console** (`screen.ppm` in the run directory, via the QEMU monitor) before stopping the
+  guest, because FreeLoader's bugcheck and ASSERT text is drawn there and never reaches the
+  serial port -- a run that "did nothing" on serial is usually one that died loudly on screen. The image is always kept
   on failure; on success it is deleted unless `--keep` is given.
 * Every always-fatal loader message (`Unable to open`, `Invalid boot sector magic`,
   `Unable to load boot sector file`, `Error opening freeldr.ini`, …, see `GLOBAL_FORBID`) ends a
@@ -237,7 +278,21 @@ failure or with `--keep`), `boot.fat`, `payload.img`, `freeldr.ini.used`, `qemu.
     binary, the guest is executing garbage rather than the loader; `-monitor unix:…` plus
     `info registers` / `xp` is what identified both the wrong link base and the hidden-sector
     bug.
-12. **`pkill -f qemu` is not used anywhere.** The runbook records that a `-f` pattern matching the
+12. **A payload is entered with DF set and interrupts disabled.** FreeLoader's own string
+    operations leave the direction flag set, so a payload that starts with `lodsb` walks its
+    message string *backwards* (`cld` first).  Interrupts must also stay off: the loader does not
+    guarantee the BIOS interrupt vectors are live after its 32-bit stage hands control back, so an
+    `sti` can take the first timer tick into a stale handler.  Both shaped
+    `payloads/linux-probe-setup.S`.
+13. **`SetupSectors=1` in a Linux payload kills the boot before the kernel is read.** `linuxboot.c`
+    issues `ArcRead(file, setup+512, SetupSectorSize - 512)`; with one setup sector that is a
+    **zero-byte read**, which walks FreeLoader's FAT driver into
+    `ASSERT(LengthInCluster <= BytesPerCluster && LengthInCluster > 0)` at `fat.c:1278` -- VGA
+    assertion, nothing on serial.  Real bzImages have several setup sectors, so nobody sees it.
+    The probe uses two.
+14. **The two-stage build puts rosload.exe at 0x200000 and relocates the Linux image to 0x100000**,
+    so any payload above 1 MiB overwrites the loader that is loading it (see the journey 10 note).
+15. **`pkill -f qemu` is not used anywhere.** The runbook records that a `-f` pattern matching the
     launcher's own command line kills the job; the harness kills by exact pid and, as a fallback,
     by the run-specific `file=<image>` string only.
 

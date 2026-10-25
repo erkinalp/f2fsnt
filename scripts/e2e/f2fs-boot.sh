@@ -103,6 +103,72 @@ e2e_probe_payload() {
 }
 
 # ---------------------------------------------------------------------------
+# Shared fixture helpers
+# ---------------------------------------------------------------------------
+
+# Locate a file in a directory case-insensitively and print its path.
+# The LiberNT build trees produce freeldr.sys / rosload.exe in lower case while the FAT names
+# this harness installs are upper case; a caller should not have to rename anything.
+e2e_find_file() {
+    local dir=$1 lc_want f base
+    lc_want=$(printf '%s' "$2" | tr 'A-Z' 'a-z')
+    for f in "$dir"/*; do
+        [[ -f "$f" ]] || continue
+        base=$(basename "$f")
+        if [[ "$(printf '%s' "$base" | tr 'A-Z' 'a-z')" == "$lc_want" ]]; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Build the bzImage-protocol probe payload with a checksummed kernel image of $1 bytes and
+# print its path.  See payloads/linux-probe.py for what it asserts and why.
+e2e_linux_probe_payload() {
+    local kernel_bytes=$1
+    local out="$E2E_CACHE/payloads/linux-probe-$kernel_bytes.bin"
+    mkdir -p "$E2E_CACHE/payloads"
+    if [[ ! -f "$out" ||
+          "$E2E_DIR/payloads/linux-probe.py" -nt "$out" ||
+          "$E2E_DIR/payloads/linux-probe-setup.S" -nt "$out" ]]; then
+        if ! python3 "$E2E_DIR/payloads/linux-probe.py" --out "$out" \
+                --kernel-bytes "$kernel_bytes" >/dev/null; then
+            printf '[e2e] error: could not build the linux probe payload\n' >&2
+            return 1
+        fi
+    fi
+    printf '%s\n' "$out"
+}
+
+# Build an f2fs volume image at $1 from directory $2 (size MiB $3, label $4), populated with
+# sload.f2fs, and refuse to hand back something that is not an f2fs volume.
+e2e_build_f2fs_volume() {
+    local out=$1 src=$2 size_mib=$3 label=$4
+    mkdir -p "$(dirname "$out")"
+    truncate -s "${size_mib}M" "$out" || return 1
+    if ! mkfs.f2fs -f -l "$label" "$out" >"$out.mkfs.log" 2>&1; then
+        cat "$out.mkfs.log"
+        printf '[e2e] error: mkfs.f2fs failed (see %s)\n' "$out.mkfs.log" >&2
+        return 1
+    fi
+    if ! sload.f2fs -f "$src" "$out" >>"$out.mkfs.log" 2>&1; then
+        cat "$out.mkfs.log"
+        printf '[e2e] error: sload.f2fs failed (see %s)\n' "$out.mkfs.log" >&2
+        return 1
+    fi
+    python3 - "$out" <<'F2FSCHECK'
+import struct, sys
+path = sys.argv[1]
+d = open(path, "rb").read(1028)
+if struct.unpack_from("<I", d, 1024)[0] != 0xF2F52010:
+    sys.exit("%s: no f2fs superblock magic at offset 1024" % path)
+F2FSCHECK
+    printf 'wrote %s: %s MiB f2fs, label %s, populated from %s\n' \
+        "$out" "$size_mib" "$label" "$src"
+}
+
+# ---------------------------------------------------------------------------
 # Journey loading
 # ---------------------------------------------------------------------------
 
@@ -163,6 +229,8 @@ step_build_fixture() {
     export E2E_PART1_START_SECTORS=$PART1_START_SECTORS
     export E2E_PART2_START_SECTORS=$PART2_START_SECTORS
     export E2E_DISKIMG=$DISKIMG
+    # A journey may take an externally built payload (e.g. a bzImage from another workstream).
+    export E2E_PAYLOAD_IMAGE="${PAYLOAD_IMAGE_ARG:-}"
     if ! ( journey_build "$work" ); then
         printf '\n[e2e] FAIL: journey %s could not build its fixture\n' "$JOURNEY_NAME" >&2
         return 1
@@ -178,8 +246,12 @@ step_make_boot_partition() {
     local work=$1
     local bootfiles=${BOOT_FILES_DIR:-${BOOT_FILES_ARG:-$E2E_CACHE/bootfiles}}
     local -a adds=()
-    adds+=(--add "$bootfiles/FREELDR.SYS:/FREELDR.SYS")
-    [[ -f "$bootfiles/ROSLOAD.EXE" ]] && adds+=(--add "$bootfiles/ROSLOAD.EXE:/ROSLOAD.EXE")
+    local freeldr rosload
+    freeldr=$(e2e_find_file "$bootfiles" FREELDR.SYS) || die "no FREELDR.SYS in $bootfiles"
+    adds+=(--add "$freeldr:/FREELDR.SYS")
+    if rosload=$(e2e_find_file "$bootfiles" ROSLOAD.EXE); then
+        adds+=(--add "$rosload:/ROSLOAD.EXE")
+    fi
     adds+=(--add "$work/freeldr.ini:/FREELDR.INI")
     log "step 2/4 boot FAT16 partition ($(( PART1_SECTORS / 2048 )) MiB, VBR from fat.S)"
     python3 "$DISKIMG" fat-mk \
@@ -258,7 +330,8 @@ step_boot_and_assert() {
     local -a cmd=(qemu-system-x86_64 -M pc -m "$JOURNEY_MEM_MIB" -smp 1
         "${accel[@]}"
         -drive "file=$work/disk.img,format=raw,if=ide,index=0,media=disk"
-        -boot c -display none -serial "file:$log_file" -monitor none -no-reboot
+        -boot c -display none -serial "file:$log_file"
+        -monitor "unix:$work/monitor.sock,server=on,wait=off" -no-reboot
         -rtc base=utc)
     log "step 4/4 boot QEMU (accel ${accel[1]}, hard timeout ${timeout_s}s, stop on marker)"
     vlog "command: ${cmd[*]}"
@@ -333,6 +406,15 @@ step_boot_and_assert() {
         if (( $(date +%s) >= deadline )); then outcome=timeout; break; fi
         sleep 0.05
     done
+
+    # FreeLoader's bugcheck and ASSERT text is VGA-only, so a red run that "did nothing" is
+    # often a red run that died loudly on a screen nobody photographed.  Best effort, and it
+    # must happen before the guest is stopped.
+    local screen_ppm="$work/screen.ppm"
+    local have_screen=0
+    if [[ -S "$work/monitor.sock" ]]; then
+        python3 "$E2E_DIR/screendump.py" "$work/monitor.sock" "$screen_ppm" 8 >/dev/null 2>&1 && have_screen=1
+    fi
 
     STOP_RC=0
     stop_guest "$runner_pid" "$work/disk.img"
@@ -435,6 +517,9 @@ step_boot_and_assert() {
     printf '[e2e]   serial   : %s\n' "$log_file" >&2
     printf '[e2e]   image    : %s\n' "$work/disk.img" >&2
     printf '[e2e]   qemu cmd : %s\n' "$work/qemu.cmd" >&2
+    if (( have_screen )); then
+        printf '[e2e]   console  : %s   (VGA; bugcheck/ASSERT text is here, never on serial)\n' "$screen_ppm" >&2
+    fi
     if (( JOURNEY_EXPECT_HARNESS_FAILURE )); then
         printf '[e2e]   this journey requires the harness to FAIL; it did not\n' >&2
         printf '[e2e]   reached-stage markers : ' >&2
@@ -498,8 +583,21 @@ cmd_run() {
     [[ -f "$E2E_CACHE/toolchain/fat.bin" && -f "$E2E_CACHE/toolchain/dosmbr.bin" ]] ||
         die "boot sectors missing; run: $0 prepare"
     local bootfiles=${BOOT_FILES_DIR:-${BOOT_FILES_ARG:-$E2E_CACHE/bootfiles}}
-    [[ -f "$bootfiles/FREELDR.SYS" ]] || die "no FREELDR.SYS in $bootfiles; run: $0 prepare"
+    e2e_find_file "$bootfiles" FREELDR.SYS >/dev/null ||
+        die "no FREELDR.SYS in $bootfiles; run: $0 prepare"
     command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 not found"
+
+    # A journey can refuse to run for a reason it computes (missing artifacts, a build without
+    # the f2fs driver, ...).  It prints the reason; the harness reports it as a tracked gap.
+    if declare -F journey_prereq >/dev/null; then
+        local unmet=""
+        if ! unmet=$(journey_prereq); then
+            printf '\n[e2e] PENDING %s (%s)\n' "$JOURNEY_NAME" "$JOURNEY_TITLE"
+            printf '[e2e]   reason: %s\n' "$unmet"
+            printf '[e2e]   this is a tracked gap, not a skip: see docs/e2e-boot.md\n'
+            return 77
+        fi
+    fi
 
     local work="$RUNS_DIR/$JOURNEY_NAME"
     rm -rf "$work"
@@ -580,6 +678,7 @@ main() {
             --libernt-src) shift; LIBERNT_SRC_ARG=${1:-} ;;
             --freeldr-image) shift; FREELDR_IMAGE_ARG=${1:-} ;;
             --boot-files) shift; BOOT_FILES_ARG=${1:-} ;;
+            --payload-image) shift; PAYLOAD_IMAGE_ARG=${1:-} ;;
             --image-offset) shift; IMAGE_OFFSET_ARG=${1:-} ;;
             --accel) shift; E2E_ACCEL=${1:-} ;;
             -h|--help) sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
