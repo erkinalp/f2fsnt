@@ -32,12 +32,16 @@ JOURNEY_PHASE="2"
 JOURNEY_TIMEOUT=90
 JOURNEY_PAYLOAD_PART="f2fs"   # the partition type is f2fs; the volume inside it is mkfs-only
 JOURNEY_PART2_SECTORS=131072    # 64 MiB
+# The diagnostic is the hard marker, and the mount line is soft -- which is both release-safe and the
+# stronger claim.  `f2fs: not found:` is an err: line and a release loader prints it; and it *implies* the
+# mount, because the lookup ran against a root inode that exists only in the NAT journal.  Requiring the
+# mount line instead would have made this journey Debug-only for no extra evidence.
 JOURNEY_EXPECT=(
-    'F2FS: mounted device 0'
     'f2fs: not found: .PAYLOAD\.BIN'
 )
 JOURNEY_FORBID=()
 JOURNEY_EXPECT_SOFT=(
+    'F2FS: mounted device 0'
     'F2FS: probe device 0'
 )
 JOURNEY_DONE='f2fs: not found:'

@@ -317,3 +317,24 @@ failure or with `--keep`), `boot.fat`, `payload.img`, `freeldr.ini.used`, `qemu.
 * **No quarantine is in place** because no flake has been observed: journey 01 and 02 have each
   run green repeatedly, and the disk images are byte-identical across runs. If a journey ever
   flakes, the rule is a tracked reason in the journey file — never a bare skip.
+
+
+### Release-built loaders: unverified, and why
+
+A `CMAKE_BUILD_TYPE=Release` build of FreeLoader in this tree does **not compile** on this host: it stops at
+`sdk/include/ndk/rtltypes.h:1412` (`expected specifier-qualifier-list before '('`) with `-DBG=0`, while the
+same tree builds fine with `-DBG=1`.  That is a tree/header interaction, not anything in `f2fs.c`.
+
+Consequence, stated plainly: **no journey has been run against a release-built loader**, so any claim about
+which markers survive a release build is unverified.  What *has* been done is to remove the dependency where
+it existed on principle: journey 13 used to require the `F2FS: mounted ...` TRACE line and now requires the
+`f2fs: not found:` **err** line instead.  That is both release-safe (if the release build ever works) and the
+stronger claim, because the diagnostic can only be produced after a successful lookup on a volume whose root
+inode lives solely in the NAT journal.
+
+The remaining contract item is unchanged and still open: the loader should print one user-facing line at
+mount, and there is no cheap way to do it today -- `TRACE` compiles out without `DBG`, and `DbgPrint` is
+declared inside the `#if DBG` block, so a release build empties it as well.  That makes the promotion a real
+design question (which output channel, and at what level) rather than a one-line change.
+
+## Known gaps
