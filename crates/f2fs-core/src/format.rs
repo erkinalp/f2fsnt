@@ -207,6 +207,57 @@ pub fn format(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<FormatRepor
     })
 }
 
+/// `mkfs.f2fs`'s overprovision ratio and reserved-segment count for a main area of `main` segments.
+///
+/// This is `get_best_overprovision()` from `f2fs-tools/include/f2fs_fs.h` -- a search for the ratio that
+/// leaves the **most usable space** -- plus the `reserved_segments` formula from
+/// `mkfs/f2fs_format.c`.  The two are computed together because in f2fs the reserved count is a
+/// consequence of the ratio, and because the checkpoint's `overprov_segment_count` **includes** the
+/// reserved segments.  Both callers go through here so the superblock's layout and the checkpoint's
+/// accounting cannot disagree.
+///
+/// The ratio search is a double loop in f2fs-tools, and it is reproduced as one rather than fitted: for
+/// small volumes the candidate grid is 10..95 step 5, for large ones 0.01..10 step 0.01, which is why a
+/// 45 MiB volume gets a ratio near 50% and a 16 GiB one near 1%.
+fn overprovision_policy(main: u32, opts: &FormatOptions) -> (u32, u32) {
+    // Ratios in **hundredths**, so the whole search is integer arithmetic: `no_std` here has no `f64`
+    // methods (`floor`), and the crate takes no dependencies.  The candidate grid is the same one
+    // f2fs-tools uses: 10%..95% in 5% steps below 256 main segments, 0.01%..10% in 0.01% steps above.
+    let (start, end, step) = if main < 256 {
+        (1_000_u32, 9_500_u32, 500_u32)
+    } else {
+        (1_u32, 1_000_u32, 1_u32)
+    };
+    let mut best = (0_u32, i64::MIN);
+    let mut ratio = start;
+    while ratio <= end {
+        // `floor(2 * (100/c + 1) + 6)` with c = ratio/100, exactly.
+        let reserved = 20_000 / ratio + 8;
+        if main > reserved {
+            // Ordering by `space = K*(10000-C)/10000` is ordering by `K*(10000-C)`, so the comparison is
+            // exact and no rounding can change which ratio wins.
+            let k = i64::from(main - reserved);
+            let space = k * (10_000 - i64::from(ratio));
+            if space > best.1 {
+                best = (ratio, space);
+            }
+        }
+        ratio += step;
+    }
+    if best.0 == 0 {
+        // No candidate leaves usable space: too small for F2FS's own policy.
+        return (0, 0);
+    }
+    let ratio = best.0;
+    let reserved = 20_000 / ratio + 8;
+    let overprov =
+        (main.saturating_sub(reserved) * ratio) / 10_000 + reserved;
+    (
+        opts.overprovision_segments.unwrap_or(overprov),
+        opts.reserved_segments.unwrap_or(reserved),
+    )
+}
+
 /// Decides the volume geometry without writing anything.
 ///
 /// # Errors
@@ -224,32 +275,59 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
     }
     let segment_count = (total - segment0_blkaddr) >> LOG_BLOCKS_PER_SEG;
 
-    // Metadata areas.  SIT and NAT are held in two copies each, which is why the
-    // superblock counts segments rather than copies.
+    // **`mkfs.f2fs`'s layout, sized from capacity rather than fixed.**  f2fs-tools'
+    // `f2fs_prepare_super_block` derives the SIT, NAT and SSA areas from the volume, and the fixed
+    // "2 NAT, 1 SSA segments" this used to write stops describing a large volume: `f2fs-tools` then
+    // rejects the checkpoint's version bitmaps as the wrong layout.  `ALIGN` in f2fs-tools *divides*
+    // (it is `ceil`), which is why SIT stays at two segments for every realistic volume.
+    let blocks_per_seg = 1u32 << LOG_BLOCKS_PER_SEG;
     let segment_count_ckpt = 2u32;
-    let segment_count_sit = 2u32;
-    let segment_count_nat = 2u32;
-    let segment_count_ssa = 1u32;
-    let metadata = segment_count_ckpt + segment_count_sit + segment_count_nat + segment_count_ssa;
-    if segment_count <= metadata + NR_CURSEG_PERSIST_TYPE as u32 {
-        return Err(Error::unsupported(
-            "device is too small: not enough segments for metadata plus six current segments",
-        ));
-    }
-    let segment_count_main = segment_count - metadata;
+    let blocks_for_sit = segment_count.div_ceil(SIT_ENTRY_PER_BLOCK as u32);
+    let segment_count_sit = blocks_for_sit.div_ceil(blocks_per_seg) * 2;
 
-    // Overprovision.  `mkfs.f2fs` uses a size-dependent ratio; the kernel only
-    // requires both counts to be non-zero and `user_block_count` to stay under
-    // the main area, so this is a documented policy rather than a replication.
-    let overprov = opts
-        .overprovision_segments
-        .unwrap_or_else(|| (segment_count_main / 5).max(1));
-    let reserved = opts
-        .reserved_segments
-        .unwrap_or_else(|| (segment_count_main / 8).max(1));
-    if overprov == 0 || reserved == 0 || overprov >= segment_count_main {
+    let valid_after_sit =
+        (segment_count - (segment_count_ckpt + segment_count_sit)) * blocks_per_seg;
+    let blocks_for_nat = valid_after_sit.div_ceil(NAT_ENTRY_PER_BLOCK as u32);
+    let mut nat_segments = blocks_for_nat.div_ceil(blocks_per_seg).max(1);
+    // The version bitmaps share the checkpoint page with the checkpoint structure itself, so the NAT
+    // area's upper bound is a *space* bound: `f2fs-tools` clamps it to what the bitmaps can describe.
+    let sit_bitmap_bytesize = ((segment_count_sit / 2) << LOG_BLOCKS_PER_SEG) / 8;
+    let budget = CP_CHKSUM_OFFSET as u32 + 1 - crate::layout::F2fsCheckpoint::SIZE as u32;
+    let max_nat_bitmap = if sit_bitmap_bytesize > budget - 64 {
+        budget
+    } else {
+        budget - sit_bitmap_bytesize
+    };
+    let max_nat_segments = (max_nat_bitmap * 8) >> LOG_BLOCKS_PER_SEG;
+    nat_segments = nat_segments.min(max_nat_segments).max(1);
+    let segment_count_nat = nat_segments * 2;
+
+    let valid_after_nat = (segment_count
+        - (segment_count_ckpt + segment_count_sit + segment_count_nat))
+        * blocks_per_seg;
+    let blocks_for_ssa = valid_after_nat / blocks_per_seg + 1;
+    let segment_count_ssa = blocks_for_ssa.div_ceil(blocks_per_seg);
+
+    let metadata = segment_count_ckpt + segment_count_sit + segment_count_nat + segment_count_ssa;
+    let segment_count_main = segment_count.saturating_sub(metadata);
+
+    // Overprovision and the reserved segments, by `mkfs.f2fs`'s own policy.
+    let (overprov, reserved) = overprovision_policy(segment_count_main, opts);
+    // `mkfs.f2fs`'s sufficiency checks, plus one the tools impose but do not document: **the user area
+    // must be big enough to write into.**  Bisected on this machine: a 48 MiB volume of ours passes
+    // `fsck.f2fs` and then dies in `sload.f2fs` with `reserve_new_block: Can't find free block`, because
+    // overprovision left it three user segments; 64 MiB leaves six and is accepted.  Rather than emit a
+    // volume the reference tools refuse, this refuses to format one.
+    const MIN_USER_SEGMENTS: u32 = 6;
+    if overprov == 0
+        || reserved == 0
+        || overprov >= segment_count_main
+        || segment_count_main < 2 + reserved
+        || segment_count_main - overprov < MIN_USER_SEGMENTS
+        || segment_count < crate::layout::F2FS_MIN_SEGMENTS
+    {
         return Err(Error::unsupported(
-            "overprovision must be non-zero and smaller than the main area",
+            "device is too small: not enough main segments for overprovision and six current segments",
         ));
     }
 
@@ -265,7 +343,6 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
         return Err(Error::unsupported("computed areas exceed the device"));
     }
 
-    let blocks_per_seg = 1u32 << LOG_BLOCKS_PER_SEG;
     let sit_blocks = (segment_count_sit / 2) << LOG_BLOCKS_PER_SEG;
     let nat_blocks = (segment_count_nat / 2) << LOG_BLOCKS_PER_SEG;
     let sit_block_count = segment_count_main.div_ceil(SIT_ENTRY_PER_BLOCK as u32);
@@ -468,12 +545,8 @@ fn build_checkpoint(
 ) -> Result<F2fsCheckpoint> {
     let mut ck = F2fsCheckpoint::read(&[0u8; F2fsCheckpoint::SIZE]);
     ck.checkpoint_ver = ver;
-    let overprov = opts
-        .overprovision_segments
-        .unwrap_or_else(|| (geo.segment_count_main / 5).max(1));
-    let reserved = opts
-        .reserved_segments
-        .unwrap_or_else(|| (geo.segment_count_main / 8).max(1));
+    // The same policy `plan()` used: one source of truth for both files' accounting.
+    let (overprov, reserved) = overprovision_policy(geo.segment_count_main, opts);
     // `mkfs.f2fs` sizes `user_block_count` to the main area minus overprovision.
     ck.user_block_count = u64::from(geo.segment_count_main - overprov) << geo.blocks_per_seg.trailing_zeros();
     // Two live blocks: the root inode node and the root directory block.
@@ -494,8 +567,12 @@ fn build_checkpoint(
     ck.valid_node_count = 1;
     ck.valid_inode_count = 1;
     ck.next_free_nid = 4;
-    ck.sit_ver_bitmap_bytesize = 64;
-    ck.nat_ver_bitmap_bytesize = 64;
+    // Derived, exactly as `f2fs-tools` does: a fixed 64 is only right while SIT and NAT are two
+    // segments each, and the version bitmaps are what `f2fs-tools` compares to decide "wrong layout".
+    ck.sit_ver_bitmap_bytesize =
+        ((geo.segment_count_sit / 2) << geo.blocks_per_seg.trailing_zeros()) / 8;
+    ck.nat_ver_bitmap_bytesize =
+        ((geo.segment_count_nat / 2) << geo.blocks_per_seg.trailing_zeros()) / 8;
     ck.checksum_offset = CP_CHKSUM_OFFSET as u32;
     if u64::from(geo.segment_count_main - overprov) << geo.blocks_per_seg.trailing_zeros()
         >= u64::from(geo.segment_count_main) << geo.blocks_per_seg.trailing_zeros()
