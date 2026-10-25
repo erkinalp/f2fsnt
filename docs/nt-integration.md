@@ -1441,3 +1441,15 @@ The earlier attribution of the fault to the listing was wrong: `fs.readdir`, the
 `place` all finish.  What is left is `irp::finish` plus `IoCompleteRequest` for a *directory* request,
 where the create's completion was for a create -- so the difference is what the completion does with
 `Information` and the file object, not the filesystem.
+
+### Where the directory request now stops: the return from the listing
+
+Staged markers on the completion path narrow it further.  With the listing itself completing
+(`rd: placed`), the next marker -- the one immediately before `irp::finish` -- **never prints**, so the
+failure is in the code between the listing's return and the completion: assigning the listing's cursor back
+through the handle's file context.
+
+That is a one-line window now, and it is not the filesystem: `read_directory` returns a `Listing` whose
+`next_cursor` is written into the `FileContext` the create installed.  Either the context pointer is not
+what it was, or the write through it is not safe at this point in the request -- and both are answerable by
+looking at how the create boxed the context and how `from_fs_context_mut` recovers it.

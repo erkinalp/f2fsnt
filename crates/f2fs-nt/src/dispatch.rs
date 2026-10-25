@@ -742,9 +742,11 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     context.directory_cursor = listing.next_cursor;
     // `STATUS_BUFFER_OVERFLOW` is a *warning*, and completing with it is how a caller learns the
     // listing continues -- so the status passes through unchanged rather than being flattened.
+    note("qdir: finishing");
     irp::finish(irp, listing.status, listing.information);
     // SAFETY: completing is the last thing a handler does with its IRP.
     unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    note("qdir: completed");
     listing.status
 }
 

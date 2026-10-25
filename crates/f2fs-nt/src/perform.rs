@@ -269,11 +269,8 @@ pub fn read_directory(
                 continue;
             }
         }
-        trace_num("rd: entry ino", *entry_ino);
         let inode = fs.inode(*entry_ino).map_err(map_error)?;
-        trace_num("rd: inode ok", *entry_ino);
         records.push(crate::info::BothDirInformation::from_inode(&inode, *entry_ino, name));
-        trace_num("rd: record ok", *entry_ino);
     }
     trace("rd: placing");
     let placed = crate::dirquery::place(&records, buffer);
