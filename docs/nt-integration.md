@@ -1016,3 +1016,27 @@ tidy-up.  The `ZERO`/`read_into` additions stand as the building blocks, and the
 so the next attempt starts from the measurement rather than the intuition.
 
 That leaves the dedicated stack as the contained fix, and it is what the next round implements.
+
+### The big stack, and what it revealed
+
+The driver now runs the mount body on a **64 KiB pool stack** (`f2fs-nt/src/bigstack.rs`): switch `esp`,
+one `call` to an `extern "system"` body, switch back.  It is safe to use one shared stack because the
+handlers serialise through the volume gate, and that is written down as the condition.
+
+It worked -- the double fault in `__alloca` is gone, and the mount now gets *further*.  What it found
+next was a series of accessor bugs that x86-64 cannot show:
+
+* **four pointer reads hard-coded to eight bytes** (`RelatedFileObject`, `FsContext`, `FileName`,
+  `DeviceExtension`) -- and three of them also used a *literal* offset that is only right for x86-64
+  (`related_file_object` read at 24, which is `FsContext`'s x86-64 offset; `DeviceExtension` at 64,
+  which is 40 on i386);
+* **every `Parameters.*` accessor** used literal offsets (`8`, `16`, `24`, `32`) that are the x86-64
+  values; the measured constants (`QF_LENGTH`, `QD_NAME`, ...) are half those on i386;
+* `set_device_object` and `set_fs_context` copied a `usize` into an eight-byte slice, which panics.
+
+All of them now use `crate::measured::*` and `size_of::<usize>()`, and there is a **test that reads the
+source** -- `include_str!("irp.rs")` -- and fails if a pointer field is ever hard-coded to eight bytes
+again.  It is the only kind of test that can catch this from an x86-64 host.
+
+One bug remains and it is not a width: `create` dereferences the file name pointer and gets `0x40002`,
+so some pointer *value* is wrong rather than mis-sized.  That is where the next session starts.

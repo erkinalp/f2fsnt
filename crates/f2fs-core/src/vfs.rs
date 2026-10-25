@@ -107,7 +107,10 @@ impl ProbeOutcome {
 /// some other filesystem.
 #[must_use]
 pub fn probe_volume(dev: &dyn BlockDevice) -> ProbeOutcome {
-    match Superblock::read(dev) {
+    // Boxed: the caller's frame holds a pointer, and the 3 KB of on-disk structure stays inside
+    // `Superblock::read_boxed`.  A dispatch handler has 12 KB of stack in total (see
+    // `docs/nt-integration.md`), and holding the value here then calling into the parse nested two.
+    match Superblock::read_boxed(dev) {
         Err(Error::NoValidSuperblock | Error::BadSuperblock { .. } | Error::UnsupportedBlockSize { .. }) => {
             ProbeOutcome::NotF2fs
         }

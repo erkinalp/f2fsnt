@@ -90,6 +90,7 @@ pub mod majors;
 
 #[cfg(windows)]
 mod allocator;
+mod bigstack;
 #[cfg(windows)]
 mod dispatch;
 #[cfg(windows)]

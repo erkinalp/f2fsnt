@@ -212,6 +212,20 @@ impl Superblock {
         Err(first_err.unwrap_or(Error::NoValidSuperblock))
     }
 
+    /// Reads a superblock **into a box**, so the caller's frame holds a pointer rather than 3 KB.
+    ///
+    /// The on-disk structure is kilobytes wide and `f2fs-core` forbids `unsafe`, so the value has to
+    /// exist somewhere: this puts it on the heap and keeps the *only* 3 KB frame inside this function.
+    /// A kernel dispatch handler has 12 KB of stack in total, and a `probe_volume` that held the
+    /// `Superblock` by value then called `Superblock::read` nested two of these -- which is exactly the
+    /// overflow that faulted in `__alloca` on the first real mount.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    pub fn read_boxed(dev: &dyn BlockDevice) -> Result<alloc::boxed::Box<Self>> {
+        Self::read(dev).map(alloc::boxed::Box::new)
+    }
+
     /// Reads and validates one specific superblock copy.
     ///
     /// # Errors

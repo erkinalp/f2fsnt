@@ -628,6 +628,14 @@ unsafe extern "system" fn file_system_control(device: Pvoid, irp_ptr: Pvoid) -> 
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a mount request.
+/// Serves `IRP_MN_MOUNT_VOLUME`, on a stack of its own.
+///
+/// The work below needs several kilobytes of stack at once, because `f2fs-core` holds on-disk
+/// structures by value and a dispatch handler only has twelve.  `bigstack` provides the room; the
+/// body is a separate function so that the switch is one `call` with one pointer argument.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a mount request.
 unsafe extern "system" fn mount_volume(_control: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the caller is the I/O manager.
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
@@ -638,6 +646,51 @@ unsafe extern "system" fn mount_volume(_control: Pvoid, irp_ptr: Pvoid) -> NTSTA
     if disk.is_null() || vpb.is_null() {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     }
+    // `irp` is moved into the args; the null check above has already used it.
+    let mut args = MountArgs { irp: core::ptr::from_mut(irp), disk, vpb };
+    // SAFETY: PASSIVE_LEVEL (the I/O manager calls mount at that level) with interrupts enabled, and
+    // the volume gate serialises the handlers that use the shared stack.
+    match unsafe {
+        crate::bigstack::run_status(
+            (&raw mut args).cast(),
+            MountArgs::run,
+        )
+    } {
+        Some(status) => status,
+        None => unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) },
+    }
+}
+
+/// What [`mount_volume`] hands to the body that runs on the larger stack.
+struct MountArgs {
+    irp: *mut Irp,
+    disk: Pvoid,
+    vpb: *mut crate::irp::Vpb,
+}
+
+impl MountArgs {
+    /// The `extern "system"` entry point `bigstack` calls.
+    ///
+    /// # Safety
+    /// `arg` must point at a live `MountArgs`.
+    unsafe extern "system" fn run(arg: *mut core::ffi::c_void) -> i32 {
+        // SAFETY: the caller passes a pointer to a `MountArgs` that outlives this call.
+        let args = unsafe { &*(arg.cast::<Self>()) };
+        unsafe { mount_body(args.irp, args.disk, args.vpb) }
+    }
+}
+
+/// The mount itself, with room to work in.
+///
+/// # Safety
+/// As [`mount_volume`], and `irp` must be the irp whose stack location named `disk` and `vpb`.
+unsafe extern "system" fn mount_body(
+    irp: *mut Irp,
+    disk: Pvoid,
+    vpb: *mut crate::irp::Vpb,
+) -> NTSTATUS {
+    // SAFETY: the irp is live for the whole handler, which is what `mount_volume` guarantees.
+    let irp = unsafe { &mut *irp };
     // The offered device as a block device: this is what `IrpBlockDevice` exists for, and the
     // probe's own reads decide whether the volume is ours.  The block count is not known until the
     // superblock says so, so the probe is given a bound larger than any volume.

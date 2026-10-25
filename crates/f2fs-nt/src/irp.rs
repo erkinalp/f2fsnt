@@ -93,15 +93,11 @@ impl IoStackLocation {
     /// `DeviceObject` -- the device the request is for, whose extension holds the volume's
     /// state.  Measured at 40.
     #[must_use]
-    pub fn device_object(&self) -> *mut c_void {
-        self.ptr_at(40)
-    }
-
     /// `FileObject` -- the handle the request is for, whose `FsContext` holds the file's state.
     /// Measured at 48.
     #[must_use]
     pub fn file_object(&self) -> *mut FileObject {
-        self.ptr_at(48).cast::<FileObject>()
+        self.ptr_at(crate::measured::IOSL_FILE).cast::<FileObject>()
     }
 
     /// A two-byte field at `offset`, which the create parameters need: `FileAttributes` and
@@ -176,50 +172,50 @@ impl IoStackLocation {
     /// `Parameters.QueryFile.Length`.
     #[must_use]
     pub fn query_file_length(&self) -> u32 {
-        self.u32_at(8)
+        self.u32_at(crate::measured::QF_LENGTH)
     }
 
     /// `Parameters.QueryFile.FileInformationClass`, which sits at 16 rather than
     /// 8 + 4 because the headers align it.
     #[must_use]
     pub fn query_file_class(&self) -> u32 {
-        self.u32_at(16)
+        self.u32_at(crate::measured::QF_CLASS)
     }
 
     /// `Parameters.QueryVolume.Length`.
     #[must_use]
     pub fn query_volume_length(&self) -> u32 {
-        self.u32_at(8)
+        self.u32_at(crate::measured::QV_LENGTH)
     }
 
     /// `Parameters.QueryVolume.FsInformationClass`.
     #[must_use]
     pub fn query_volume_class(&self) -> u32 {
-        self.u32_at(16)
+        self.u32_at(crate::measured::QV_CLASS)
     }
 
     /// `Parameters.QueryDirectory.Length`.
     #[must_use]
     pub fn query_directory_length(&self) -> u32 {
-        self.u32_at(8)
+        self.u32_at(crate::measured::QD_LENGTH)
     }
 
     /// `Parameters.QueryDirectory.FileName`.
     #[must_use]
     pub fn query_directory_pattern(&self) -> *mut c_void {
-        self.ptr_at(16)
+        self.ptr_at(crate::measured::QD_NAME)
     }
 
     /// `Parameters.QueryDirectory.FileInformationClass`.
     #[must_use]
     pub fn query_directory_class(&self) -> u32 {
-        self.u32_at(24)
+        self.u32_at(crate::measured::QD_CLASS)
     }
 
     /// `Parameters.QueryDirectory.FileIndex`, the resume point of an enumeration.
     #[must_use]
     pub fn query_directory_index(&self) -> u32 {
-        self.u32_at(32)
+        self.u32_at(crate::measured::QD_INDEX)
     }
 }
 
@@ -311,7 +307,9 @@ pub const VPB_SIZE: usize = crate::measured::VPB_SIZE;
 impl Vpb {
     /// Sets `DeviceObject`, which is what a filesystem tells the I/O manager it created.
     pub fn set_device_object(&mut self, device: *mut c_void) {
-        self.bytes[crate::measured::VPB_DEVICEOBJECT..crate::measured::VPB_DEVICEOBJECT + 8].copy_from_slice(&(device as usize).to_le_bytes());
+        self.bytes[crate::measured::VPB_DEVICEOBJECT
+            ..crate::measured::VPB_DEVICEOBJECT + core::mem::size_of::<usize>()]
+            .copy_from_slice(&(device as usize).to_le_bytes());
     }
 
     /// `RealDevice`, the device the volume lives on.
@@ -427,7 +425,8 @@ pub struct FileObject {
 impl FileObject {
     /// Sets `FsContext`, which is how a create hands the file's state to every later request.
     pub fn set_fs_context(&mut self, context: *mut c_void) {
-        self.bytes[crate::measured::FO_FSCONTEXT..crate::measured::FO_FSCONTEXT + 8]
+        self.bytes[crate::measured::FO_FSCONTEXT
+            ..crate::measured::FO_FSCONTEXT + core::mem::size_of::<usize>()]
             .copy_from_slice(&(context as usize).to_le_bytes());
     }
 
@@ -435,9 +434,9 @@ impl FileObject {
     #[must_use]
     pub fn related_file_object(&self) -> *mut c_void {
         let raw = usize::from_le_bytes(
-            self.bytes[24..24 + 8]
+            self.bytes[crate::measured::FO_RELATED..crate::measured::FO_RELATED + core::mem::size_of::<usize>()]
                 .try_into()
-                .expect("eight bytes"),
+                .expect("a pointer-sized slice"),
         );
         raw as *mut c_void
     }
@@ -446,9 +445,9 @@ impl FileObject {
     #[must_use]
     pub fn fs_context(&self) -> *mut c_void {
         let raw = usize::from_le_bytes(
-            self.bytes[crate::measured::FO_FSCONTEXT..crate::measured::FO_FSCONTEXT + 8]
+            self.bytes[crate::measured::FO_FSCONTEXT..crate::measured::FO_FSCONTEXT + core::mem::size_of::<usize>()]
                 .try_into()
-                .expect("eight bytes"),
+                .expect("a pointer-sized slice"),
         );
         raw as *mut c_void
     }
@@ -457,9 +456,9 @@ impl FileObject {
     #[must_use]
     pub fn file_name(&self) -> *mut c_void {
         let raw = usize::from_le_bytes(
-            self.bytes[88..88 + 8]
+            self.bytes[crate::measured::FO_FILENAME..crate::measured::FO_FILENAME + core::mem::size_of::<usize>()]
                 .try_into()
-                .expect("eight bytes"),
+                .expect("a pointer-sized slice"),
         );
         raw as *mut c_void
     }
@@ -483,9 +482,9 @@ impl DeviceObject {
     #[must_use]
     pub fn device_extension(&self) -> *mut c_void {
         let raw = usize::from_le_bytes(
-            self.bytes[64..64 + 8]
+            self.bytes[crate::measured::DO_DEVICEEXTENSION..crate::measured::DO_DEVICEEXTENSION + core::mem::size_of::<usize>()]
                 .try_into()
-                .expect("eight bytes"),
+                .expect("a pointer-sized slice"),
         );
         raw as *mut c_void
     }
@@ -587,7 +586,8 @@ mod tests {
         let units: [u16; 4] = [b'a' as u16, b'b' as u16, b'c' as u16, b'd' as u16];
         name.bytes[0..0 + 2].copy_from_slice(&8u16.to_le_bytes());
         name.bytes[2..2 + 2].copy_from_slice(&8u16.to_le_bytes());
-        name.bytes[8..8 + 8]
+        let at = crate::measured::US_BUFFER;
+        name.bytes[at..at + core::mem::size_of::<usize>()]
             .copy_from_slice(&(units.as_ptr() as usize).to_le_bytes());
         assert_eq!(name.byte_length(), 8, "four units are eight bytes");
         // SAFETY: `units` is live and holds the eight bytes `Length` claims.
@@ -702,4 +702,22 @@ mod tests {
         assert_eq!(raw.information(), 1234);
     }
 
+}
+
+/// **No pointer is eight bytes wide except on x86-64.**
+///
+/// This is the bug that cost three VM cycles: `irp.rs` read and wrote pointer-sized fields as eight
+/// bytes, which is right on this host and wrong on i386, where the slice length and the value length
+/// disagree and `try_into`/`copy_from_slice` panics.  A test cannot execute the i386 case here, but it
+/// *can* read the source, so this asserts the literal never comes back.
+#[test]
+fn no_pointer_field_is_hard_coded_to_eight_bytes() {
+    let source = include_str!("irp.rs");
+    // The guard's own text mentions the pattern, so skip this function's body.
+    let guard_start = source.find("fn no_pointer_field_is_hard_coded_to_eight_bytes").unwrap();
+    let body = &source[..guard_start];
+    assert!(
+        !body.contains("+ 8]"),
+        "a pointer-sized slice is hard-coded to eight bytes; use size_of::<usize>()"
+    );
 }
