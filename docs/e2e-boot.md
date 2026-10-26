@@ -344,10 +344,19 @@ Consequences, stated plainly:
 * The shared-stub change therefore *anticipates* that fix rather than repairing a live bug.  It is kept
   because it costs nothing and becomes load-bearing the day `pref_address` support lands -- but it is not
   evidence of a fixed crash, and it must not be described as one.
-* A test that does exercise it would have to run the stub **directly**, outside the boot flow: extract the
-  bytes from the built object and execute them under an x86 emulator (`unicorn`), checking both copy
-  directions.  That is feasible -- the stub is position independent and its inputs are three registers -- but
-  it needs an emulator, which this host does not have and pip refuses to install system-wide.
+* A test that does exercise it has to run the stub **directly**, outside the boot flow.  That is now done:
+  `contrib/freeldr-f2fs/reloc-model/stub_emu_test.py` takes the stub's own bytes out of the built object and
+  executes them under `unicorn` (a venv -- pip refuses system-wide installs on this host), in both
+  directions, with overlapping ranges and the edge sizes, stopping at the `call ebp` that hands off to real
+  mode.  Seven checks, including that the **direction flag is clear** at that hand-off, which nothing reading
+  the assembly would have caught.
+
+  It can fail, which was verified rather than assumed: inverting the direction branch (`ja` -> `jb`, opcode
+  confirmed `72` in the object) makes the overlapping-upward case report a wrong copy at offset 0, and
+  restoring it returns to 7/7.  Getting that far required fixing the test twice over -- it first used a
+  pattern with period 256 and an overlap shift of 0x1000 (16 periods), so a corrupted copy produced
+  byte-identical output and the suite passed with the branch inverted.  An aperiodic pattern fixed it.  A
+  test that cannot fail is not evidence, and this one was exactly that for one iteration.
 
 ### Release-built loaders: unverified, and why
 
