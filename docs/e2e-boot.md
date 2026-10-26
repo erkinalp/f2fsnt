@@ -358,6 +358,41 @@ Consequences, stated plainly:
   byte-identical output and the suite passed with the branch inverted.  An aperiodic pattern fixed it.  A
   test that cannot fail is not evidence, and this one was exactly that for one iteration.
 
+
+
+### What changed once the driver spoke on the screen, and what it measures
+
+The driver now prints one `printf` line at mount (`printf` is `TuiPrintf`, outside the `#if DBG` block) and
+puts a **refusal** in a `UiMessageBox`.  Both changes exist because a release loader otherwise had no way to
+say anything; the modal specifically because FreeLoader's own "Linux kernel not found" box is still legible
+when nothing else is.
+
+Against a **release** build the suite now reports **7 passed, 0 pending, 3 failed**:
+
+```
+passed : 01-fat-payload-probe 09-f2fs-whole-file-payload 10-f2fs-happy-big-payload 11-f2fs-mixed-case-config
+         14-f2fs-crashed-volume 15-f2fs-subdir-inline-data 17-f2fs-inline-data-payload
+failed : 02-harness-detects-a-dead-payload 12-f2fs-unsupported-feature 13-f2fs-bare-mkfs
+```
+
+That is up from **1 passed** (only the FAT probe), because the journeys' prerequisite used to grep `F2FS:` --
+a TRACE string -- and honestly concluded a working release loader had no driver.  They now use
+`e2e_freeldr_has_f2fs`, which accepts the mount line too.
+
+The three failures are exactly the journeys whose markers are TRACE lines, and they are **not** evidence that
+f2fs misbehaves in release: two of the three (`12`, `13`) put their diagnostic in a modal box that was verified
+by *looking at the screen*, not by grepping.  Asserting on those needs a screen-level oracle (the harness can
+screendump, but nothing yet reads the text), which is why they are counted as failures rather than quietly
+excluded.
+
+Two defects that only the screenshots revealed, both fixed: the modal first rendered `f2fs: f2fs: unsupported
+feature bits ...` because `diag` already carries the prefix, and the box is one line wide, so the trailing
+advice is clipped (the bit pattern, which is the actionable part, is visible -- acceptable, and now known).
+A third thing the screenshots showed: a modal makes the refusal **blocking**, so journey 12's "does not hang"
+holds only because its `ERR` marker lets QEMU stop before the box appears -- in release that box waits for a
+keypress.  That is the right behaviour for a user and a change to what the journey's name claims, so it is
+recorded rather than papered over.
+
 ### Release-built loaders: measured, and the answer is worse than "unverified"
 
 A `CMAKE_BUILD_TYPE=Release` FreeLoader **does** build here.  The earlier failure

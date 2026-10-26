@@ -41,13 +41,16 @@ journey_prereq() {
         printf 'needs --boot-files with a FreeLoader build that has the f2fs driver (the default reference build has none)'
         return 1
     fi
-    local freeldr
-    freeldr=$(e2e_find_file "$bootfiles" FREELDR.SYS) || { printf '%s needs FREELDR.SYS' "$bootfiles"; return 1; }
-    strings -a "$freeldr" | grep -q 'F2FS:' || {
-        printf '%s carries no f2fs driver (no "F2FS:" trace strings)' "$freeldr"; return 1; }
-    command -v mkfs.f2fs >/dev/null || { printf 'mkfs.f2fs not found'; return 1; }
-    command -v sload.f2fs >/dev/null || { printf 'sload.f2fs not found'; return 1; }
-    return 0
+    local freeldr rosload
+    if ! freeldr=$(e2e_find_file "$bootfiles" FREELDR.SYS) ||
+       ! rosload=$(e2e_find_file "$bootfiles" ROSLOAD.EXE); then
+        printf '%s needs both FREELDR.SYS and ROSLOAD.EXE from one build (rosload imports freeldr.sys)' "$bootfiles"
+        return 1
+    fi
+    if ! e2e_freeldr_has_f2fs "$freeldr"; then
+        printf '%s carries no f2fs driver (no F2FS: trace strings and no mount line)' "$freeldr"
+        return 1
+    fi
 }
 
 journey_build() {

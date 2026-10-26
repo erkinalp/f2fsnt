@@ -444,10 +444,31 @@ F2FsMount(
             return NULL;
         ERR("F2FS: device %lu looks like f2fs but the probe failed (%d): %s\n",
             DeviceId, rc, diag);
+        /*
+         * A refusal is the one message a user *must* act on, so it goes in a modal box rather than a TUI
+         * line.  Two reasons, both learned from looking at screenshots of this loader rather than from
+         * reading it: a TUI line is cleared by whatever draws next (the modal does not cover the status line,
+         * but the body is repainted), and FreeLoader's own modal -- "Linux kernel '...' not found" -- is
+         * still legible in a release build when nothing else is.  The contract asks for "a nameable reason";
+         * a reason the user cannot see is not one.
+         */
+        /* No prefix here: `diag` already begins with "f2fs:", and the first attempt rendered
+         * "f2fs: f2fs: unsupported feature bits ..." -- a doubling that only a screenshot showed. */
+        UiMessageBox("%s", diag);
         return NULL;
     }
 
     F2FsVolumes[DeviceId] = Volume;
+
+    /*
+     * **Say it on the screen as well.**  `debug.h` is one `#if DBG ... #endif` block, so `TRACE`, `WARN`,
+     * `ERR` *and* `DbgPrint` are all compiled out of a release loader -- which left this driver unable to
+     * tell a user *anything* in a release build, including that it had refused a volume.  `printf` is
+     * `TuiPrintf` outside that block, so it survives.  One line at mount, one on the refusal path above, and
+     * a release boot is diagnosable again.
+     */
+    printf("f2fs: mounted device %lu, root ino %lu\n",
+           (unsigned long)DeviceId, (unsigned long)Volume->root_ino);
 
     TRACE("F2FS: mounted device %lu, reader %s: %llu blocks of %lu, %lu blocks/seg, "
           "cp %lu, nat %lu, main %lu, root ino %lu\n",

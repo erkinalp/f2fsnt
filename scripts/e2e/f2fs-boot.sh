@@ -147,6 +147,16 @@ e2e_linux_probe_payload() {
 # driver's engine.  The harness wants a bare volume image for partition 2, so this installs into a small
 # throwaway disk and cuts the f2fs partition back out -- which also means every journey using it exercises
 # the installer's partition table, formatter and payload copy on the way.
+# Whether a supplied FreeLoader build has the f2fs driver.
+#
+# This used to grep for `F2FS:`, which is a TRACE string and therefore absent from a release build -- so a
+# perfectly good release loader was reported as having no driver.  The driver now prints one line at mount
+# with `printf`, which maps to TuiPrintf and survives release, so either form counts.
+e2e_freeldr_has_f2fs() {
+    local freeldr=$1
+    strings -a "$freeldr" | grep -qE 'F2FS:|f2fs: mounted'
+}
+
 e2e_build_f2fs_volume_via_installer() {
     local out=$1 src=$2 size_mib=$3 label=$4
     local root tool work disk
