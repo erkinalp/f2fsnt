@@ -77,3 +77,16 @@ INI
     fi
     return 0
 }
+
+# This journey's assertions are serial markers (the harness must go red because the payload never ran), and a
+# release loader compiles every serial diagnostic out -- so it needs a debug build, and says so rather than
+# failing for the wrong reason.
+journey_prereq() {
+    local bootfiles=${BOOT_FILES_DIR:-${BOOT_FILES_ARG:-$E2E_CACHE/bootfiles}}
+    local freeldr
+    freeldr=$(e2e_find_file "$bootfiles" FREELDR.SYS) || return 1
+    if ! strings -a "$freeldr" | grep -q 'F2FS:'; then
+        printf '%s has no serial diagnostics (a release build compiles them all out); this journey asserts on them, so run it with a debug loader' "$freeldr"
+        return 1
+    fi
+}

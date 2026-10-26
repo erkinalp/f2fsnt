@@ -62,6 +62,10 @@ journey_prereq() {
         printf '%s carries no f2fs driver (no F2FS: trace strings and no mount line)' "$freeldr"
         return 1
     fi
+    if ! strings -a "$freeldr" | grep -q 'F2FS:'; then
+        printf '%s has no serial diagnostics (a release build compiles them all out); this journey asserts on them, so run it with a debug loader' "$freeldr"
+        return 1
+    fi
 }
 
 journey_build() {
