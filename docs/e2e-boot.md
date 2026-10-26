@@ -358,22 +358,42 @@ Consequences, stated plainly:
   byte-identical output and the suite passed with the branch inverted.  An aperiodic pattern fixed it.  A
   test that cannot fail is not evidence, and this one was exactly that for one iteration.
 
-### Release-built loaders: unverified, and why
+### Release-built loaders: measured, and the answer is worse than "unverified"
 
-A `CMAKE_BUILD_TYPE=Release` build of FreeLoader in this tree does **not compile** on this host: it stops at
-`sdk/include/ndk/rtltypes.h:1412` (`expected specifier-qualifier-list before '('`) with `-DBG=0`, while the
-same tree builds fine with `-DBG=1`.  That is a tree/header interaction, not anything in `f2fs.c`.
+A `CMAKE_BUILD_TYPE=Release` FreeLoader **does** build here.  The earlier failure
+(`sdk/include/ndk/rtltypes.h:1412`, `expected specifier-qualifier-list before '('`) was build state, not
+source: the exact command line re-run verbatim compiles cleanly, and resuming the build with `ninja` completes
+it.  A syntax error cannot depend on `-O2`, which is what gave it away.
 
-Consequence, stated plainly: **no journey has been run against a release-built loader**, so any claim about
-which markers survive a release build is unverified.  What *has* been done is to remove the dependency where
-it existed on principle: journey 13 used to require the `F2FS: mounted ...` TRACE line and now requires the
-`f2fs: not found:` **err** line instead.  That is both release-safe (if the release build ever works) and the
-stronger claim, because the diagnostic can only be produced after a successful lookup on a volume whose root
-inode lives solely in the NAT journal.
+With a release binary in hand the marker question is answerable, and the answer is that **the loader is
+silent**:
 
-The remaining contract item is unchanged and still open: the loader should print one user-facing line at
-mount, and there is no cheap way to do it today -- `TRACE` compiles out without `DBG`, and `DbgPrint` is
-declared inside the `#if DBG` block, so a release build empties it as well.  That makes the promotion a real
-design question (which output channel, and at what level) rather than a one-line change.
+| | debug | release |
+|---|---|---|
+| `F2FS:` (the TRACE prefix) | 15 | **0** |
+| `f2fs` (reader diagnostics) | 7 | 4 |
+| `unsupported feature` | 1 | 1 |
+| `case-folded` | yes | yes |
 
-## Known gaps
+The reader's message *text* survives -- it is built by plain `snprintf` into `vol.diag`, not by a log
+macro -- but nothing prints it.  `debug.h` is one `#if DBG ... #else ... #endif` spanning lines 41-132, so
+`DbgPrint`, `ERR`, `WARN`, `TRACE` **and their level bits** are all compiled out.  The only channel outside
+that block is `printf`, which `freeldr.h` maps to `TuiPrintf` -- the screen.
+
+So in a release build a volume that f2fs **refuses** produces no output at all, on any channel.  That is the
+contract's "must never break silently" violated in the strongest available way, and it is the real content
+of the mount-line question: not "add a friendly line", but "there is currently no way for this driver to tell
+a user anything in a release loader".
+
+What that does to the suite, measured: against the release build, journey **01 passes** (no f2fs involved) and
+the eight f2fs journeys report **pending**, because their prerequisite check greps `F2FS:` -- a TRACE string --
+and honestly concludes the driver is absent.  Journey **02 fails**, because the negative control's markers are
+TRACE lines too.  So the suite correctly refuses to pretend it tested f2fs there.
+
+The fix, when someone decides the channel: one `UiDrawStatusText` (or `printf`) at mount, and one on the
+refusal path, so a release loader can say *mounted* and -- far more important -- *refused, because of these
+feature bits*.  `linuxboot.c` already uses `UiDrawStatusText("Loading %s", ...)` for exactly this purpose, so
+there is a precedent rather than a new mechanism.  Asserting on it needs the harness to read the screen, which
+it can already capture (the screendump-on-failure path).
+
+
