@@ -8,7 +8,7 @@ not, and how each claim is checked.
 
 | Capability | Evidence |
 | --- | --- |
-| Core read path: superblock, checkpoint, NAT, SIT, SSA, node, inode, dentry, data | 162 core tests, oracles against `dump.f2fs`/`fsck.f2fs` on real images |
+| Core read path: superblock, checkpoint, NAT, SIT, SSA, node, inode, dentry, data | 173 core tests (a count that moves; `scripts/gate.sh` prints the live one), oracles against `dump.f2fs`/`fsck.f2fs` on real images |
 | Core write path: create, mkdir, write, truncate, unlink, rmdir, rename, xattr, commit | same suite; every written image re-checked with `fsck.f2fs` |
 | NT kernel driver loads and registers | VM: `f2fs.sys: registered as a filesystem; majors=17 handlers=13` (the current build prints `handlers=15`: the two security handlers were installed after that transcript was taken) |
 | Mounts a real image | VM: mount returns `STATUS_SUCCESS` after reading superblock, checkpoint and SIT |
