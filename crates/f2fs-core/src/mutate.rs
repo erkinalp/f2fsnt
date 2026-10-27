@@ -1242,6 +1242,19 @@ impl<'d> Writer<'d> {
     /// live block before and after; the cost of changing a single field is a block
     /// written and a block freed.
     fn rewrite_inode(&mut self, ino: u32, inode: &F2fsInode) -> Result<()> {
+        // **The cached extent does not survive a rewrite.**  `i_ext` is advisory: a reader may use it
+        // only while it still describes `i_addr`.  This writer changes `i_addr` in several places and
+        // never updated the cache, so a file overwritten in place kept an extent naming the block it
+        // used to live in, and `fsck.f2fs` asserts on the disagreement:
+        //
+        //     [ASSERT] (fsck_chk_inode_blk:1042) ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]
+        //
+        // Clearing it here rather than at each call site means no future site can forget: an empty
+        // cache is always consistent, and the cost is the read optimisation it names -- which nothing
+        // in this crate takes, because the reader walks `i_addr`.
+        let mut inode = *inode;
+        Self::drop_extent_cache(&mut inode);
+        let inode = &inode;
         // Through the session, not the device: this inode may have been created or rewritten
         // already in this session, and its previous address is then still buffered.
         let previous = self.session_nat_entry(ino)?;
@@ -1638,7 +1651,24 @@ impl<'d> Writer<'d> {
     }
 
 
-/// Writes one data block out of place: read-modify-write into a **fresh** block, with the SSA
+/// Drops an inode's cached largest extent.
+    ///
+    /// `i_ext` is a *cache*: the kernel fills it with the largest contiguous run it saw, and readers
+    /// may use it only while it still agrees with `i_addr`.  This writer changes `i_addr` and never
+    /// updated the cache, so a file that was overwritten in place kept an extent naming the block it
+    /// used to be in -- and `fsck.f2fs` asserts on the disagreement:
+    ///
+    /// ```text
+    /// [ASSERT] (fsck_chk_inode_blk:1042) ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]
+    /// ```
+    ///
+    /// Dropping it is what the reference implementation does (`f2fs_drop_extent_tree`) and costs only
+    /// the read optimisation it names, which nothing here takes: this crate's reader walks `i_addr`.
+    fn drop_extent_cache(inode: &mut crate::layout::F2fsInode) {
+        inode.i_ext = crate::layout::F2fsExtent { fofs: 0, blk: 0, len: 0 };
+    }
+
+    /// Writes one data block out of place: read-modify-write into a **fresh** block, with the SSA
     /// entry naming whoever holds the pointer.
     ///
     /// Returns the new block address; the caller writes it into the right place, which is the

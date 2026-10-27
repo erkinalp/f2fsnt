@@ -3449,3 +3449,74 @@ fn a_checkpoint_does_not_claim_a_nat_bitmap_it_did_not_update() {
     );
     eprintln!("--- fsck.f2fs after mount + clean shutdown ---\n{after}");
 }
+
+/// An in-place overwrite must drop the inode's cached extent.
+///
+/// `i_ext` caches the largest contiguous run an inode has; a reader may use it only while it still
+/// describes `i_addr`.  This writer reallocates a block on every write, and it used to leave the cache
+/// naming the block the file had been in, which `fsck.f2fs` reports as
+///
+///     [ASSERT] (fsck_chk_inode_blk:1042) ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]
+///
+/// and which a guest reproduced with no VM-side cause -- the host reproducer showed the same assert,
+/// so it is `f2fs-core`'s.  The first half of this test is the vacuity guard: if `sload.f2fs` did not
+/// populate a cache there is nothing to go stale, and the test says so instead of passing.
+#[test]
+fn an_overwrite_does_not_leave_a_stale_extent_cache() {
+    let img_dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&img_dir).expect("img dir");
+    let image = img_dir.join("f2fs-extent.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let Ok(mkfs) = Command::new("mkfs.f2fs").arg("-f").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    };
+    assert!(mkfs.status.success(), "mkfs.f2fs failed");
+    // Two blocks, so there is a contiguous run for the cache to describe.
+    let tree = img_dir.join("extent-tree");
+    std::fs::create_dir_all(&tree).expect("tree dir");
+    std::fs::write(tree.join("two-blocks.bin"), vec![0xA5u8; 8192]).expect("write the fixture");
+    let sload = Command::new("sload.f2fs")
+        .arg("-f")
+        .arg(&tree)
+        .arg(&image)
+        .output()
+        .expect("sload.f2fs");
+    assert!(sload.status.success(), "sload.f2fs failed");
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    let ino = {
+        let fs = F2fs::mount(&dev).expect("mount");
+        let inode = inode_at(&fs, "two-blocks.bin");
+        let cached = inode.i.i_ext;
+        if cached.len == 0 {
+            eprintln!(
+                "SKIP: sload.f2fs did not leave a cached extent (len 0), so there is nothing to go \
+                 stale and this test would pass vacuously"
+            );
+            return;
+        }
+        eprintln!("cached extent before the write: fofs={} blk={} len={}", cached.fofs, cached.blk, cached.len);
+        // An 8192-byte file cannot be inline, so this is the block-backed path whatever sload did.
+        inode.ino
+    };
+
+    // Overwrite the first byte: the writer reallocates that block, so any cache naming the old one is
+    // now wrong.
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        w.write_at(ino, 0, b"Z").expect("overwrite the first byte");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("run fsck.f2fs");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !text.contains("has wrong ext"),
+        "the inode still carries an extent cache that disagrees with its block addresses:\n{text}"
+    );
+}
