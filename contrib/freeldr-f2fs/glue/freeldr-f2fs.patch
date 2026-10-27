@@ -1,5 +1,5 @@
 diff --git a/boot/freeldr/freeldr/CMakeLists.txt b/boot/freeldr/freeldr/CMakeLists.txt
-index c857e319..dfc3e6f8 100644
+index c857e319d74..dfc3e6f8ea9 100644
 --- a/boot/freeldr/freeldr/CMakeLists.txt
 +++ b/boot/freeldr/freeldr/CMakeLists.txt
 @@ -48,6 +48,8 @@ list(APPEND FREELDR_BOOTLIB_SOURCE
@@ -11,153 +11,8 @@ index c857e319..dfc3e6f8 100644
      lib/fs/fat.c
      lib/fs/fs.c
      lib/fs/iso.c
-diff --git a/boot/freeldr/freeldr/arch/i386/linux.S b/boot/freeldr/freeldr/arch/i386/linux.S
-index 66682f3a..419fc75f 100644
---- a/boot/freeldr/freeldr/arch/i386/linux.S
-+++ b/boot/freeldr/freeldr/arch/i386/linux.S
-@@ -23,12 +23,21 @@
- 
- EXTERN _DiskStopFloppyMotor:PROC
- EXTERN _Relocator16Boot:PROC
-+/* The import table slot, not the thunk: the thunk lives in this image, which the
-+   relocation may be about to overwrite. */
-+EXTERN __imp__Relocator16Boot:DWORD
- 
- .code32
- 
- Regs:
-     .space REGS_SIZE
- 
-+/*
-+ * Offset, inside the relocation stub's page, of the REGS block the stub hands to
-+ * Relocator16Boot.  The stub code itself must stay below it (checked below).
-+ */
-+#define LINUX_STUB_REGS_OFFSET HEX(100)
-+
- /*
-  * VOID __cdecl
-  * BootLinuxKernel(
-@@ -51,9 +60,22 @@ _BootLinuxKernel:
- 
-     /*
-      * Relocate the kernel image to its final destination (can be as low as 0x10000).
--     * The reason we can overwrite low memory is because this code executes
--     * between 0000:8000 and 0000:FFFF. That leaves space for 32k of code
--     * before we start interfering with Linux kernel address space.
-+     *
-+     * The *downward* move cannot be performed from this function: for a LOAD_HIGH
-+     * kernel the destination is 0x100000 and this image (the second stage loader) is
-+     * loaded at 0x200000, so any kernel larger than 1 MiB has this code, its REGS
-+     * block and its import table *inside* the range it is rewriting.  A copy loop
-+     * executed from there destroys the instruction it is executing.
-+     *
-+     * reloc_down therefore moves the loop, and the real-mode hand-off that follows
-+     * it, into the spare page that LinuxReadKernel allocates directly above the
-+     * staging buffer, and jumps there.  Writes never go above
-+     * max(source, target) + KernelSize, and that page starts at source + KernelSize
-+     * (which is strictly above the end of the write range because target < source
-+     * here), so the stub cannot overwrite itself.
-+     *
-+     * The upward move (a non-LOAD_HIGH kernel, target 0x10000) still runs in place;
-+     * it has no such page and is unchanged from before (see the FIXME below).
-      */
- 
-     /* Get KernelSize in ECX */
-@@ -76,20 +98,37 @@ _BootLinuxKernel:
- //  jb reloc_down   // target  < source: relocate down (default)
- 
- reloc_down:
--    /* Move the kernel down - Start with low addresses and increment them */
-+    /* EDX = the stub's page: the page-aligned end of the staging buffer */
-+    mov edx, esi            // Source
-+    add edx, ecx            // + KernelSize
-+    add edx, HEX(0FFF)      // Round up ...
-+    and edx, HEX(0FFFF000)  // ... to the next page boundary
-+
-     cld
--#if 0
-+    push esi
-+    push edi
-+
-+    /* Copy the relocation stub itself out of this image */
-+    mov edi, edx
-+    mov esi, offset LinuxRelocationStub
-+    mov ecx, (LinuxRelocationStubEnd - LinuxRelocationStub)
-     rep movsb
--#else
--    mov edx, ecx            // Copy the total number of bytes in EDX
--    and edx, HEX(0FFFFFFFC) // Number of bytes we copy using DWORDs
--    xor edx, ecx            // Number of remaining bytes to copy after the DWORDs
--    shr ecx, 2      // Count number of DWORDs
--    rep movsd       // Move DWORDs
--    mov ecx, edx    // Count number of remaining bytes
--    rep movsb       // Move bytes
--#endif
--    jmp after_reloc
-+
-+    /* Copy the REGS block the stub hands to Relocator16Boot */
-+    mov edi, edx
-+    add edi, LINUX_STUB_REGS_OFFSET
-+    mov esi, offset Regs
-+    mov ecx, (REGS_SIZE / 4)
-+    rep movsd
-+
-+    /* Restore the copy arguments and enter the stub */
-+    pop edi                 // Target address
-+    pop esi                 // Source address
-+    mov ecx, dword ptr [esp + 4]            // KernelSize
-+    mov ebx, edx
-+    add ebx, LINUX_STUB_REGS_OFFSET         // REGS* for Relocator16Boot
-+    mov ebp, dword ptr [__imp__Relocator16Boot] // Must be read before the copy
-+    jmp edx
- 
- reloc_up:
-     /* Move the kernel up - Start with high addresses and decrement them */
-@@ -114,4 +153,42 @@ after_reloc:
-     /* We must never get there */
-     int 3
- 
-+/*
-+ * The downward relocation, executed from the scratch page described above.
-+ *
-+ * It must be position independent (it is copied to an arbitrary page) and it must
-+ * not reference anything in this image: on entry ESI, EDI and ECX hold the source,
-+ * the target and the size, EBX is the address of the REGS block (inside the same
-+ * page, at LINUX_STUB_REGS_OFFSET) and EBP is Relocator16Boot, whose own code lives
-+ * in the first stage loader below 1 MiB and therefore survives the copy.
-+ */
-+.balign 16
-+LinuxRelocationStub:
-+    cld
-+    mov edx, ecx            // Copy the total number of bytes in EDX
-+    and edx, HEX(0FFFFFFFC) // Number of bytes we copy using DWORDs
-+    xor edx, ecx            // Number of remaining bytes to copy after the DWORDs
-+    shr ecx, 2              // Count number of DWORDs
-+    rep movsd               // Move DWORDs
-+    mov ecx, edx            // Count number of remaining bytes
-+    rep movsb               // Move bytes
-+
-+    /* Enter the setup code at 0x9020:0000 exactly as after_reloc would have */
-+    push HEX(0000) // CodePointer
-+    push HEX(9020) // CodeSegment
-+    push HEX(9000) // StackPointer
-+    push HEX(9000) // StackSegment
-+    push ebx       // REGS*
-+    call ebp       // Relocator16Boot
-+
-+    /* We must never get there */
-+    int 3
-+LinuxRelocationStubEnd:
-+
-+/* NB: ".if" cannot be used here -- asm.inc #defines "if" (the "." and the "if"
-+   are separate preprocessor tokens), so the MASM-compatible spelling is required. */
-+if (LinuxRelocationStubEnd - LinuxRelocationStub) > LINUX_STUB_REGS_OFFSET
-+.error "LinuxRelocationStub does not fit below LINUX_STUB_REGS_OFFSET"
-+endif
-+
- END
 diff --git a/boot/freeldr/freeldr/include/freeldr.h b/boot/freeldr/freeldr/include/freeldr.h
-index 6bb0dc3b..10f5a4ae 100644
+index 6bb0dc3b606..10f5a4ae849 100644
 --- a/boot/freeldr/freeldr/include/freeldr.h
 +++ b/boot/freeldr/freeldr/include/freeldr.h
 @@ -98,6 +98,7 @@
@@ -170,7 +25,7 @@ index 6bb0dc3b..10f5a4ae 100644
  #define printf TuiPrintf
 diff --git a/boot/freeldr/freeldr/include/fs/f2fs.h b/boot/freeldr/freeldr/include/fs/f2fs.h
 new file mode 100644
-index 00000000..f8eafc59
+index 00000000000..f8eafc59c2f
 --- /dev/null
 +++ b/boot/freeldr/freeldr/include/fs/f2fs.h
 @@ -0,0 +1,13 @@
@@ -189,10 +44,10 @@ index 00000000..f8eafc59
 +const DEVVTBL* F2FsMount(ULONG DeviceId);
 diff --git a/boot/freeldr/freeldr/lib/fs/f2fs.c b/boot/freeldr/freeldr/lib/fs/f2fs.c
 new file mode 100644
-index 00000000..d6473e3b
+index 00000000000..1677d085b4a
 --- /dev/null
 +++ b/boot/freeldr/freeldr/lib/fs/f2fs.c
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,481 @@
 +/*
 + * PROJECT:     FreeLoader
 + * LICENSE:     GPL-2.0-or-later (https://spdx.org/licenses/GPL-2.0-or-later)
@@ -639,10 +494,31 @@ index 00000000..d6473e3b
 +            return NULL;
 +        ERR("F2FS: device %lu looks like f2fs but the probe failed (%d): %s\n",
 +            DeviceId, rc, diag);
++        /*
++         * A refusal is the one message a user *must* act on, so it goes in a modal box rather than a TUI
++         * line.  Two reasons, both learned from looking at screenshots of this loader rather than from
++         * reading it: a TUI line is cleared by whatever draws next (the modal does not cover the status line,
++         * but the body is repainted), and FreeLoader's own modal -- "Linux kernel '...' not found" -- is
++         * still legible in a release build when nothing else is.  The contract asks for "a nameable reason";
++         * a reason the user cannot see is not one.
++         */
++        /* No prefix here: `diag` already begins with "f2fs:", and the first attempt rendered
++         * "f2fs: f2fs: unsupported feature bits ..." -- a doubling that only a screenshot showed. */
++        UiMessageBox("%s", diag);
 +        return NULL;
 +    }
 +
 +    F2FsVolumes[DeviceId] = Volume;
++
++    /*
++     * **Say it on the screen as well.**  `debug.h` is one `#if DBG ... #endif` block, so `TRACE`, `WARN`,
++     * `ERR` *and* `DbgPrint` are all compiled out of a release loader -- which left this driver unable to
++     * tell a user *anything* in a release build, including that it had refused a volume.  `printf` is
++     * `TuiPrintf` outside that block, so it survives.  One line at mount, one on the refusal path above, and
++     * a release boot is diagnosable again.
++     */
++    printf("f2fs: mounted device %lu, root ino %lu\n",
++           (unsigned long)DeviceId, (unsigned long)Volume->root_ino);
 +
 +    TRACE("F2FS: mounted device %lu, reader %s: %llu blocks of %lu, %lu blocks/seg, "
 +          "cp %lu, nat %lu, main %lu, root ino %lu\n",
@@ -655,7 +531,7 @@ index 00000000..d6473e3b
 +}
 diff --git a/boot/freeldr/freeldr/lib/fs/f2fs_boot.c b/boot/freeldr/freeldr/lib/fs/f2fs_boot.c
 new file mode 100644
-index 00000000..3b36d169
+index 00000000000..3b36d1695f6
 --- /dev/null
 +++ b/boot/freeldr/freeldr/lib/fs/f2fs_boot.c
 @@ -0,0 +1,1541 @@
@@ -2202,7 +2078,7 @@ index 00000000..3b36d169
 +}
 diff --git a/boot/freeldr/freeldr/lib/fs/f2fs_boot.h b/boot/freeldr/freeldr/lib/fs/f2fs_boot.h
 new file mode 100644
-index 00000000..559072e4
+index 00000000000..559072e407f
 --- /dev/null
 +++ b/boot/freeldr/freeldr/lib/fs/f2fs_boot.h
 @@ -0,0 +1,282 @@
@@ -2489,7 +2365,7 @@ index 00000000..559072e4
 +
 +#endif
 diff --git a/boot/freeldr/freeldr/lib/fs/fs.c b/boot/freeldr/freeldr/lib/fs/fs.c
-index ba1fb738..fd9c18db 100644
+index ba1fb738401..fd9c18db835 100644
 --- a/boot/freeldr/freeldr/lib/fs/fs.c
 +++ b/boot/freeldr/freeldr/lib/fs/fs.c
 @@ -68,6 +68,7 @@ PFS_MOUNT FileSystems[] =
@@ -2510,28 +2386,3 @@ index ba1fb738..fd9c18db 100644
  #ifndef _M_ARM
      if (!_wcsicmp(ServiceName, L"ntfs"))
          pFsGetVolumeSize = NtfsGetVolumeSize;
-diff --git a/boot/freeldr/freeldr/linuxboot.c b/boot/freeldr/freeldr/linuxboot.c
-index 3cd90237..936a6f2f 100644
---- a/boot/freeldr/freeldr/linuxboot.c
-+++ b/boot/freeldr/freeldr/linuxboot.c
-@@ -428,12 +428,18 @@ static BOOLEAN LinuxReadKernel(ULONG LinuxKernelFile)
-     RtlStringCbPrintfA(StatusText, sizeof(StatusText), "Loading %s", LinuxKernelName);
-     UiDrawStatusText(StatusText);
- 
-+    /*
-+     * Allocate one page more than the kernel itself: BootLinuxKernel relocates the
-+     * image into place from a stub that it copies into the page directly above this
-+     * buffer (see arch/i386/linux.S).  The image is still LinuxKernelSize bytes; the
-+     * extra page belongs to the loader, not to the kernel.
-+     */
-     /* Try to allocate memory for the Linux kernel; if it fails, allocate somewhere else */
--    LinuxKernelLoadAddress = MmAllocateMemoryAtAddress(LinuxKernelSize, (PVOID)LINUX_KERNEL_LOAD_ADDRESS, LoaderSystemCode);
-+    LinuxKernelLoadAddress = MmAllocateMemoryAtAddress(LinuxKernelSize + PAGE_SIZE, (PVOID)LINUX_KERNEL_LOAD_ADDRESS, LoaderSystemCode);
-     if (LinuxKernelLoadAddress != (PVOID)LINUX_KERNEL_LOAD_ADDRESS)
-     {
-         /* It's OK, let's allocate again somewhere else */
--        LinuxKernelLoadAddress = MmAllocateMemoryWithType(LinuxKernelSize, LoaderSystemCode);
-+        LinuxKernelLoadAddress = MmAllocateMemoryWithType(LinuxKernelSize + PAGE_SIZE, LoaderSystemCode);
-         if (LinuxKernelLoadAddress == NULL)
-         {
-             TRACE("Failed to allocate 0x%lx bytes for the kernel image.\n", LinuxKernelSize);

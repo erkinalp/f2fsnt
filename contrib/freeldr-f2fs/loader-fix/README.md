@@ -4,13 +4,20 @@ Status: **fixed, verified end to end.** Journey
 `10-f2fs-happy-big-payload` passes with the payload's own
 `E2E:F2FS:PAYLOAD:CHECKSUM:OK` marker; journeys 09, 01 and 02 stay green.
 
-* patch: [`loader-fix.patch`](loader-fix.patch) (2 files, +100/−17)
+* patch: [`loader-fix.patch`](loader-fix.patch) (2 files, +149/−23)
 * evidence: [`evidence/`](evidence) (before/after serial logs, run output, control run)
 * helper: [`run-10-unparked.sh`](run-10-unparked.sh) — historical, see "The harness parking" below
 
+This patch is **only** the loader half.  The driver lives in
+[`../glue/freeldr-f2fs.patch`](../glue/freeldr-f2fs.patch) (7 files), and the two are disjoint: applying both
+to a clean `4d1717400d8` reproduces the scratch tree file-for-file.  They were previously *both* the same
+nine-file export, so each README described something narrower than its own file — and applying both would
+have failed on the overlap.  Minimal patches, verified by composition, are cheaper than the trust they save.
+
 Journey 10 is unparked as of `f1bb0b3`, so the documented command runs and passes directly
 (§6); `scripts/e2e/f2fs-boot.sh all` reports `passed: 01 02 09 10`, `pending: 11 12 13 14 15`,
-`failed: none`.
+`failed: none`.  Re-measured 2026-10-27 against a rebuild of the PR branch: **10 passed, 0 pending,
+0 failed**, i.e. the suite has since grown to all ten and stays green.
 
 ---
 
@@ -98,8 +105,16 @@ there:
   below 1 MiB and survives, which is what makes the hand-off possible at all;
 * `reloc_up` (a non-`LOAD_HIGH` kernel, target 0x10000) is untouched — see §8.
 
-The stub is 38 bytes; a build-time `if` fails the assembler if it ever outgrows
-`LINUX_STUB_REGS_OFFSET` (0x100).
+The stub is **54 bytes** of the 256 (`LINUX_STUB_REGS_OFFSET`) available in its page, measured with
+`check-stub-size.sh` against the built object.  It grew from 38 bytes when both directions were folded into
+one stub page.
+
+The size is **not** checked by the assembler.  An earlier version used
+`.if (LinuxRelocationStubEnd - LinuxRelocationStub) > LINUX_STUB_REGS_OFFSET` / `.error`, which fails with
+"non-constant expression" once the stub spans the direction branch — and it fails the same way with a plain
+literal bound, so the cause is the labels rather than the `HEX()` macro.  `check-stub-size.sh` measures the
+exported labels from the built object instead, and a check outside the assembler cannot be defeated by its
+constant folding.
 
 Files:
 
@@ -111,6 +126,26 @@ Files:
 Both are applied to the scratch tree `/var/tmp/libernt-src` and exported as
 `loader-fix.patch` (`git apply -p1` from the tree root). Nothing else in that tree was
 touched.
+
+### The file is assembled twice, and the first version only compiled under one of them
+
+`arch/i386/linux.S` is fed to **`as`** (GCC and clang) *and* to **MASM (`ml`)** in the MSVC jobs.  The
+dialect is therefore the intersection of the two, and the tree's `asm.inc` exists to widen that
+intersection: it maps `PUBLIC` to `.global`, defines `HEX()`, and so on.  Constructs outside the
+intersection compile everywhere the developer looks and fail only in CI:
+
+| GNU-only construct | why it broke | portable spelling |
+|---|---|---|
+| `jbe 1f` | MASM reads `1f` as a malformed number (`A2048: nondigit in number`) | a named label |
+| `.balign 16` | not a MASM directive (`A2008`) | dropped — the stub is byte-copied, nothing needs it |
+| `.backward:` / `.handoff:` | a leading `.` makes MASM read a directive (`A2008`) | plain label names |
+| `.globl X` | GNU-only; the tree spells it `PUBLIC X` | `PUBLIC X` |
+
+Measured: PR #103 run 40543238046, job `build-msvc (i386, amd64_x86)`.  That job was the **only** failure
+among ten — the nine gcc and clang jobs all passed — which is exactly why a single-compiler local build
+cannot find this class of bug.  After the port, the GCC build is unchanged in behaviour (`all`: 10 passed,
+0 pending, 0 failed, journey 10 still green) and the stub still measures 54 bytes; the MASM side is
+necessarily verified by CI rather than here, because this host has no `ml`.
 
 ## 5. Build
 

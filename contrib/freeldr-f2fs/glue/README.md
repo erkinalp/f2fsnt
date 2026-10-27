@@ -52,6 +52,11 @@ The tree's own build, in a scratch checkout of `LiberNT/LiberNT` (`main-nt10`). 
 invocation `configure.sh` ends with is used directly — system `i686-w64-mingw32-gcc`, which is what
 `toolchain-gcc.cmake` defaults to on Linux:
 
+Apply `host-gcc13-fam-union.patch` to the checkout **first** (`git apply host-gcc13-fam-union.patch`); see
+the workaround subsection below for why.  Without it the build stops a few hundred objects in, and the stop
+point moves with include order — on 2026-10-27 it was `sdk/lib/cmlib/cmheal.c.obj`, not the file recorded when
+the patch was written.
+
 ```sh
 cd /var/tmp/libernt-src
 mkdir -p output-GCC-i386-debug && cd output-GCC-i386-debug
@@ -68,12 +73,26 @@ ninja freeldr rosload
 (`DPRINT_DISK` + `DPRINT_FILESYSTEM` at full trace) and `DebugPort = RS232`, so the `F2FS:` lines
 below appear on COM1.  A release build prints nothing and the proof would be invisible.
 
-Products (`output-GCC-i386-debug/boot/freeldr/freeldr/`):
+Products (`output-GCC-i386-debug/boot/freeldr/freeldr/`), as rebuilt on 2026-10-27 from the PR branch
+(`8653e6938a4` driver + `e01cfaba08e` relocation fix):
 
 ```
-freeldr.sys   339968 bytes  sha256 2c7fd84db5d53d553c4907f7175a83051d4f9588f085d2b84c3d69f4a1dd57b5
-rosload.exe   383411 bytes  sha256 63156dea002e147b24e1d55761a937bdd5594a35adaa1c7d2bbc17a5a52d2f2c
+freeldr.sys   340480 bytes  sha256 c02962a28a9b07ecb6c742d64f5ae3b0f01dcbddbb4594d9f0ec94180d81b717
+rosload.exe   383536 bytes  sha256 1639923b792857570ac29dcf6d9c1b1dc72b7dba750bb2fd1027b17dd5b9dcd3
 ```
+
+These hashes moved when the driver and the relocation fix landed, and they will move again.  They are here so
+a build can be *identified*, not so it can be trusted on sight.  To decide whether a build is current, ask it
+what it can do rather than comparing hashes from memory:
+
+```sh
+strings -a freeldr.sys | grep -c "unsupported feature"   # >=1: the feature-word refusal is present
+strings -a freeldr.sys | grep -c "f2fs: mounted"         # >=1: the release-visible mount line is present
+```
+
+A build that answers **0** to the first ignores the feature word, so a volume that should be refused is
+mounted and booted instead.  That is exactly the stale-build trap the harness now warns about
+(`docs/e2e-boot.md`, trap 16); the pre-fix build's hashes were `2c7fd84d…` / `63156dea…`.
 
 **Both stages come from the same build.**  This tree's `freeldr.sys` is a one-stage loader whose
 only job is to chainload `rosload.exe` (`freeldr.c: LaunchSecondStageLoader`), and every
@@ -87,10 +106,14 @@ and `rosload.exe` calls it through `rosload.spec`'s imports of the fs functions 
 `host-gcc13-fam-union.patch` changes two lines in `sdk/include/xdk/iotypes.h`:
 `STORAGE_QUERY_DEPENDENT_VOLUME_{LEV1,LEV2}_ENTRY ...[]` inside a union becomes `...[1]`.  GCC
 rejects a flexible array member in a union in every C dialect (tested `gnu89`/`gnu99`/`gnu11`/
-`c99` with and without `-fms-extensions`), and that header is pulled in by
-`sdk/include/asm/genincdata.c`, which `freeldr_common` depends on.  Without it the build stops at
-`genincdata.c.obj`.  The struct is unused by FreeLoader; if the tree is ever built with MSVC or
-clang the patch can be dropped.
+`c99` with and without `-fms-extensions`), and the generated `sdk/include/ddk/ntifs.h` inherits that
+union, so any object that pulls it in fails however far from FreeLoader it lives.  The struct is unused by
+FreeLoader; if the tree is ever built with MSVC or clang the patch can be dropped.
+
+The **stop point is not stable**, because it is whichever object first includes that header: when this
+subsection was written it was `sdk/include/asm/genincdata.c` (`genincdata.c.obj`, reached through
+`freeldr_common`), and on 2026-10-27 the same error appeared earlier at `sdk/lib/cmlib/cmheal.c.obj`.  If a
+build fails on `flexible array member in union`, this patch is the answer regardless of which file it names.
 
 ## Boot it
 
