@@ -364,7 +364,7 @@ pub fn set_security(
         // Nothing named, nothing written -- and saying so is better than an empty commit.
         return Ok(());
     }
-    let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+    let mut writer = open_writer(mount.device()).map_err(map_error)?;
     writer.set_attributes(ino, mode, owner).map_err(map_error)?;
     writer.commit().map_err(map_error)
 }
@@ -507,7 +507,7 @@ pub fn write(
             // SAFETY: the writer is dropped with the extension, and the mount is the device's own state.
             unsafe { Mount::device_static(mount) }
         };
-        state.writer = Some(Writer::open(device).map_err(map_error)?);
+        state.writer = Some(open_writer(device).map_err(map_error)?);
     }
     let write_mode = state.volume.write_mode;
     let writer = state.writer.as_mut().expect("installed above");
@@ -553,14 +553,14 @@ pub fn set_end_of_file(
         }
         if size < current {
             drop(fs);
-            let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+            let mut writer = open_writer(mount.device()).map_err(map_error)?;
             writer.truncate(ino, size).map_err(map_error)?;
             writer.commit().map_err(map_error)?;
             return Ok(());
         }
         drop(fs);
         // Extending: the bytes between the old end and the new one are zeros, written for real.
-        let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+        let mut writer = open_writer(mount.device()).map_err(map_error)?;
         let zeros = alloc::vec![0u8; 64 * 1024];
         let mut at = current;
         while at < size {
@@ -590,7 +590,7 @@ pub fn remove(
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
-    let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+    let mut writer = open_writer(mount.device()).map_err(map_error)?;
     writer.unlink(parent_ino, name).map_err(map_error)?;
     writer.commit().map_err(map_error)?;
     Ok(())
@@ -764,7 +764,7 @@ pub fn create(
         return Ok(Outcome { ino, action });
     }
 
-    let mut writer = Writer::open(device).map_err(map_error)?;
+    let mut writer = open_writer(device).map_err(map_error)?;
     let ino = match step {
         Step::Open => unreachable!("handled above"),
         Step::Create => {
@@ -953,6 +953,24 @@ fn require_writable(volume: &VolumeContext) -> core::result::Result<(), i32> {
     }
 }
 
+/// Opens the volume's writer for a request that mutates it.
+///
+/// **It opens the way the mount did, and that is the whole point.**  [`repair_at_mount`] marks the
+/// volume in use with `checkpoint(false)` on *every* mount, so by the time a write arrives the
+/// checkpoint honestly says "not cleanly unmounted".  `Writer::open` refuses exactly that state, and
+/// `Error::Unsupported` maps to `STATUS_NOT_IMPLEMENTED` -- which is what every write answered before
+/// this existed: a volume the driver had just dirtied, refused by the driver's own write path.  The
+/// guest saw it as `0xC0000002` on `CreateFile`, `WriteFile` and `CreateDirectory` alike, so no user
+/// file could be written at all.
+///
+/// `open_repairing` is the entry point that accepts the state the mount created.  The mount has
+/// already done whatever replay was needed, so the second call finds nothing to do -- and the refusal
+/// that matters is kept, because a structurally wrong volume is still refused by this same call,
+/// before anything is written.
+fn open_writer<'d>(device: &'d dyn BlockDevice) -> f2fs_core::Result<Writer<'d>> {
+    Writer::open_repairing(device).map(|(writer, _report)| writer)
+}
+
 /// Reconciles a volume left dirty by a crash, before it is mounted.
 ///
 /// This is the boot path's decision, kept out of `leak` so it is testable on the host: a crash leaves
@@ -1139,6 +1157,45 @@ mod tests {
             Writer::open(&dev).is_ok(),
             "after a clean shutdown the volume opens strictly"
         );
+    }
+
+    /// The two halves above are both pinned and, until this test, were never **joined**.
+    ///
+    /// One test proves the mount dirties the volume; the write paths prove they can write to a clean
+    /// one.  Nobody wrote the test that says the driver's own write path must work on the volume its
+    /// own mount just dirtied, and that is the state every real request is in.  Measured on ReactOS:
+    /// every write-intent operation answered `0xC0000002 STATUS_NOT_IMPLEMENTED`, because
+    /// `Writer::open` refused the in-use checkpoint that `repair_at_mount` had just written, and
+    /// `Error::Unsupported` maps to exactly that status.  No user file could be created or written.
+    ///
+    /// So this asserts the whole chain the driver actually walks: mount (dirty by design), write, commit,
+    /// clean shutdown, remount, read back.  Reverting the write paths to `Writer::open` fails it at
+    /// `open_writer`, which is the point.
+    #[test]
+    fn a_write_works_on_the_volume_the_drivers_own_mount_dirtied() {
+        let dev = VecDevice::zeroed(16384); // 64 MiB
+        f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+        // A fresh volume opens strictly, so the refusal below is caused by the mount and not by the
+        // format.
+        assert!(Writer::open(&dev).is_ok(), "a freshly formatted volume opens");
+
+        // The driver's mount, exactly as `IRP_MN_MOUNT_VOLUME` does it.
+        let _ = repair_at_mount(&dev).expect("mount");
+        assert!(
+            Writer::open(&dev).is_err(),
+            "the mount marked the volume in use, so the strict entry now refuses -- this is the \
+             half that was already pinned"
+        );
+
+        // ... and the write path must nonetheless open it.  This is the half that was missing.
+        let mut writer = open_writer(&dev).expect("a mounted volume's writer must open");
+        writer.create_file(3, b"joined.txt", b"JOINED\n").expect("create");
+        writer.commit().expect("commit");
+
+        clean_shutdown(&dev).expect("clean shutdown");
+        let fs = F2fs::mount(&dev).expect("remount");
+        let inode = fs.lookup_path("joined.txt").expect("the file the writer created is there");
+        assert_eq!(inode.size(), 7, "and it has the seven bytes that were written");
     }
 
     use super::*;
