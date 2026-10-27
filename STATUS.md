@@ -78,23 +78,38 @@ it is a claim.
   with `i_addr`; this writer reallocated blocks and never touched it, so `fsck.f2fs` asserted
   `ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]`.  `rewrite_inode` now drops the cache (`03ef3ad`),
   in one place rather than at seven call sites.  The oracle test reproduces the guest's exact assert when
-  the fix is reverted and passes with it; **guest confirmation is still owed for this one.**
+  the fix is reverted and passes with it, and the **guest confirms it**: `dump.f2fs -i 4` showed
+  `i_ext: fofs:0 blkaddr:1c00 len:2` before the overwrite and `0/0` after, with `i_addr[0]` really moving
+  (so the test is not vacuous), and `fsck.f2fs` then reported zero `[ASSERT]`, state 105, every line
+  `[Ok..]`.
 
 ### Still open
 
-* **`DeleteFile`** never reaches a delete: `DeleteFileW` opens the file and queries
-  `FileAttributeTagInformation` (class 35), tolerating only two statuses from it, so refusing the *query*
-  produced `ERROR_INVALID_PARAMETER` before any disposition existed.  Class 35 is served now (`7fd323a`),
-  and the delete path itself was always fine -- class 13 deletes, and the file leaves the medium with the
-  volume clean.  `DeleteFileW` may ask further classes first, so the next guest run decides.  (The earlier
+* **`DeleteFile` -- fixed and confirmed.**  It never used to reach a delete: `DeleteFileW` opens the file
+  and queries `FileAttributeTagInformation` (class 35), tolerating only two statuses from it, so refusing
+  the *query* produced `ERROR_INVALID_PARAMETER` before any disposition existed.  Class 35 is served
+  (`7fd323a`) and the guest confirms it: the query answers in eight bytes, a `DeleteFile` produces an
+  `IRP_MJ_SET_INFORMATION` for the first time in this project, and both deleted names are gone from the
+  extracted partition with the volume clean.  The delete path itself was always fine.  (The earlier
   diagnosis here -- "it sends the Ex disposition class" -- was wrong; a disassembly of the guest's own
   `kernel32.dll` refuted it.)
-* **The listing's entries had no names, and kernel32 asserted on the directory buffer.**  Both are
-  candidates for the same cause as the read bytes, because the same `buffer_of` fed them -- the caller
-  received uninitialised pool, which is a name that is not there and a `NextEntryOffset` that is not zero at
-  once.  The record builder itself is consistent: `align8(94 + name_bytes)` gives 96 + 104 + 112 = **312**,
-  which is both what `place` reports writing and what the trace prints as `IoStatus.Information`.  Reads are
-  fixed and confirmed; **the listing was not re-tested**, so this stays open rather than claimed.
+* **The listing's names were never the problem, and the assert is ours.**  The guest now enumerates five
+  correct records -- right names, attributes, timestamps, a 528-byte chain -- so the read-buffer fix
+  (`4475d87`) did cure the blank names, and the record builder was consistent all along (`align8(94 +
+  name_bytes)` gives 96 + 104 + 112 = **312**, which is what `place` wrote and what
+  `IoStatus.Information` reported).  Two separate defects remained, both fixed in `16c8425` and **not yet
+  confirmed on a guest**:
+  * `FindFirstFile` sets `Parameters.QueryDirectory.ReturnSingleEntry` and the driver answered with the
+    whole directory; ReactOS asserts `DirInfo.FullDirInfo->NextEntryOffset == 0` on what it got and kills
+    the caller.  The flag is now read -- from an offset mingw's header does not declare, measured through
+    a mirror struct whose shared prefix is `_Static_assert`ed against the header;
+  * ReactOS rewrites every pattern into the legacy codes `<` `>` `"` (for `*` `?` and a dot), so a `dir`
+    arrives as `<` and the matcher, which treated them literally, matched nothing at all.
+* **A directory query could panic the driver.**  `UnicodeString::as_units` built a slice from `Buffer`, and
+  `from_raw_parts` panics on a null or unaligned pointer -- one query took the guest down that way after a
+  plausibility check on the *length* had passed.  The check now includes the pointer, `units_checked`
+  returns `Option`, and both call sites refuse with `STATUS_OBJECT_NAME_INVALID` (`16c8425`).  **Guest
+  confirmation owed**; the fix's own guarantee is that a bad pointer is an error rather than a bugcheck.
 * **The reported free space was absurd** (`dir` printed ~1.4e19 bytes), and the guess here was wrong: the
   units are blocks, bounded by `total_units`, so the `u64` -> `i64` cast cannot overflow.  Free space comes
   from `FileFsFullSizeInformation` (**class 7**), which `volume_query_for` did not serve -- a refused query
