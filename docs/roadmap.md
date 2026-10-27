@@ -7,7 +7,7 @@ and a piece without a reference oracle is a piece that will be wrong in a way no
 
 ## 1. The driver: what is actually left
 
-*Corrected 2026-10-27.  This table previously listed four things as **missing** that had been implemented for
+*Corrected 2026-10-27 (twice: the i386 codegen was ungated until then).  This table previously listed four things as **missing** that had been implemented for
 some time -- `Writer::write_at`, and the write, set-information, cleanup, flush and security handlers.  The
 plan was the last thing anyone read and the first thing to go out of date, which is the worst possible order.*
 
@@ -17,7 +17,7 @@ plan was the last thing anyone read and the first thing to go out of date, which
 | `IRP_MJ_WRITE` (`dispatch.rs:558`), `SET_INFORMATION` (`:497`) | **implemented** | the ops-layer tests in `majors.rs` (5) |
 | `IRP_MJ_CLEANUP` (`:416`), `FLUSH_BUFFERS` (`:465`) | **implemented** | ops-layer tests |
 | `IRP_MJ_QUERY/SET_SECURITY` (`:709`, `:648`) | **implemented** | `acl.rs`/`ntsec.rs` round-trip tests |
-| i386 vs x86-64 codegen | **open** | the image check on both |
+| i386 vs x86-64 codegen | **both checked** | `scripts/gate.sh` compiles `f2fs-nt` for `i686-pc-windows-gnu` (the ReactOS i386 configuration) and `x86_64-pc-windows-msvc` |
 
 One thing worth knowing about the flush: **`write` commits per call** (`perform.rs:476`), so a write is
 durable without waiting for a flush, and `IRP_MJ_FLUSH_BUFFERS` only pushes the device's own write cache out

@@ -129,6 +129,18 @@ else
     echo "windows check: clean (the Windows-only code compiles for a second target)"
 fi
 
+# And the target the driver is actually *for*.  ReactOS i386 is the VM the runtime evidence comes from, so a
+# break in the 32-bit codegen is a break in the shipped configuration -- and it was ungated: the check above
+# only ever compiled x86_64.  `--release` matters: the release profile sets `panic = "abort"`, without which a
+# no_std target fails with "unwinding panics are not supported without std".
+i386_errors=$(cargo check -j "$JOBS" --release -p f2fs-nt --target i686-pc-windows-gnu 2>&1 | grep -cE '^error')
+if [ "$i386_errors" -ne 0 ]; then
+    echo "GATE FAIL: the i686 check reported $i386_errors errors (the ReactOS i386 configuration)"
+    fail=1
+else
+    echo "windows check: i686 clean too (the driver's actual target)"
+fi
+
 # And the thing the check cannot do: build the driver, which is the only step that proves it is an
 # *image*.  `check` does not link, so for many rounds this driver compiled and was not loadable at
 # all.  This links it, renames it to `f2fs.sys`, and asserts the properties a kernel loader cares
