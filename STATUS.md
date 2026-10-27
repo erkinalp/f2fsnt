@@ -111,13 +111,20 @@ lands with it green.
   and the host reads them back exactly; a *read through the driver* still has to be measured after
   `4475d87` fixed which buffer the handler writes into.  Until that run, "read path through NT" stays a
   claim about the core.
-* **A mount followed by a clean shutdown leaves the checkpoint's `nat_bits` corrupted.**  `fsck.f2fs -f` on a
-  copy of the post-shutdown partition prints `Info: Corrupted valid nat_bits in checkpoint` and then
-  `Info: Write valid nat_bits in checkpoint`, after which every `[FSCK]` check passes.  So the volume is
-  *recoverable* and the counters are consistent, but the checkpoint the driver wrote does not have valid
-  `nat_bits`, and `fsck` has to fix it.  Not established whether this is new.  (`fsck-states.txt` from an
-  earlier mount-only run showed every counter `[Ok..]`; that run wrote nothing, which is why it did not show
-  this.)
+* **A mount followed by a clean shutdown left the checkpoint's `nat_bits` corrupted -- fixed in `1ed1771`.**
+  `fsck.f2fs -f` on a copy of the post-shutdown partition printed `Info: Corrupted valid nat_bits in
+  checkpoint` and then `Info: Write valid nat_bits in checkpoint`, after which every `[FSCK]` check passed --
+  recoverable, counters consistent, but the checkpoint the driver wrote claimed a bitmap it had not updated.
+  `CP_NAT_BITS_FLAG` tells `fsck` it may trust that summary instead of re-deriving it, and this writer never
+  rewrote it, so the claim was simply false.  The checkpoint now clears the flag.
+
+  **This one was fixed without a VM**, from an image made by `mkfs.f2fs` + `sload.f2fs`: the test mounts it,
+  writes a clean checkpoint through the writer, and asks `fsck.f2fs` -- the reference checker -- for its
+  verdict.  It failed before the fix with fsck's own sentence and passes after it, with state 105 and every
+  `[FSCK]` line `[Ok..]`.  Two measurements from building that fixture: `mkfs.f2fs` **alone** is not a valid
+  control on this f2fs-tools (its own `nat_bits` already read as stale, state 185, before any of our code
+  runs), and the existing oracle tests could never have caught this because they assert on `[Fail` while
+  fsck's complaint is an `Info:` line printed while it silently repairs.
 * **What *did* survive a reboot: the driver's own block writes.**  This is the one durability result, and it
   is narrower than "a write survives".  The host can read the checkpoint *version* out of the image, and on
   the same volume it goes `1171274375` (host-made, cleanly unmounted) -> `1171274377` after mount + clean
