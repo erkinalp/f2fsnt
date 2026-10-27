@@ -13,8 +13,10 @@ not, and how each claim is checked.
 | NT kernel driver loads and registers | VM: `f2fs.sys: registered as a filesystem; majors=17 handlers=13` (the current build prints `handlers=15`: the two security handlers were installed after that transcript was taken) |
 | Mounts a real image | VM: mount returns `STATUS_SUCCESS` after reading superblock, checkpoint and SIT |
 | Opens the root (inode 3) | VM: `create completing ino=3 action=1` |
-| Enumerates the root | VM: `dir D:\` prints `Directory of D:\` with the entry table |
-| **Reaching a file's data through NT** | VM: `type D:\hello.txt` -- the create resolves inode 5, the read IRP arrives and completes (`read: ino=5 / mounted / inode / done`) ... **but the bytes are wrong**; see "What does not work yet" |
+| Enumerates a directory | VM: five correct records -- `.`, `..`, `big.txt` (6400), `hello.txt` (17), `sub` -- with the right attributes, name lengths in bytes and a chain that ends at zero.  The `dir`/kernel32 *protocol* over those records needed three more fixes and awaits its confirming boot (below). |
+| **Reads a file's data through NT** | VM: `sum=372000` and `sum=1256` on the two fixture files, matching the host byte for byte, where the same reads used to return uninitialised pool.  A sequential read (`type`) needs the position fix in "what is left" -- before it, every read arrived at offset 0 |
+| **Writes a file through NT** | VM: `CreateFile(CREATE_ALWAYS)` + 6400 bytes + `FlushFileBuffers`, then the host reads the partition back **byte-exact** (`sha256` match); `f2fsnt check` reports no problems afterwards, across two write sessions |
+| Deletes by name | VM: `DeleteFile` -- class 35 answered, an `IRP_MJ_SET_INFORMATION` produced, the name gone from the extracted partition, volume clean |
 | ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
 | Security requests are checked by the kernel | `IRP_MJ_QUERY/SET_SECURITY` call `SeAccessCheck` with the mask the request names; the driver image imports it on both targets (17 imports) |
 | `FILE_PERSISTENT_ACLS` **not** claimed | and there is a test asserting it is absent: the descriptor is enforced on the two security majors only, so advertising the flag would promise more than the data path keeps |
