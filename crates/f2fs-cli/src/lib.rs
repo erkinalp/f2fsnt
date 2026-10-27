@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use f2fs_core::checkpoint::Checkpoint;
 use f2fs_core::fs::{F2fs, Inode};
-use f2fs_core::layout::{BLK_SIZE, CP_UMOUNT_FLAG, CP_ORPHAN_PRESENT_FLAG, CP_COMPACT_SUM_FLAG, CP_TRIMMED_FLAG, CP_ERROR_FLAG, CP_FSCK_FLAG, F2FS_NAME_LEN, NULL_ADDR};
+use f2fs_core::layout::{BLK_SIZE, CP_UMOUNT_FLAG, CP_ORPHAN_PRESENT_FLAG, CP_COMPACT_SUM_FLAG, CP_TRIMMED_FLAG, CP_ERROR_FLAG, CP_FSCK_FLAG, F2FS_NAME_LEN, NEW_ADDR, NULL_ADDR};
 use f2fs_core::sit::Sit;
 use f2fs_core::superblock::{Geometry, Superblock};
 use f2fs_core::{decode_nul_padded_utf8, BlockDevice};
@@ -301,19 +301,6 @@ pub fn xattr(dev: &dyn BlockDevice, path: &str, out: &mut dyn Write) -> CliResul
     Ok(())
 }
 
-/// A read-only consistency audit -- the `f2chk` seed.
-///
-/// Checks the invariants that need no repair machinery to *detect*: the SIT against
-/// the checkpoint, the directory tree for duplicate and dangling names, every
-/// inode's link count against the entries that reference it, and every block an
-/// inode points at being live in the SIT.
-///
-/// Returns the number of problems found, so a caller can set an exit status.  The
-/// checks are read-only on purpose: a tool that only inspects is safe to run on a
-/// volume whose state you are trying to understand.
-///
-/// # Errors
-/// I/O, or a volume that cannot be mounted at all.
 /// Repairs **derived** state in place, so a volume left dirty by a crash can be mounted read-write.
 ///
 /// This is the boot path's operation, exposed for use off-boot: it replays the checkpoint journals,
@@ -335,13 +322,12 @@ pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
     // the evidence it was asked to preserve, so the structural check gates it.
     {
         let probe = f2fs_host::FileDevice::open(path, false)?;
-        let mut problems = 0usize;
-        match check(&probe, &mut std::io::sink()) {
-            Ok(n) => problems = n,
+        let problems = match check(&probe, &mut std::io::sink()) {
+            Ok(n) => n,
             Err(e) => {
                 return Err(format!("repair: the volume cannot be checked, so it will not be repaired: {e}").into());
             }
-        }
+        };
         if problems != 0 {
             return Err(format!(
                 "repair: {problems} structural problem(s); refusing to repair a volume whose structure is in \
@@ -374,44 +360,86 @@ pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
     Ok(usize::from(report.changed()))
 }
 
-/// Read-only consistency audit: reports every problem it finds and repairs nothing.
-///
-/// # Errors
-/// Mount, I/O and corruption errors, plus [`f2fs_core::Error::NeedsRepair`] when the checkpoint counters
-/// disagree with the SIT -- a volume that `repair` can settle.
-/// Corrupt a volume **deliberately**, for the differential harness.
-///
-/// This exists so that the harness does not carry its own copy of the on-disk layout.  Every offset here comes
-/// from the core -- the SIT area from the geometry, a NAT slot from `Nat::block_offset`/`block_addr` -- because
-/// this project has repeatedly found that hand-written offsets are wrong (four of them, during development of
-/// the boot reader alone, and the feature word was the memorable one: 0x884, not 0x6C).
-///
-/// It is destructive by design and says so.  The classes are chosen to be things a checker *should* notice, so
-/// that "both tools call it clean" is a finding rather than an accident of where a byte landed.
-///
-/// # Errors
-/// Whatever reading the volume reports, or an unknown class name.
-/// The block holding the root inode, found through the NAT **with the journal applied**.
+/// The node block holding `nid`, found through the NAT **with the journal applied**.
 ///
 /// Not the NAT *area*: the checkpoint's NAT journal overrides the area for the entries it names, so an
 /// "obvious" corruption of the area can be one that no reader ever looks at.  This returns what a reader
 /// would actually read.
+fn inode_block(
+    dev: &dyn BlockDevice,
+    geo: &f2fs_core::Geometry,
+    ck: &f2fs_core::Checkpoint,
+    nid: u32,
+) -> CliResult<u32> {
+    let nat = f2fs_core::Nat::new(ck.nat_journal(dev).map_err(|e| format!("corrupt: {e}"))?);
+    let entry = nat
+        .entry(dev, geo, ck, nid)
+        .map_err(|e| format!("corrupt: no NAT entry for inode {nid}: {e}"))?;
+    let addr = entry.block_addr;
+    if addr == 0 || addr == u32::MAX {
+        return Err(format!("corrupt: inode {nid} has no block (addr {addr:#x})").into());
+    }
+    Ok(addr)
+}
+
+/// The block holding the root inode (nid 3).
 fn root_inode_block(
     dev: &dyn BlockDevice,
     geo: &f2fs_core::Geometry,
     ck: &f2fs_core::Checkpoint,
 ) -> CliResult<u32> {
-    let nat = f2fs_core::Nat::new(ck.nat_journal(dev).map_err(|e| format!("corrupt: {e}"))?);
-    let entry = nat
-        .entry(dev, geo, ck, 3)
-        .map_err(|e| format!("corrupt: no NAT entry for the root inode: {e}"))?;
-    let addr = entry.block_addr;
-    if addr == 0 || addr == u32::MAX {
-        return Err(format!("corrupt: the root inode has no block (addr {addr:#x})").into());
-    }
-    Ok(addr)
+    inode_block(dev, geo, ck, 3)
 }
 
+/// Rewrite one inode's node block, and prove a *reader* sees the change.
+///
+/// The write path is the core's own `F2fsInode` codec, so no offset is computed here.  The caller supplies
+/// the mutation as a closure over the decoded inode; this then writes the block back and re-mounts the
+/// volume to read the inode again.  **A corruption that silently did nothing must fail the run**, so it
+/// refuses a mutation that changes no field, and it refuses a write that a fresh reader does not decode back.
+fn mutate_inode(
+    dev: &dyn BlockDevice,
+    inode: &Inode,
+    mutate: impl FnOnce(&mut f2fs_core::layout::F2fsInode),
+) -> CliResult<()> {
+    let before = inode.i;
+    let mut after = before;
+    mutate(&mut after);
+    if after == before {
+        return Err(format!("corrupt: the mutation left inode {} unchanged", inode.ino).into());
+    }
+    let mut bytes = inode.node.bytes.clone();
+    after.write(&mut bytes);
+    dev.write_block(u64::from(inode.node.blk_addr), &bytes)
+        .map_err(|e| format!("corrupt: {e}"))?;
+    // Read it back through a fresh mount, not the value in hand: the measurement has to come from disk.
+    let fs = F2fs::mount(dev).map_err(|e| format!("corrupt: the corrupted volume no longer mounts: {e}"))?;
+    let reread = fs
+        .inode(inode.ino)
+        .map_err(|e| format!("corrupt: inode {} is unreadable after the write: {e}", inode.ino))?;
+    if reread.i != after {
+        return Err(format!(
+            "corrupt: inode {} does not read back as written (the corruption did not land)",
+            inode.ino
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Corrupt a volume **deliberately**, for the differential harness.
+///
+/// This exists so that the harness does not carry its own copy of the on-disk layout.  Every offset here comes
+/// from the core -- the SIT area from the geometry, a NAT slot from `Nat::block_offset`/`block_addr`, an
+/// inode's fields from `F2fsInode` -- because this project has repeatedly found that hand-written offsets are
+/// wrong (four of them, during development of the boot reader alone, and the feature word was the memorable
+/// one: 0x884, not 0x6C).
+///
+/// It is destructive by design and says so.  The classes are chosen to be things a checker *should* notice, so
+/// that "both tools call it clean" is a finding rather than an accident of where a byte landed.
+///
+/// # Errors
+/// Whatever reading the volume reports, an unknown class name, or a mutation that did not land.
 pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
     let dev = f2fs_host::FileDevice::open(path, true)?;
     let sb = f2fs_core::Superblock::read(&dev).map_err(|e| format!("corrupt: {e}"))?;
@@ -478,6 +506,89 @@ pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
             dir_block[slot + 4] ^= 0xff;                                   // u32 hash at +4
             dev.write_block(u64::from(first), &dir_block).map_err(|e| format!("corrupt: {e}"))?;
         }
+        // **The symlink's recorded target.**  `sload.f2fs` preserves a symlink, and a short target is a
+        // *fast* symlink: the bytes live in the inode's inline area and `i_size` is the target's length.
+        // Corrupting the length past the inline capacity makes the two halves of that record contradict each
+        // other -- the inode says there are more target bytes than the area that holds them can contain, and
+        // a reader that trusts the length gets a target that is partly zeros.  Both halves come from the core:
+        // the target bytes from `readlink`, the capacity from `max_inline_data`.
+        "symlink-target" => {
+            let fs = F2fs::mount(&dev).map_err(|e| format!("corrupt: {e}"))?;
+            let link = fs
+                .lookup_path("link")
+                .map_err(|e| format!("corrupt: no `link` in the image: {e}"))?;
+            if !link.is_symlink() {
+                return Err("corrupt: `link` is not a symlink; the base image is not the one this class expects".into());
+            }
+            if !link.i.has_inline_data() {
+                return Err("corrupt: `link`'s target is not stored inline, so this class does not apply".into());
+            }
+            let target = fs.readlink(&link).map_err(|e| format!("corrupt: {e}"))?;
+            // Precondition: the recorded length really is the target's length, so changing it is a lie about
+            // *this* target rather than about some other field.
+            if link.size() != target.len() as u64 {
+                return Err(format!(
+                    "corrupt: `link` records {} bytes but its target is {} bytes; not the shape this class expects",
+                    link.size(),
+                    target.len()
+                )
+                .into());
+            }
+            let cap = link.max_inline_data() as u64;
+            let recorded = cap + 1;
+            if recorded <= target.len() as u64 {
+                return Err(format!(
+                    "corrupt: `link`'s target ({} bytes) already reaches the length {recorded} this class would record",
+                    target.len()
+                )
+                .into());
+            }
+            mutate_inode(&dev, &link, |i| i.i_size = recorded)?;
+            // The corrupted length must reach a reader as a length past the capacity.
+            let fs = F2fs::mount(&dev).map_err(|e| format!("corrupt: {e}"))?;
+            let after = fs
+                .lookup_path("link")
+                .map_err(|e| format!("corrupt: `link` vanished: {e}"))?;
+            if after.size() != recorded || after.max_inline_data() as u64 != cap {
+                return Err("corrupt: the symlink's recorded length did not take".into());
+            }
+        }
+        // **A data block address past the end of the volume.**  A file's first data pointer is pointed at the
+        // first block *after* the volume: it is not a hole, not free space, and not an address this volume
+        // has.  The index is the core's (`inode_addr_index`), and the address is the geometry's own block
+        // count -- which is checked against `is_main_addr` rather than assumed to be outside.
+        "block-address-past-end" => {
+            let fs = F2fs::mount(&dev).map_err(|e| format!("corrupt: {e}"))?;
+            let file = fs
+                .lookup_path("data.bin")
+                .map_err(|e| format!("corrupt: no `data.bin` in the image: {e}"))?;
+            if !file.is_file() {
+                return Err("corrupt: `data.bin` is not a regular file".into());
+            }
+            if file.i.has_inline_data() {
+                return Err("corrupt: `data.bin` is stored inline, so it has no data-block address to point past the end".into());
+            }
+            if file.size() == 0 {
+                return Err("corrupt: `data.bin` is empty, so it has no data-block address".into());
+            }
+            let idx = f2fs_core::data::inode_addr_index(&file.i, 0)
+                .ok_or("corrupt: `data.bin` has no address slot for block 0")?;
+            let past = u32::try_from(geo.block_count)
+                .map_err(|_| format!("corrupt: the volume's {} blocks do not fit a block address", geo.block_count))?;
+            if geo.is_main_addr(past) {
+                return Err(format!("corrupt: block {past} is inside the main area, so it is not past the end").into());
+            }
+            mutate_inode(&dev, &file, |i| i.i_addr[idx] = past)?;
+            // A reader must now map block 0 to the past-end address; `data_blkaddr` is the mapping the read
+            // path uses, so this is the same value a `cat` would try to read.
+            let fs = F2fs::mount(&dev).map_err(|e| format!("corrupt: {e}"))?;
+            let after = fs
+                .lookup_path("data.bin")
+                .map_err(|e| format!("corrupt: `data.bin` vanished: {e}"))?;
+            if fs.data_blkaddr(&after, 0).map_err(|e| format!("corrupt: {e}"))? != past {
+                return Err("corrupt: the data-block address did not take".into());
+            }
+        }
         // Half the image: the volume is shorter than the superblock's own segment count requires.
         "truncate" => {
             drop(block);
@@ -492,6 +603,19 @@ pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
     Ok(())
 }
 
+/// Read-only consistency audit -- the `f2chk` seed: reports every problem it finds and repairs nothing.
+///
+/// Checks the invariants that need no repair machinery to *detect*: the SIT against the checkpoint, the
+/// directory tree for duplicate and dangling names, every inode's link count against the entries that
+/// reference it, every inode's inline payload against the inline capacity, and every block an inode points at
+/// being a live main-area block.
+///
+/// Returns the number of problems found, so a caller can set an exit status.  The checks are read-only on
+/// purpose: a tool that only inspects is safe to run on a volume whose state you are trying to understand.
+///
+/// # Errors
+/// I/O, or a volume that cannot be mounted at all, plus [`f2fs_core::Error::NeedsRepair`] when the checkpoint
+/// counters disagree with the SIT -- a volume that `repair` can settle.
 pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
     let fs = F2fs::mount(dev)?;
     let g = *fs.geometry();
@@ -549,6 +673,24 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
         if inode.links() == 0 {
             report(&mut problems, format!("{path}: inode {ino} has no links"));
         }
+        // **Inline content cannot be longer than the inline area.**  A fast symlink's target *is* inline
+        // content (`i_size` is the target's length), so an inode that claims more inline bytes than its
+        // `i_addr` tail holds is lying about where its payload is.  This is the format's rule, not a
+        // preference: `fsck.f2fs` asserts it as `wrong inline size` (measured: it fails at 3489 bytes and
+        // passes at 3488 on a 64 MiB image), and the oracle suite already asserts the same invariant on a
+        // real fixture (`inline_data_flag_implies_the_size_fits`).
+        if inode.i.has_inline_data() {
+            let cap = inode.max_inline_data() as u64;
+            if inode.size() > cap {
+                report(
+                    &mut problems,
+                    format!(
+                        "{path}: inode {ino} claims {} inline bytes, but the inline area holds at most {cap}",
+                        inode.size()
+                    ),
+                );
+            }
+        }
         bytes += inode.size();
         // 3. Every block the inode points at must be live in the SIT.
         //
@@ -576,16 +718,27 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
             let direct = u64::from(inode.addrs_per_inode());
             for b in 0..implied.min(direct) {
                 match fs.data_blkaddr(&inode, b) {
-                    // A hole, or an unused bucket slot: both are ordinary.
-                    Ok(addr) if addr == NULL_ADDR => {}
-                    Ok(addr) => {
-                        if let Ok(false) = sit.is_block_valid(&g, addr) {
-                            report(
-                                &mut problems,
-                                format!("{path}: block {b} at {addr} is not live in the SIT"),
-                            );
-                        }
-                    }
+                    // A hole, an unused bucket slot, or `NEW_ADDR` (reserved for a block this volume has not
+                    // written yet, which a reader treats as a hole).  None of them is an address to validate.
+                    Ok(addr) if addr == NULL_ADDR || addr == NEW_ADDR => {}
+                    Ok(addr) => match sit.is_block_valid(&g, addr) {
+                        Ok(true) => {}
+                        Ok(false) => report(
+                            &mut problems,
+                            format!("{path}: block {b} at {addr} is not live in the SIT"),
+                        ),
+                        // An address outside the main area is not "not live" -- it is not an address this
+                        // volume has, and `is_block_valid` says so by *erroring*.  The `if let Ok(false)` this
+                        // replaces swallowed exactly that case, so a data pointer past the end of the volume
+                        // audited clean while every read of it failed.
+                        Err(_) => report(
+                            &mut problems,
+                            format!(
+                                "{path}: block {b} at {addr} is outside the main area, which starts at {}",
+                                g.main_blkaddr
+                            ),
+                        ),
+                    },
                     Err(e) => report(&mut problems, format!("{path}: block {b}: {e}")),
                 }
             }
@@ -1061,6 +1214,159 @@ mod tests {
         let problems = check(&dev, &mut out).unwrap();
         assert!(problems >= 1, "a wrong link count must be reported:\n{}", text(&out));
         assert!(text(&out).contains("link count is 7"), "{}", text(&out));
+    }
+
+    /// The bounds of `i_addr` and `i_nid`, pinned rather than re-derived at a call site.
+    ///
+    /// The `block-address-past-end` corruption names a data pointer by index, so the index space has to be
+    /// stated here: 923 direct pointers, then five `i_nid` levels selected by sentinels that begin one past
+    /// the direct array.  The *usable* direct count is smaller when extra attributes or an inline-xattr tail
+    /// are reserved, and those two reservations are exactly what separate it from the array length -- that
+    /// identity is the honest bound, not "923 is the number of pointers this file has".
+    #[test]
+    fn i_addr_and_i_nid_bounds_are_the_measured_layout() {
+        let dev = volume();
+        let fs = F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(3).unwrap();
+        assert_eq!(inode.i.i_addr.len(), 923, "DEF_ADDRS_PER_INODE");
+        assert_eq!(inode.i.i_nid.len(), 5, "DEF_NIDS_PER_INODE");
+
+        let reserved = inode.layout.extra_isize_units as usize + inode.layout.inline_xattr_addrs as usize;
+        assert_eq!(inode.addrs_per_inode() as usize + reserved, 923);
+
+        // 924, not 923: the first sentinel is one past the last direct index, and `i_nid_for` subtracts
+        // that base.  Each level is addressable through exactly one `i_nid` slot.
+        let mut pin = inode.i;
+        for (level, sentinel) in [
+            (0usize, f2fs_core::layout::NODE_DIR1_BLOCK),
+            (1, f2fs_core::layout::NODE_DIR2_BLOCK),
+            (2, f2fs_core::layout::NODE_IND1_BLOCK),
+            (3, f2fs_core::layout::NODE_IND2_BLOCK),
+            (4, f2fs_core::layout::NODE_DIND_BLOCK),
+        ] {
+            assert_eq!(sentinel, 923 + 1 + u32::try_from(level).unwrap());
+            pin.i_nid[level] = 100 + u32::try_from(level).unwrap();
+            assert_eq!(pin.i_nid_for(sentinel).unwrap(), pin.i_nid[level]);
+        }
+    }
+
+    /// Dump an in-memory volume to a file, because `corrupt` takes a path and must do real I/O.
+    fn image_file(name: &str, dev: VecDevice) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("f2fsnt-{name}-{}.img", std::process::id()));
+        std::fs::write(&path, dev.into_inner()).unwrap();
+        path
+    }
+
+    /// A volume with the two shapes the new corruption classes need: `data.bin`, a 9000-byte file that
+    /// therefore has real data-block pointers, and `link`, a **fast symlink** whose target is its inline
+    /// content.
+    ///
+    /// `Writer` has no `create_symlink`, so the link is made the way the format defines one: an inline-data
+    /// inode whose mode says `S_IFLNK`.  The mode is changed through the core's inode codec, and the assertion
+    /// below is what keeps the fixture honest -- if the writer ever stopped storing the target inline, this
+    /// volume would not be the one the class is about and the test would say so rather than pass.
+    fn volume_with_data_and_link(name: &str) -> std::path::PathBuf {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = f2fs_core::Writer::open(&dev).unwrap();
+        w.create_file(3, b"data.bin", &vec![b'D'; 9000]).unwrap();
+        w.create_file(3, b"link", b"target.txt").unwrap();
+        w.commit().unwrap();
+
+        let fs = F2fs::mount(&dev).unwrap();
+        let link = fs.lookup_path("link").unwrap();
+        assert!(link.i.has_inline_data(), "the fixture's target must be stored inline");
+        let mut i = link.i;
+        i.i_mode = 0o120_777;
+        let mut bytes = link.node.bytes.clone();
+        i.write(&mut bytes);
+        dev.write_block(u64::from(link.node.blk_addr), &bytes).unwrap();
+
+        // Now that the mode says symlink, the reader must hand back the target -- which is what makes the
+        // inline bytes the *recorded target* rather than merely some file content.
+        let fs = F2fs::mount(&dev).unwrap();
+        let link = fs.lookup_path("link").unwrap();
+        assert_eq!(fs.readlink(&link).unwrap(), b"target.txt");
+
+        image_file(name, dev)
+    }
+
+    /// `symlink-target`: the recorded target length is pushed past the inline area that holds the target, so
+    /// the two halves of the record contradict each other.  Both the change and the audit must be observed.
+    #[test]
+    fn corrupt_symlink_target_makes_the_recorded_length_impossible() {
+        let path = volume_with_data_and_link("symlink-target");
+        let (size_before, cap, target) = {
+            let dev = FileDevice::open_read_only(&path).unwrap();
+            let fs = F2fs::mount(&dev).unwrap();
+            let link = fs.lookup_path("link").unwrap();
+            (link.size(), link.max_inline_data() as u64, fs.readlink(&link).unwrap())
+        };
+        assert_eq!(target.as_slice(), b"target.txt");
+
+        corrupt(&path, "symlink-target").unwrap();
+
+        let dev = FileDevice::open_read_only(&path).unwrap();
+        let fs = F2fs::mount(&dev).unwrap();
+        let link = fs.lookup_path("link").unwrap();
+        assert_eq!(size_before, target.len() as u64, "the fixture's length was the target's length");
+        assert_eq!(link.size(), cap + 1, "the recorded length is now one past the inline capacity");
+        assert!(link.size() > link.max_inline_data() as u64);
+        // The target bytes are untouched: what was corrupted is the record of how long the target is.  The
+        // reader now returns the inline area's bytes and a zero tail, which is exactly the contradiction.
+        let read_back = fs.readlink(&link).unwrap();
+        assert_eq!(&read_back[..target.len()], target.as_slice());
+        assert_eq!(read_back.len() as u64, cap + 1);
+
+        let mut out = Vec::new();
+        let problems = check(&dev, &mut out).unwrap();
+        let s = text(&out);
+        assert!(problems >= 1, "the audit must report an inline payload past its capacity:\n{s}");
+        assert!(s.contains("/link") && s.contains("inline bytes"), "{s}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `block-address-past-end`: a file's first data pointer names the first block after the volume.  The
+    /// audit used to swallow this -- `is_block_valid` *errors* on a non-main address, and the old
+    /// `if let Ok(false)` dropped the error -- so this test is as much about the fixed check as the class.
+    #[test]
+    fn corrupt_block_address_past_the_end_is_reported_by_the_audit() {
+        let path = volume_with_data_and_link("block-past-end");
+        let (inline, first_before) = {
+            let dev = FileDevice::open_read_only(&path).unwrap();
+            let fs = F2fs::mount(&dev).unwrap();
+            let f = fs.lookup_path("data.bin").unwrap();
+            (f.i.has_inline_data(), fs.data_blkaddr(&f, 0).unwrap())
+        };
+        assert!(!inline, "data.bin must have a data-block pointer for this class to corrupt one");
+
+        corrupt(&path, "block-address-past-end").unwrap();
+
+        let dev = FileDevice::open_read_only(&path).unwrap();
+        let fs = F2fs::mount(&dev).unwrap();
+        let f = fs.lookup_path("data.bin").unwrap();
+        let past = fs.geometry().block_count;
+        assert!(past > u64::from(first_before));
+        assert_eq!(u64::from(fs.data_blkaddr(&f, 0).unwrap()), past, "block 0 now names a block past the end");
+
+        let mut out = Vec::new();
+        let problems = check(&dev, &mut out).unwrap();
+        let s = text(&out);
+        assert!(problems >= 1, "the audit must report a data pointer outside the main area:\n{s}");
+        assert!(s.contains("/data.bin") && s.contains("outside the main area"), "{s}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A class that cannot apply must **fail**, never return success having changed nothing: a silent no-op
+    /// reads as a passing case in the differential harness, which is the bug that harness now guards against.
+    #[test]
+    fn corrupt_refuses_a_class_the_image_cannot_carry() {
+        // The plain fixture has no `data.bin` and no `link`.
+        let path = image_file("no-target", volume());
+        assert!(corrupt(&path, "block-address-past-end").is_err());
+        assert!(corrupt(&path, "symlink-target").is_err());
+        assert!(corrupt(&path, "no-such-class").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
