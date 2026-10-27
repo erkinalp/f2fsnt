@@ -14,7 +14,7 @@ plan was the last thing anyone read and the first thing to go out of date, which
 | | state | verified by |
 | --- | --- | --- |
 | `Writer::write_at` | **present** (`mutate.rs:1548`) | the installer's populate writes real files, and `--verify` compares the whole tree against the source |
-| `IRP_MJ_WRITE` (`dispatch.rs:558`), `SET_INFORMATION` (`:497`) | **implemented** | the ops-layer tests in `majors.rs` (5) |
+| `IRP_MJ_WRITE` (`dispatch.rs:558`), `SET_INFORMATION` (`:497`) | **implemented**; moving to write-back (below) | the ops-layer tests in `majors.rs` (5) |
 | `IRP_MJ_CLEANUP` (`:416`), `FLUSH_BUFFERS` (`:465`) | **implemented** | ops-layer tests |
 | `IRP_MJ_QUERY/SET_SECURITY` (`:709`, `:648`) | **implemented** | `acl.rs`/`ntsec.rs` round-trip tests |
 | i386 vs x86-64 codegen | **both checked** | `scripts/gate.sh` compiles `f2fs-nt` for `i686-pc-windows-gnu` (the ReactOS i386 configuration) and `x86_64-pc-windows-msvc` |
@@ -25,6 +25,35 @@ durable without waiting for a flush, and `IRP_MJ_FLUSH_BUFFERS` only pushes the 
 document originally asked for ("a flush must be a `Writer::commit`"), and the cost is a checkpoint per write
 -- correct and slow, where a write-back design would be fast and complicated.  Recording it as a choice
 rather than letting the next reader assume a bug.
+
+### Write-back: the decision, and why it is a refactor rather than a flag
+
+Chosen over commit-per-write (2026-10-27).  `perform::write` today opens a `Writer`, writes, and commits
+(`perform.rs:474-476`), so every `IRP_MJ_WRITE` costs a checkpoint.  Correct, and slow in a way that will
+show up the moment anything copies a tree through the driver.
+
+It cannot be fixed by deleting the `commit()`.  A `Writer` reads the checkpoint when it opens, and F2FS
+appends to log segments: a second `Writer` opened later has no idea the first one's log entries exist, and
+would checkpoint a state that silently omits them.  So the writer has to **outlive a single IRP** and be owned
+by the volume:
+
+* `VolumeContext` (in `context.rs`) holds `Writer<'static>` alongside the mount.  `'static` is legitimate here
+  because the driver's `BlockDevice` is a wrapper over `real_device: *mut c_void` (`mount.rs:64`) with no
+  borrow of its own -- the lifetime is the `&'d dyn BlockDevice` parameter, not the data.
+* `perform::write` takes `&mut` on it under the existing `gate::enter()`, which already serialises every
+  request on the volume.  No new locking.
+* `perform::flush` commits, then pushes the device cache out (`perform.rs:566`) -- the order matters: the
+  checkpoint has to be durable before the cache is flushed, or the flush acknowledges blocks the checkpoint
+  does not reference.
+* `IRP_MJ_CLEANUP` commits when the last handle closes, and unmount commits as it already does.
+* Everything still opens the volume read-only on a dirty volume, so the write-back state never outlives a
+  mount.
+
+Durability policy (the part left to me): NT's semantics are that a write is durable when
+`FlushFileBuffers` returns, not when `WriteFile` does, so write-back is what the platform actually asks for.
+The tests to write first, because they are the ones that fail loudly if the ordering is wrong: write, flush,
+**remount**, read back; write, cleanup, remount, read back; and write, crash without a flush, remount, and
+require the volume to be *consistent* (not necessarily to have the data).
 
 What is genuinely unverified on the NT side is a **write recorded in the VM**: `vm-evidence.md` covers the
 driver loading, registering and mounting a volume, not a write surviving a remount.  That is the next piece of
