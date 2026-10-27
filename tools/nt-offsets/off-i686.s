@@ -215,6 +215,21 @@ _off_fo_related:
 _off_fo_flags:
 	.long	44
 	.long	0
+	.globl	_off_fo_cbo
+	.align 8
+_off_fo_cbo:
+	.long	56
+	.long	0
+	.globl	_off_fo_sync_io
+	.align 8
+_off_fo_sync_io:
+	.long	2
+	.long	0
+	.globl	_off_irp_paging_io
+	.align 8
+_off_irp_paging_io:
+	.long	2
+	.long	0
 	.globl	_off_vpb_size
 	.align 8
 _off_vpb_size:

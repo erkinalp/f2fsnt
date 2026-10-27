@@ -53,6 +53,16 @@ pub const FILE_DEVICE_FILE_SYSTEM: usize = 9;
 /// Measured: `fo_filename`.
 pub const FO_FILENAME: usize = 48;
 
+/// Measured: `fo_cbo`: `FileObject->CurrentByteOffset`, which a filesystem advances itself.
+pub const FO_CBO: usize = 56;
+
+/// Measured: `fo_sync_io`: `FO_SYNCHRONOUS_IO`, which the I/O manager sets from the create
+/// options (`ntoskrnl/io/iomgr/file.c:860-865`) and the filesystem must honour.
+pub const FO_SYNCHRONOUS_IO: u32 = 2;
+
+/// Measured: `irp_paging_io`: `IRP_PAGING_IO`.  Paging I/O must not move the file position.
+pub const IRP_PAGING_IO: u32 = 2;
+
 /// Measured: `fo_flags`.
 pub const FO_FLAGS: usize = 44;
 

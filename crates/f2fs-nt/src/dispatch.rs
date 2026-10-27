@@ -318,6 +318,44 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
 ///
 /// # Safety
 /// The IRP must be live and not yet completed, as it is inside a handler.
+/// Advances a synchronous file object's position by what a transfer moved.
+///
+/// **This is the filesystem's job, not the I/O manager's.**  The I/O manager sets `FO_SYNCHRONOUS_IO` from
+/// the create options (`ntoskrnl/io/iomgr/file.c:860-865`) and then expects the driver to keep
+/// `CurrentByteOffset` current.  ReactOS's own `fastfat` does exactly this on a successful transfer:
+///
+/// ```c
+/// if (SynchronousIo && !PagingIo) {
+///     FileObject->CurrentByteOffset.QuadPart = StartingLbo + Irp->IoStatus.Information;
+/// }
+/// ```
+///
+/// (`drivers/filesystems/fastfat/read.c:910-913`; `write.c:1122-1126` is the same.)  Without it the
+/// position never moves: `type D:\hello.txt` was measured issuing **679 reads, every one at offset 0**,
+/// printing the file forever -- and `FilePositionInformation` reported the same zero.
+///
+/// Paging I/O is excluded because it is not the caller's position, which is the `!PagingIo` half of the
+/// reference's condition.
+///
+/// # Safety
+/// `stack` and `irp` must belong to a live request that has not been completed yet.
+unsafe fn advance_position(stack: &crate::irp::IoStackLocation, irp: &Irp, offset: u64, moved: usize) {
+    if irp.flags() & crate::measured::IRP_PAGING_IO != 0 {
+        return;
+    }
+    let file = stack.file_object();
+    if file.is_null() {
+        return;
+    }
+    // SAFETY: the I/O manager keeps the file object live for the duration of its request.
+    let file = unsafe { &mut *file };
+    // The stack carries an unsigned offset; `CurrentByteOffset` is a `LARGE_INTEGER`.  A request beyond
+    // `i64::MAX` is not representable and is clamped rather than wrapped -- the transfer itself would have
+    // been refused long before, so this is a guard, not a case.
+    let base = i64::try_from(offset).unwrap_or(i64::MAX);
+    file.advance_position(irp.flags(), base, moved);
+}
+
 unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
     irp::finish(irp, status, 0);
     status
@@ -380,10 +418,13 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         note("read: buffered");
 match crate::perform::read(state, context.ino, offset, buffer) {
         Ok(0) => {
+            // Nothing moved, so the position stands -- an EOF read neither rewinds nor advances it.
             irp::finish(irp, ffi::STATUS_END_OF_FILE, 0);
             ffi::STATUS_END_OF_FILE
         }
         Ok(read) => {
+            // SAFETY: a live request, and the file object is the one this stack location names.
+            unsafe { advance_position(stack, irp, offset, read) };
             irp::finish(irp, ffi::STATUS_SUCCESS, read);
             ffi::STATUS_SUCCESS
         }
@@ -594,6 +635,9 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     };
     match crate::perform::write(state, context.ino, offset, buffer) {
         Ok(written) => {
+            // The reference advances the position after a write too (`fastfat/write.c:1122-1126`).
+            // SAFETY: as above.
+            unsafe { advance_position(stack, irp, offset, written) };
             irp::finish(irp, ffi::STATUS_SUCCESS, written);
             ffi::STATUS_SUCCESS
         }

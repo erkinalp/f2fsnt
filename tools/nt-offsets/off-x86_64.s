@@ -173,6 +173,18 @@ off_fo_related:
 	.align 8
 off_fo_flags:
 	.quad	80
+	.globl	off_fo_cbo
+	.align 8
+off_fo_cbo:
+	.quad	104
+	.globl	off_fo_sync_io
+	.align 8
+off_fo_sync_io:
+	.quad	2
+	.globl	off_irp_paging_io
+	.align 8
+off_irp_paging_io:
+	.quad	2
 	.globl	off_vpb_size
 	.align 8
 off_vpb_size:

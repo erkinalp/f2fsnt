@@ -561,6 +561,62 @@ impl FileObject {
 
     /// `FsContext`, where a driver keeps the inode it resolved at create time.
     #[must_use]
+    /// `Flags`, where `FO_SYNCHRONOUS_IO` says whether this file's position is the driver's to keep.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        let at = crate::measured::FO_FLAGS;
+        u32::from_le_bytes(self.bytes[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    /// Sets `CurrentByteOffset`, the position a synchronous file object reads from.
+    ///
+    /// A filesystem advances this itself; the I/O manager only sets `FO_SYNCHRONOUS_IO`.  Measured against
+    /// ReactOS's own `fastfat`, which does exactly this after a successful transfer:
+    ///
+    /// ```c
+    /// if (SynchronousIo && !PagingIo) {
+    ///     FileObject->CurrentByteOffset.QuadPart = StartingLbo + Irp->IoStatus.Information;
+    /// }
+    /// ```
+    ///
+    /// (`drivers/filesystems/fastfat/read.c:910-913`, and the same in `write.c:1122-1126`.)  This driver did
+    /// not do it, so the position stayed at zero: a `type D:\hello.txt` arrived as 679 reads **all at
+    /// offset 0** and never terminated, on every image from the first one that could read at all.
+    pub fn set_current_byte_offset(&mut self, value: i64) {
+        // `size_of::<i64>()`, not a bare eight: a `LARGE_INTEGER` is eight bytes on both architectures,
+        // but the guard below forbids the literal so that a *pointer-sized* field can never silently
+        // become one.
+        let at = crate::measured::FO_CBO;
+        self.bytes[at..at + core::mem::size_of::<i64>()].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Advances `CurrentByteOffset` by what a transfer moved, when that is this driver's job.
+    ///
+    /// The condition is the reference implementation's, character for character: a *synchronous* file
+    /// object (`FO_SYNCHRONOUS_IO`, which the I/O manager sets from the create options) and not paging
+    /// I/O.  Kept here, on the type that owns the bytes, so the rule can be tested without an IRP.
+    pub fn advance_position(&mut self, irp_flags: u32, offset: i64, moved: usize) {
+        if irp_flags & crate::measured::IRP_PAGING_IO != 0 {
+            return;
+        }
+        if self.flags() & crate::measured::FO_SYNCHRONOUS_IO == 0 {
+            return;
+        }
+        self.set_current_byte_offset(offset.saturating_add(moved as i64));
+    }
+
+    /// `CurrentByteOffset`, for the query that reports it.
+    #[must_use]
+    pub fn current_byte_offset(&self) -> i64 {
+        let at = crate::measured::FO_CBO;
+        i64::from_le_bytes(
+            self.bytes[at..at + core::mem::size_of::<i64>()]
+                .try_into()
+                .expect("eight bytes"),
+        )
+    }
+
+    /// `FsContext`, which for a create is the per-handle state this driver filled in.
     pub fn fs_context(&self) -> *mut c_void {
         let raw = usize::from_le_bytes(
             self.bytes[crate::measured::FO_FSCONTEXT..crate::measured::FO_FSCONTEXT + core::mem::size_of::<usize>()]
@@ -925,6 +981,36 @@ mod tests {
         assert_eq!(raw.information(), 1234);
     }
 
+    /// The position advances for a synchronous file object, and only then.
+    ///
+    /// Measured on ReactOS: without this, `type D:\hello.txt` issued **679 reads, every one at offset 0**,
+    /// and printed the file forever.  The I/O manager sets `FO_SYNCHRONOUS_IO` from the create options
+    /// (`iomgr/file.c:860-865`); keeping `CurrentByteOffset` current is the filesystem's half, and
+    /// ReactOS's `fastfat` does it in exactly these conditions (`read.c:910-913`).
+    #[test]
+    fn the_position_advances_only_for_a_synchronous_file_object_and_not_for_paging_io() {
+        let mut file = FileObject { bytes: [0u8; crate::measured::FO_SIZE] };
+        let sync = core::mem::size_of::<u32>();
+        let at = crate::measured::FO_FLAGS;
+        file.bytes[at..at + sync]
+            .copy_from_slice(&crate::measured::FO_SYNCHRONOUS_IO.to_le_bytes());
+        assert_eq!(file.flags() & crate::measured::FO_SYNCHRONOUS_IO, 2, "the flag is 0x2");
+
+        // A synchronous read from 0 of 100 bytes leaves the position at 100.
+        file.advance_position(0, 0, 100);
+        assert_eq!(file.current_byte_offset(), 100);
+        // A read from an explicit offset sets it to offset + moved, which is what the reference does.
+        file.advance_position(0, 4096, 10);
+        assert_eq!(file.current_byte_offset(), 4106);
+        // Paging I/O is not the caller's position and leaves it alone.
+        file.advance_position(crate::measured::IRP_PAGING_IO, 0, 8192);
+        assert_eq!(file.current_byte_offset(), 4106, "paging I/O does not move it");
+
+        // And an asynchronous file object has no position for the driver to keep.
+        let mut non_sync = FileObject { bytes: [0u8; crate::measured::FO_SIZE] };
+        non_sync.advance_position(0, 0, 100);
+        assert_eq!(non_sync.current_byte_offset(), 0, "no FO_SYNCHRONOUS_IO, no advance");
+    }
 }
 
 /// **No pointer is eight bytes wide except on x86-64.**
@@ -967,6 +1053,7 @@ fn no_pointer_field_is_hard_coded_to_eight_bytes() {
         assert!(should_complete(0, IRP_BUFFERED_IO), "buffered I/O still completes here");
         assert_eq!(IRP_DEFER_IO_COMPLETION, 0x800, "measured from ReactOS's iotypes.h:1869");
     }
+
 }
 
     /// **An embedded structure is addressed, not dereferenced.**
