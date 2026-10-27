@@ -22,152 +22,81 @@ not, and how each claim is checked.
 `scripts/gate.sh` runs every suite, clippy, and both driver images; it is the arbiter, and a commit only
 lands with it green.
 
-## What does not work yet
+## What was broken, and what is left
 
-* **The listing's entries have no names** and a zero timestamp on ReactOS.  The *record layout* is proven
-  correct on the host: `the_listing_records_carry_name_inode_and_type` walks the listing over a volume this
-  project formatted and finds `dir` by name, with the right inode and `FILE_ATTRIBUTE_DIRECTORY`.
-* **The directory buffer is wrong, and kernel32 says so precisely.**  A fresh volume, `FindFirstFile`-style
-  enumeration of three entries (`"."`, `".."`, `"hello.txt"`):
+The last ReactOS round (2026-10-28) found and fixed four driver defects and one core defect.  Each is
+listed with the commit and the measurement that closed it, because a fix without a failing case in front of
+it is a claim.
 
-  ```
-  cursor from=0 bytes=312 next=3
-  *** Assertion failed: DirInfo.FullDirInfo->NextEntryOffset == 0
-  ```
+### Fixed, and confirmed on the guest
 
-  -- the assert is in ReactOS's own `dll/win32/kernel32/client/file/find.c:902`, i.e. the *caller* believes
-  the chain should end and does not find the terminator.  `dirquery::place` does zero the last record's
-  `NextEntryOffset` and a host test checks that, so the driver and the caller disagree about something the
-  host tests do not model.  **The arithmetic narrows it usefully**: `record_len` is `align8(94 +
-  name_bytes)`, so `"."` is 96, `".."` is 104 and `"hello.txt"` is 112 -- and 96 + 104 + 112 = **312**,
-  which is both what `place` says it wrote and what the serial trace prints as `IoStatus.Information`.  So
-  the record builder and the reported length agree with each other and with the `BOTH_DIR` layout; the
-  disagreement is in how the caller walks the buffer, not in what was written.
-
-  **A single cause may explain this, the listing names and the read bytes together.**  Every one of those
-  handlers took its buffer from `irp::buffer_of`, which preferred `UserBuffer` on a device created with
-  `DO_BUFFERED_IO` -- so what the driver filled and what the I/O manager handed to the caller were two
-  different buffers, and the caller received uninitialised pool.  That is a wrong length of bytes, a name
-  that is not there, and a `NextEntryOffset` that is not zero, all at once.  Fixed in `4475d87`; whether it
-  removes all three is exactly what a guest run has to say, and this bullet stays until one does.  The
-  "listing's entries have no names" bullet above is the same candidate and should be read together with
-  this one.  **This bullet twice had the wrong shape**: it first said the record layout was
-  proven and the defect must be in ReactOS's display, then it blamed a possible information-class mismatch
-  on my reading rather than on a measurement.  What is actually measured is the line above -- 312 bytes,
-  three entries, no terminator seen -- and the candidates (what `IoStatus.Information` reports versus what
-  the caller walks, and whether the 312-byte buffer is the one we filled) are listed as candidates, not
-  answers.
-* **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
-  `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`; the number printed
-  is larger than any 256 MB volume can be, so either the cast or the value it casts is wrong.
-* **A file read through the driver returns the wrong bytes, and not the same wrong bytes twice.**  The read
-  *length* is right and the read path completes (`read: ino=5 / mounted / inode / done`), but the content is
-  mostly zeros with a few varying bytes: the same 6400-byte file sums to `15469` in one boot and `16529` in
-  the next (expected `372000`), and a 17-byte inline file sums to `275` (expected `1256`) with a head of
-  `00 00 00 00 00 00 00 00 00 00 00 33 4d 52 41 00`.  **Two boots disagreeing rules out a caching
-  artifact**, which is what makes this a defect in the read path rather than in a buffer being reused.  This
-  bullet has now been wrong twice: once as "hangs, then no read IRP arrives" (that was the
-  double-completion bug, fixed) and once as "the first character is the last of the file and the rest is
-  NUL-ish" (an inference from a screenshot, which the probe contradicts).  Measurements:
-  `/var/tmp/vm-work/run3/`.
-
-  **The cause is now known, and it was one line's precedence.**  The volume device is created with
+* **A read returned the right length of the wrong bytes.**  The volume device is created with
   `DO_BUFFERED_IO`, and for a buffered request the I/O manager sets *both* `UserBuffer` and
   `AssociatedIrp.SystemBuffer` (`reactos ntoskrnl/io/iomgr/iofunc.c:542-548`) and copies `SystemBuffer`
   back on completion.  `irp::buffer_of` preferred `UserBuffer`, so the driver filled the caller's address
-  while the caller received the never-written system buffer -- the right length of uninitialised pool,
-  which is exactly "zeros with a few varying bytes, different each boot".  Fixed in `4475d87` (choose by
-  `IRP_BUFFERED_IO`, measured `0x10`), and a second copy of the same function in `dispatch.rs` was removed
-  with it.  **Not yet confirmed on the guest**: the run that found it predates the fix.
-* **Writes work now, with one refusal and one caveat.**  `CreateFile(CREATE_ALWAYS)`, `WriteFile`,
-  `FlushFileBuffers`, an in-place overwrite and `CreateDirectory` all succeed on ReactOS, and the bytes a
-  write produced are read back **byte-exact by the host** from the partition after a clean shutdown and a
-  reboot (`sha256` match on a 6400-byte payload) -- the first time a guest write has been read back and
-  agreed.  Two things remain:
+  while the caller received the never-written system buffer: right length, zeros with a few varying bytes,
+  different every boot (`15469` and `16529` where `372000` was correct).  Fixed in `4475d87`; the guest now
+  gets `sum=372000` and `sum=1256` on the same two files the host reads.  A second copy of that function in
+  `dispatch.rs` was removed with it.
+* **The volume did not survive its own writes.**  `f2fsnt check` found three problems on the partition after
+  a clean shutdown (`"/vmprobe-dir" points at inode 7, which does not exist`), `fsck.f2fs` six, and a second
+  write session took the root inode, after which the volume would not open.  `perform::write` cached one
+  writer while every other mutating path opened its own, so the cached writer's next commit published a
+  checkpoint that omitted their entries -- and the commit *succeeded*, which is why it was silent.  Fixed in
+  `ffe1241`: in `WriteThrough`, the only selectable mode, each write opens, commits and drops its own
+  writer.  The guest now reports **no problems** after a clean shutdown, survives a second write session,
+  and serves every file after a remount.
 
-  * **`DeleteFile` failed on a missing *query*, not a missing delete**, and the first diagnosis here was
-    wrong.  `DeleteFileW` opens the file and calls `NtQueryInformationFile(..., 0x23)` -- class **35**,
-    `FileAttributeTagInformation` -- tolerating only two statuses from it; `query_for` did not serve that
-    class, so the query was refused and `DeleteFile` returned `ERROR_INVALID_PARAMETER` before any
-    disposition was sent.  Measured by disassembling the guest's own `kernel32.dll` and by the fact that
-    no `IRP_MJ_SET_INFORMATION` reaches the driver for a `DeleteFile`.  **The delete path itself was always
-    fine**: class 13 deletes, and the file leaves the medium with the volume still clean.  Class 35 is now
-    served (`7fd323a`); `DeleteFileW` may ask more classes first, so the next guest run decides.
-    Serving `FileDispositionInformationEx` (64) as well was harmless and is kept for modern callers, but it
-    is not what was broken.
-  * **the volume did not survive its own writes, and that is fixed but not yet guest-confirmed.**  The
-    checkpoint dropped the inodes the create path had just made -- `f2fsnt check` found three problems and
-    `fsck.f2fs` six -- and a second write session took the root inode with it, so the next boot could not
-    open the volume.  Cause: `perform::write` cached one writer while every other mutating path opened its
-    own, so the cached writer's next commit published a checkpoint that omitted their entries, and the
-    commit *succeeded*, which is what made it silent.  Fixed in `ffe1241`: in `WriteThrough`, the only
-    selectable mode, each write opens, commits and drops its own writer, so there is one writer at a time.
-    A host test walks write -> create -> write -> remount and fails on the old code.  **A guest run is the
-    only confirmation**, and the image those results came from predates both this and `4475d87`.
+### Fixed, with the reference checker as the evidence
 
-  Before those two fixes the same probe saw every write-intent operation fail with
-  `STATUS_NOT_IMPLEMENTED`, because `repair_at_mount` dirties the volume on every mount and every write path
-  used the strict `Writer::open`: the driver dirtied the volume and then its own write path refused it.
-  `683158e` is that fix.  Two claims this file made before the probe are withdrawn, because it contradicts
-  them: "a *directory* create does work" (`CreateDirectory` failed, and the `/newdir` line was `create
-  resolved`, never a completion) and "`IRP_MJ_WRITE` is never reached`" (for an existing file the open
-  succeeds and `entry major=4` is in the log; the refusal was inside the handler).
-* **File data has round-tripped through a write, and not through a read.**  A write's bytes reach the disc
-  and the host reads them back exactly; a *read through the driver* still has to be measured after
-  `4475d87` fixed which buffer the handler writes into.  Until that run, "read path through NT" stays a
-  claim about the core.
-* **A mount followed by a clean shutdown left the checkpoint's `nat_bits` corrupted -- fixed in `1ed1771`.**
-  `fsck.f2fs -f` on a copy of the post-shutdown partition printed `Info: Corrupted valid nat_bits in
-  checkpoint` and then `Info: Write valid nat_bits in checkpoint`, after which every `[FSCK]` check passed --
-  recoverable, counters consistent, but the checkpoint the driver wrote claimed a bitmap it had not updated.
-  `CP_NAT_BITS_FLAG` tells `fsck` it may trust that summary instead of re-deriving it, and this writer never
-  rewrote it, so the claim was simply false.  The checkpoint now clears the flag.
+* **A mount alone corrupted the checkpoint's `nat_bits` claim.**  `CP_NAT_BITS_FLAG` tells `fsck.f2fs` it
+  may trust the `nat_bits` summary instead of re-deriving it, and this writer never rewrites that summary.
+  Every volume the driver merely mounted came back `Corrupted valid nat_bits` and was repaired.  The
+  checkpoint now clears the flag (`1ed1771`); the guest's state went from 185 to 105 and the line is gone.
+  Worth knowing for the next person: `mkfs.f2fs` **alone** is not a valid control here -- its own image
+  already reads as stale (state 185), and only `mkfs` + `sload.f2fs` (state 181) is.
+* **An in-place overwrite left an extent cache naming the old block.**  `i_ext` is advisory and must agree
+  with `i_addr`; this writer reallocated blocks and never touched it, so `fsck.f2fs` asserted
+  `ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]`.  `rewrite_inode` now drops the cache (`03ef3ad`),
+  in one place rather than at seven call sites.  The oracle test reproduces the guest's exact assert when
+  the fix is reverted and passes with it; **guest confirmation is still owed for this one.**
 
-  **This one was fixed without a VM**, from an image made by `mkfs.f2fs` + `sload.f2fs`: the test mounts it,
-  writes a clean checkpoint through the writer, and asks `fsck.f2fs` -- the reference checker -- for its
-  verdict.  It failed before the fix with fsck's own sentence and passes after it, with state 105 and every
-  `[FSCK]` line `[Ok..]`.  Two measurements from building that fixture: `mkfs.f2fs` **alone** is not a valid
-  control on this f2fs-tools (its own `nat_bits` already read as stale, state 185, before any of our code
-  runs), and the existing oracle tests could never have caught this because they assert on `[Fail` while
-  fsck's complaint is an `Info:` line printed while it silently repairs.
-* **`SET_SECURITY` dereferences the caller's descriptor pointer with no SEH guard.**  Measured, not
-  assumed: ReactOS's `NtSetSecurityObject` puts the **caller's own pointer** into
-  `Parameters.SetSecurity.SecurityDescriptor` (`ntoskrnl/io/iomgr/file.c:1837-1838`) -- no copy, no
-  system buffer, `RequestorMode` set and nothing probed -- and this handler reads the header and the
-  DACL through it directly.  In practice that works, because the IRP is delivered in the calling thread's
-  context, which is how real FSDs live with the same interface.  What is missing is the hostile case: a
-  buggy or malicious caller passing a bad pointer gets a kernel bugcheck instead of an error.
-  **`ProbeForRead` alone would not fix it** -- it raises, and without an exception handler a raise in
-  kernel mode is the same bugcheck -- so the fix is a `__try`/`__except` frame around the read, which is
-  a shim and a design decision rather than a line, and it is not taken here.  Written down because the
-  next reader will otherwise assume a probed pointer, which is what every other handler here has.
-* **What *did* survive a reboot: the driver's own block writes.**  This is the one durability result, and it
-  is narrower than "a write survives".  The host can read the checkpoint *version* out of the image, and on
-  the same volume it goes `1171274375` (host-made, cleanly unmounted) -> `1171274377` after mount + clean
-  shutdown -> `1171274378` after the next boot's mount -- and the next boot *read back* `1171274377`, so the
-  checkpoint the driver wrote was still there.  After the reboot the two host-made files were still present
-  with the same host-side content hashes, and the probe's own files were correctly absent (`ENOENT` /
-  `0xC0000034`).  So: **the driver's writes to the volume persist across a reboot; a user file written
-  through the driver does not, because no user file can be written at all** (see the
-  `STATUS_NOT_IMPLEMENTED` bullet).  The distinction is the whole point -- the first half is evidence, the
-  second half is the bug.
-* **`uf2fs.dll` is a `fmifs` provider, and no `fmifs.dll` has ever loaded it.**  Two separate statements, and
-  the gap between them is the honest state.  It exports `Format` and `Chkdsk` in the **provider** ABI
-  (`PULIB_FORMAT`, 7 arguments; `PULIB_CHKDSK`, 11), which is what ReactOS's `fmifs.dll` actually calls on a
-  provider -- measured from four places, including `init.c:51,54`'s casts and the argument counts pushed at
-  `format.c:120-126`/`chkdsk.c:74-84`.  `fmifs.dll`'s *own* API shapes are exported beside them as
-  `f2fs_uf2fs_fmifs_*`, and `FormatEx`/`ChkdskEx` are deliberately not exported at all, because their
-  provider-side shape is a `// FIXME:` in the header and a guessed stamp is worse than absence.  What that
-  buys, measured under Wine 9.0: `classify` reports `ProcCount=2` (fmifs would recognise it), `Format` writes
-  a volume both `f2fsnt check` and `fsck.f2fs` accept, `Chkdsk` reports 0/1/2 for clean/corrupt/uncheckable,
-  and a 4 MiB image and a 8192-byte cluster are both refused through the callback.  What it does *not* mean:
-  no drive letter was ever formatted, no raw volume (`\\.\X:`) was ever passed, real Windows NT never touched
-  it, and the `PROGRESS`/`TEXTOUTPUT` payload conventions are our reading of the header rather than a
-  measurement.
+### Still open
+
+* **`DeleteFile`** never reaches a delete: `DeleteFileW` opens the file and queries
+  `FileAttributeTagInformation` (class 35), tolerating only two statuses from it, so refusing the *query*
+  produced `ERROR_INVALID_PARAMETER` before any disposition existed.  Class 35 is served now (`7fd323a`),
+  and the delete path itself was always fine -- class 13 deletes, and the file leaves the medium with the
+  volume clean.  `DeleteFileW` may ask further classes first, so the next guest run decides.  (The earlier
+  diagnosis here -- "it sends the Ex disposition class" -- was wrong; a disassembly of the guest's own
+  `kernel32.dll` refuted it.)
+* **The listing's entries had no names, and kernel32 asserted on the directory buffer.**  Both are
+  candidates for the same cause as the read bytes, because the same `buffer_of` fed them -- the caller
+  received uninitialised pool, which is a name that is not there and a `NextEntryOffset` that is not zero at
+  once.  The record builder itself is consistent: `align8(94 + name_bytes)` gives 96 + 104 + 112 = **312**,
+  which is both what `place` reports writing and what the trace prints as `IoStatus.Information`.  Reads are
+  fixed and confirmed; **the listing was not re-tested**, so this stays open rather than claimed.
+* **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
+  `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`.
+* **`SET_SECURITY` reads the caller's descriptor pointer with no SEH guard.**  Measured: ReactOS puts the
+  raw user pointer in `Parameters.SetSecurity.SecurityDescriptor` (`file.c:1837`) with nothing probed.  It
+  works because the IRP arrives in the calling thread's context; a bad pointer bugchecks.  `ProbeForRead`
+  alone would not help -- it raises, and an unhandled raise is the same bugcheck -- so the fix is a
+  `__try`/`__except` frame, which is a shim and a decision rather than a line.
+* **The console never returns to the prompt after a write probe.**  Measured on two images; read-only runs
+  do return, and `VMPROBE4.EXE` is still running at shutdown.  No mechanism established.
+* **Roll-forward recovery** is not implemented: an in-place dentry whose node id the surviving checkpoint no
+  longer maps is not reconciled.  **A third level of indirect nodes** is refused with a clear error rather
+  than approximated, which puts the ceiling at 4 GiB.
+* **No Windows kernel has ever loaded the driver**, and `uf2fs.dll` has never been loaded by a real
+  `fmifs.dll`.  It is a `fmifs` provider now -- `Format` and `Chkdsk` in the measured provider ABI, with
+  `ProcCount=2`, `Format` writing volumes both checkers accept and `Chkdsk` reporting 0/1/2 -- but no drive
+  letter was ever formatted, no raw volume (`\\\\.\\X:`) was ever passed, and the `PROGRESS`/`TEXTOUTPUT`
+  payload conventions are our reading of the header rather than a measurement.
 * **VSS shadow copies, the property page, the libparted plugin** are design-only, deliberately: shadow copy
-  needs an F2FS `FEATURE_*` bit and the decision recorded in `docs/roadmap.md` section 5 is that inventing one
-  is acceptable only if `ALLOWED_WRITE_FEATURES` gates it *and* a stock tool provably refuses the volume --
-  neither of which has been shown, because nothing is implemented.
+  needs an F2FS `FEATURE_*` bit, and `docs/roadmap.md` section 5 records that inventing one is acceptable
+  only if `ALLOWED_WRITE_FEATURES` gates it *and* a stock tool provably refuses the volume -- neither of
+  which has been shown, because nothing is implemented.
 
 ## The rule that took seventy-seven rounds to apply
 
