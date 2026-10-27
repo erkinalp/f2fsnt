@@ -111,6 +111,48 @@ pub struct AttributeTagInformation {
     pub reparse_tag: u32,
 }
 
+/// `FILE_FS_FULL_SIZE_INFORMATION`.
+///
+/// Thirty-two bytes: three counts and two sizes.  **This is the class that reports free space** --
+/// `GetDiskFreeSpaceEx` and `dir` both ask it -- and this driver used to refuse it, which is why the free
+/// figure on ReactOS was an absurd ~1.4e19: nothing was written into the caller's buffer and it printed
+/// whatever was there.  The same shape of defect as `DeleteFile`'s refused query, found by the same method.
+///
+/// `CallerAvailableAllocationUnits` and `ActualAvailableAllocationUnits` are the same number here: this
+/// driver has no per-user quota, so there is nothing for the two to disagree about.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FsFullSizeInformation {
+    /// `TotalAllocationUnits`.
+    pub total_allocation_units: i64,
+    /// `CallerAvailableAllocationUnits`: what this caller may still write.
+    pub caller_available_allocation_units: i64,
+    /// `ActualAvailableAllocationUnits`: what the volume has free.
+    pub actual_available_allocation_units: i64,
+    /// `SectorsPerAllocationUnit`.
+    pub sectors_per_allocation_unit: u32,
+    /// `BytesPerSector`.
+    pub bytes_per_sector: u32,
+}
+
+impl FsFullSizeInformation {
+    /// Encodes the structure.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        for v in [
+            self.total_allocation_units,
+            self.caller_available_allocation_units,
+            self.actual_available_allocation_units,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.sectors_per_allocation_unit.to_le_bytes());
+        out.extend_from_slice(&self.bytes_per_sector.to_le_bytes());
+        out
+    }
+}
+
 impl AttributeTagInformation {
     /// Encodes the structure: eight bytes, attributes then tag.
     #[must_use]

@@ -79,6 +79,8 @@ pub enum Query {
     Name,
     /// `FileFsSizeInformation`, whose units are the volume's rather than bytes.
     FsSize,
+    /// `FileFsFullSizeInformation`, which is where a caller reads free space from.
+    FsFullSize,
     /// `FileFsVolumeInformation`.
     FsVolume,
     /// `FileFsAttributeInformation`.
@@ -127,6 +129,7 @@ pub const fn size_of_query(query: Query) -> usize {
         // Volume classes are served by `serve_volume`, and their fixed parts are here for a
         // caller sizing a retry.  The label and the file-system name are variable.
         Query::FsSize => 24,
+        Query::FsFullSize => 32,
         Query::FsDevice => 8,
         Query::FsVolume => 18,
         Query::FsAttribute => 12,
@@ -176,6 +179,14 @@ pub struct VolumeFacts {
 pub fn serve_volume(query: Query, facts: &VolumeFacts, buffer: &mut [u8]) -> Served {
     use crate::info::{FsAttributeInformation, FsDeviceInformation, FsSizeInformation, FsVolumeInformation};
     let bytes: Vec<u8> = match query {
+        Query::FsFullSize => crate::info::FsFullSizeInformation {
+            total_allocation_units: facts.total_units as i64,
+            caller_available_allocation_units: facts.available_units as i64,
+            actual_available_allocation_units: facts.available_units as i64,
+            sectors_per_allocation_unit: facts.sectors_per_unit,
+            bytes_per_sector: facts.bytes_per_sector,
+        }
+        .encode(),
         Query::FsSize => FsSizeInformation {
             total_allocation_units: facts.total_units as i64,
             available_allocation_units: facts.available_units as i64,
@@ -244,7 +255,9 @@ pub fn serve(query: Query, facts: &FileFacts, buffer: &mut [u8]) -> Served {
         Query::Name => crate::info::NameInformation { file_name: Vec::new() }.encode(),
         // A volume class belongs to `serve_volume`.  This function refuses it rather than
         // answering something of the wrong shape, and the two functions are exact inverses.
-        Query::FsSize | Query::FsVolume | Query::FsAttribute | Query::FsDevice => {
+        Query::FsSize | Query::FsFullSize | Query::FsVolume | Query::FsAttribute | Query::FsDevice => {
+            // Volume queries are answered by `serve_volume`; reaching here means a caller asked one
+            // through the wrong path, and a zero-size answer is the honest one.
             return Served::needs(0);
         }
     };
@@ -473,6 +486,28 @@ mod tests {
         assert_eq!(&buffer[8..16], &40000i64.to_le_bytes(), "AvailableAllocationUnits");
         assert_eq!(&buffer[16..20], &8u32.to_le_bytes(), "SectorsPerAllocationUnit");
         assert_eq!(&buffer[20..24], &512u32.to_le_bytes(), "BytesPerSector");
+
+        // The full-size class: 32 bytes, and **this** is where free space comes from.  Refusing it is
+        // what made `dir` print an absurd figure on ReactOS -- nothing was written and the caller
+        // printed whatever its buffer held, exactly the way `DeleteFile` failed on a refused query.
+        assert_eq!(size_of_query(Query::FsFullSize), 32);
+        let mut full = vec![0u8; 32];
+        let served = serve_volume(Query::FsFullSize, &facts, &mut full);
+        assert_eq!(served.status, status::STATUS_SUCCESS);
+        assert_eq!(served.information, 32);
+        assert_eq!(&full[..8], &65536i64.to_le_bytes(), "TotalAllocationUnits");
+        assert_eq!(
+            &full[8..16],
+            &40000i64.to_le_bytes(),
+            "CallerAvailableAllocationUnits: no quotas, so this is the volume's free figure"
+        );
+        assert_eq!(&full[16..24], &40000i64.to_le_bytes(), "ActualAvailableAllocationUnits");
+        assert_eq!(&full[24..28], &8u32.to_le_bytes(), "SectorsPerAllocationUnit");
+        assert_eq!(&full[28..32], &512u32.to_le_bytes(), "BytesPerSector");
+        // The number a caller prints: free units times bytes per unit.  40000 * 8 * 512 = 160 MiB,
+        // which is a plausible free figure for a 256 MiB volume -- and nothing like 1.4e19.
+        let free_bytes = 40000u64 * 8 * 512;
+        assert_eq!(free_bytes, 163_840_000);
 
         // The label class: 18 bytes plus the label, and nothing partial.
         let want = 18 + 12;

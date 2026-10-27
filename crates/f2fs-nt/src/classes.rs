@@ -112,6 +112,8 @@ pub const fn query_for(class: u32) -> Option<Query> {
 pub const fn volume_query_for(class: u32) -> Option<Query> {
     match class {
         FILE_FS_SIZE_INFORMATION => Some(Query::FsSize),
+        // The class that reports free space.  Refusing it is what made `dir` print an absurd figure.
+        FILE_FS_FULL_SIZE_INFORMATION => Some(Query::FsFullSize),
         FILE_FS_VOLUME_INFORMATION => Some(Query::FsVolume),
         FILE_FS_ATTRIBUTE_INFORMATION => Some(Query::FsAttribute),
         FILE_FS_DEVICE_INFORMATION => Some(Query::FsDevice),
@@ -216,6 +218,7 @@ mod tests {
         assert_eq!(query_for(FILE_NAME_INFORMATION), Some(Query::Name));
 
         assert_eq!(volume_query_for(FILE_FS_SIZE_INFORMATION), Some(Query::FsSize));
+        assert_eq!(volume_query_for(FILE_FS_FULL_SIZE_INFORMATION), Some(Query::FsFullSize));
         assert_eq!(volume_query_for(FILE_FS_VOLUME_INFORMATION), Some(Query::FsVolume));
         assert_eq!(volume_query_for(FILE_FS_ATTRIBUTE_INFORMATION), Some(Query::FsAttribute));
         assert_eq!(volume_query_for(FILE_FS_DEVICE_INFORMATION), Some(Query::FsDevice));
@@ -233,15 +236,17 @@ mod tests {
         for class in [0u32, FILE_DISPOSITION_INFORMATION, FILE_ID_BOTH_DIRECTORY_INFORMATION, 9999] {
             assert_eq!(query_for(class), None, "class {class}");
         }
-        assert_eq!(volume_query_for(FILE_FS_FULL_SIZE_INFORMATION), None);
+        // Free space's class is answered now; the control class still is not.
+        assert_eq!(volume_query_for(FILE_FS_FULL_SIZE_INFORMATION), Some(Query::FsFullSize));
+        assert_eq!(volume_query_for(FILE_FS_CONTROL_INFORMATION), None);
         assert_eq!(unserved_class() as u32, 0xC000_0003, "STATUS_INVALID_INFO_CLASS");
     }
 
     /// The Ex class's flag word, decoded.
     ///
-    /// Class 13 carries one byte ("delete?"); class 64 carries a dword of flags, and `DeleteFile` on
-    /// ReactOS uses class 64 -- which is why serving only 13 refused every delete with
-    /// `STATUS_INVALID_INFO_CLASS`.
+    /// Class 13 carries one byte ("delete?"); class 64 carries a dword of flags.  Serving 64 as well is
+    /// for modern callers -- **it is not what fixed `DeleteFile` on ReactOS**, which never sent a
+    /// disposition at all (see `FILE_ATTRIBUTE_TAG_INFORMATION`).
     #[test]
     fn the_disposition_flags_decode_to_delete_or_a_named_refusal() {
         assert_eq!(disposition_ex(FILE_DISPOSITION_FLAG_DELETE), Ok(true));
