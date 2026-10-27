@@ -604,6 +604,33 @@ pub unsafe fn unpack<'a>(irp: *mut c_void) -> Option<(&'a mut Irp, &'a mut IoSta
 /// `irp` must own the buffer it names, for `length` writable bytes, for the request's duration.
 pub const IRP_BUFFERED_IO: u32 = 0x10;
 
+/// Whether the driver should call `IoCompleteRequest` for a finished request.
+///
+/// Two reasons not to: the handler said the request is still pending, or the caller marked it
+/// [`IRP_DEFER_IO_COMPLETION`] and will complete it itself.  Everything else this driver answers is
+/// completed here, once.
+///
+/// Kept as a pure function because it is the whole of the portability argument: Windows never sets the
+/// flag, so the rule there is just "complete"; ReactOS sets it for the deferred synchronous paths and
+/// completes them itself.
+#[must_use]
+pub const fn should_complete(status: i32, flags: u32) -> bool {
+    status != crate::status::STATUS_PENDING && flags & IRP_DEFER_IO_COMPLETION == 0
+}
+
+/// `IRP_DEFER_IO_COMPLETION`: **the caller will complete this IRP itself**, so the driver must not.
+///
+/// A ReactOS flag (`sdk/include/xdk/iotypes.h:1869`, measured `0x00000800`), not an NT one.  Its meaning
+/// is in `IopPerformSynchronousRequest` (`ntoskrnl/io/iomgr/iofunc.c:145-160`): when the caller passed
+/// `Deferred` and the dispatch routine returns anything other than `STATUS_PENDING`, the I/O manager
+/// completes the request with `IopCompleteRequest` itself.  `NtReadFile` and `NtQueryDirectoryFile` pass
+/// `Deferred = TRUE`; `NtLockFile` passes `FALSE`.
+///
+/// So a driver that always calls `IoCompleteRequest` -- which is what Windows requires, and what every
+/// real filesystem does -- would complete a deferred request twice on ReactOS.  Checking this flag is what
+/// makes one body correct on both: complete unless the caller said it would.
+pub const IRP_DEFER_IO_COMPLETION: u32 = 0x0800;
+
 /// The caller's buffer for a request, chosen by **which field the I/O manager filled**, not by which
 /// happens to be non-null.
 ///
@@ -851,6 +878,30 @@ fn no_pointer_field_is_hard_coded_to_eight_bytes() {
         !body.contains("+ 8]"),
         "a pointer-sized slice is hard-coded to eight bytes; use size_of::<usize>()"
     );
+
+    /// When this driver completes a request, and when the caller said it would.
+    ///
+    /// The rule matters because the two kernels disagree: Windows has no deferred-completion contract and
+    /// expects the driver to complete everything, while ReactOS sets `IRP_DEFER_IO_COMPLETION` on its
+    /// synchronous paths and completes those itself (`iofunc.c:145-160`).  Completing a deferred request
+    /// as well would complete it twice.
+    #[test]
+    fn completion_is_skipped_only_when_the_caller_said_it_would_complete() {
+        // The ordinary case: the driver answers and completes.
+        assert!(should_complete(0, 0), "a plain success is completed here");
+        assert!(should_complete(0xC000_0001u32 as i32, 0), "so is a failure");
+        // Still pending: the completion is somebody else's, and will happen later.
+        assert!(!should_complete(crate::status::STATUS_PENDING, 0), "pending is not completed here");
+        // Deferred: ReactOS completes it as soon as the dispatch routine returns non-pending.
+        assert!(
+            !should_complete(0, IRP_DEFER_IO_COMPLETION),
+            "a deferred request must not be completed by the driver as well"
+        );
+        // And the flag is independent of the buffered one, which lives in the same word.
+        assert!(!should_complete(0, IRP_DEFER_IO_COMPLETION | IRP_BUFFERED_IO));
+        assert!(should_complete(0, IRP_BUFFERED_IO), "buffered I/O still completes here");
+        assert_eq!(IRP_DEFER_IO_COMPLETION, 0x800, "measured from ReactOS's iotypes.h:1869");
+    }
 }
 
     /// **An embedded structure is addressed, not dereferenced.**

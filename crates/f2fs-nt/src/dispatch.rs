@@ -1240,19 +1240,21 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
         Some(status) => status,
         None => unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) },
     };
-    // **The one place an IRP is completed.**
+    // **The one place this driver completes an IRP**, with one exception.
     //
-    // Every handler fills `IoStatus` and returns; none of them called `IoCompleteRequest`, and for a long
-    // time nothing in this driver did except `verify_volume`.  That produced a driver which *appears* to
-    // work: ReactOS's synchronous path reads `Irp->IoStatus` when a dispatch routine does not return
-    // `STATUS_PENDING`, so callers got the right status and data while the IRP was never completed -- its
-    // completion routines never ran, its file object was never dereferenced, and the request was never
-    // freed.  Asynchronous I/O would have hung forever, and the visible symptom was a probe process that
-    // printed all of its results and never exited (`VMPROBE4.EXE is still RUNNING` at shutdown).
+    // Every handler fills `IoStatus` through `irp::finish` and returns; none of them calls
+    // `IoCompleteRequest`.  On ReactOS that mostly worked, and the reason is worth knowing: for a
+    // *deferred* request the I/O manager completes the IRP itself when the dispatch routine returns
+    // anything but `STATUS_PENDING` (`IopPerformSynchronousRequest`, `iofunc.c:145-160`), and
+    // `NtReadFile`/`NtQueryDirectoryFile` are deferred.  The requests that are **not** deferred --
+    // `NtLockFile`, and the create/close/set-information paths -- were left uncompleted, which leaks them:
+    // completion routines never run, the file object is never dereferenced, and asynchronous I/O hangs.
+    // On Windows the contract is unconditional -- a driver completes its own IRPs -- and no such flag
+    // exists, so a driver that leaned on ReactOS's behaviour would hang there.
     //
-    // Completing here, once, for every major, is the contract.  A handler that ever needs to return
-    // `STATUS_PENDING` is left alone, because then the completion is somebody else's.
-    if status != ffi::STATUS_PENDING {
+    // So: complete, unless the caller said it would.  `should_complete` is that decision, in one tested
+    // place, and `verify_volume` no longer completes privately (that would be the second completion).
+    if crate::irp::should_complete(status, irp.flags()) {
         // SAFETY: the handler has finished with the IRP, `IO_NO_INCREMENT` is the boost a filesystem
         // passes when no thread is waiting, and nothing may touch the IRP after this.
         unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
