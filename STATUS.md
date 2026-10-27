@@ -24,11 +24,25 @@ lands with it green.
 
 ## What does not work yet
 
-* **The listing's entries have no names** and a zero timestamp on ReactOS.  The records themselves are
-  **proven correct on the host**: `the_listing_records_carry_name_inode_and_type` walks the listing over a
-  volume this project formatted and finds `dir` by name, with the right inode and
-  `FILE_ATTRIBUTE_DIRECTORY`.  So what `dir` prints is not what the driver builds -- the defect is between
-  the record and ReactOS's display, not in the layout.
+* **The listing's entries have no names** and a zero timestamp on ReactOS.  The *record layout* is proven
+  correct on the host: `the_listing_records_carry_name_inode_and_type` walks the listing over a volume this
+  project formatted and finds `dir` by name, with the right inode and `FILE_ATTRIBUTE_DIRECTORY`.
+* **The directory buffer itself is not proven correct, and ReactOS says so.**  A guest run on 2026-10-27
+  stopped on ReactOS's own invariant:
+
+  ```
+  *** Assertion failed: DirInfo.FullDirInfo->NextEntryOffset == 0
+  ```
+
+  followed by a last-chance page fault inside `ObOpenObjectByName -> IopQueryAttributesFile ->
+  NtQueryAttributesFile` (`/var/tmp/vm-work/run1/serial-phase1-assert-fault.log`).  The invariant is that the
+  **last** record in a directory-information buffer terminates the chain; `dirquery::place` does zero that
+  field and a host test checks it, so the host tests and the kernel disagree about something the tests do not
+  model.  Two candidates, and this is not yet resolved: the class asked for (`serves_directory` accepts only
+  `FILE_BOTH_DIRECTORY_INFORMATION`, so any other class is refused, and how ReactOS reacts to that refusal is
+  the guest's behaviour, not ours) and the length reported in `IoStatus.Information` versus what the caller
+  believes it received.  The earlier claim that "the defect is between the record and ReactOS's display, not
+  in the layout" is therefore withdrawn: a kernel assert is evidence about the buffer, not the display.
 * **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
   `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`; the number printed
   is larger than any 256 MB volume can be, so either the cast or the value it casts is wrong.
