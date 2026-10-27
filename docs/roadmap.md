@@ -49,6 +49,29 @@ by the volume:
 * Everything still opens the volume read-only on a dirty volume, so the write-back state never outlives a
   mount.
 
+### Write-back, attempt 1: the write path is the easy half
+
+The first attempt did exactly what the design says -- one writer in the device extension, `write` stopping at
+`write_at`, `flush` committing then flushing the device -- and **three tests failed immediately**, which is
+what they were for:
+
+```
+perform::tests::writing_a_file_round_trips_and_extends          FAILED
+perform::tests::setting_the_end_of_file_shrinks_and_extends     FAILED
+perform::tests::a_write_survives_a_clean_shutdown               FAILED
+```
+
+The reason is not a bug in the change but a consequence of it: `perform::read` mounts a **fresh** `F2fs` from
+the checkpoint on every call (`Mount::open`), so once writes stop being checkpointed, a read cannot see them.
+Write-back is therefore not "stop committing" -- it is **read-your-own-writes**, and that means the read path
+has to consult the same writer: `read` takes the state, not the context, and asks the live `F2fs` when one is
+open.
+
+That is the next step, and it is a bigger one than the write path alone: every read site (the query handlers,
+the directory enumeration, the `read` the tests use) has to go through the state.  The change was reverted to
+the last green commit rather than left half-applied, which is the rule this project follows for rewrites --
+and the three ordering tests that caught it are now permanent.
+
 Durability policy (the part left to me): NT's semantics are that a write is durable when
 `FlushFileBuffers` returns, not when `WriteFile` does, so write-back is what the platform actually asks for.
 The tests to write first, because they are the ones that fail loudly if the ordering is wrong: write, flush,
