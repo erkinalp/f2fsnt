@@ -1,0 +1,4 @@
+# Nothing here.  The absence of the main workspace's kernel flags is the point: this target builds a user-mode
+# DLL, and inheriting `--entry,DriverEntry` / `-nostdlib` / `-lntoskrnl` is what made the first attempt fail to
+# link (`undefined reference to atexit`).
+[target.i686-pc-windows-gnu]

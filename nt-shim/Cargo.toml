@@ -1,0 +1,22 @@
+# A separate workspace on purpose.  The main one carries kernel link flags for `i686-pc-windows-gnu`
+# (`--entry,DriverEntry`, `-nostdlib`, `-lntoskrnl`) because `f2fs-nt` is a driver, and cargo has no per-package
+# rustflags -- so anything built for that target from there inherits them.  A user-mode DLL needs the opposite of
+# every one of those, so it gets its own workspace with its own config and a path dependency on the crates it
+# reuses.  The logic stays in `f2fs-core`; only the entry points live here.
+[package]
+name = "uf2fs"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+name = "uf2fs"
+crate-type = ["cdylib"]
+
+[dependencies]
+f2fs-core = { path = "../crates/f2fs-core" }
+f2fs-host = { path = "../crates/f2fs-host" }
+f2fs-cli = { path = "../crates/f2fs-cli" }
+
+[workspace]

@@ -145,17 +145,17 @@ So: greyed out with a reason, `-s` offered honestly, geometry reported and valid
 actually conflict.  Note also that the *kernel* rediscovers the discard geometry at mount time, so
 none of this is a promise the on-disk format has to keep.
 
-### What of `uf2fs.dll` is verifiable here (measured 2026-10-27)
+### What of `uf2fs.dll` is verifiable here (corrected 2026-10-27)
 
-A DLL **builds**: `i686-w64-mingw32-gcc -shared` produces a working 84 KB DLL from this tree, so the wrapper is
-not blocked on a toolchain.  It is blocked on a **runner**: there is no `wine`, no `wine64` and no `wine-stable`
-on this host, and installing one needs a package manager this session does not have.
+A DLL **builds and runs**: a mingw `toy.dll` exporting `F2fsProbe()` was loaded by a host `.exe` under
+**Proton 9.0 (Beta)** and returned 42.  The earlier entry here said there was no Wine; that was wrong, because
+it checked `wine` in `PATH` and missed the Proton runtimes.
 
-So the position is: the **logic** is verifiable and is verified -- `f2fsnt fsck`, `f2fsnt repair` and the
-differential harness all run natively -- and the **shim** that `fmifs.dll` would call is buildable but not
-exercisable.  Per the objective's own rule ("only as far as is verifiable here"), the shim is not written yet.
-When a runner exists, it is a thin export of two functions over the CLI's entry points, and the value of
-writing it before then would be the appearance of a capability rather than the capability.
+So the wrapper is verifiable, and `nt-shim/` holds the crate -- in its own workspace, because the main one
+carries the driver's kernel link flags for this target and a user-mode DLL inherits every one of them.  It
+does not link yet: `undefined reference to atexit` out of `std`'s thread-local guard, with `libmsvcrt.a`
+providing that symbol, so it is a link-resolution problem rather than a missing one.  That is the next step, and
+it is a toolchain issue with a known shape rather than an open question of design.
 
 **`ChkdskEx`** is the piece that does not exist at all: `f2fs-core` refuses a corrupt volume on mount,
 but there is no repair path.  The specification is `fsck.f2fs` itself -- its source is in `recon/fsck.c`
