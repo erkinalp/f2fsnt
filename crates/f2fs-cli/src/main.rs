@@ -132,6 +132,19 @@ fn dispatch() -> CliResult<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        // Deliberately destructive: exists for the differential harness, so that it does not carry its own
+        // copy of the on-disk layout.
+        "corrupt" => {
+            let class = flags
+                .iter()
+                .find_map(|f| f.strip_prefix("--class="))
+                .ok_or_else(|| String::from("corrupt: --class=<name> is required"))?;
+            let path = pos
+                .first()
+                .ok_or_else(|| String::from("corrupt: a volume path is required"))?;
+            f2fs_cli::corrupt(std::path::Path::new(path), class)?;
+            Ok(ExitCode::SUCCESS)
+        }
         "repair" => {
             let path = pos
                 .first()

@@ -97,6 +97,8 @@ pub use hash::{dentry_hash, tea_hash_name};
 pub use mutate::RepairReport;
 pub use mutate::{max_inline_content, Writer};
 pub use nat::Nat;
+pub use layout::{NAT_ENTRY_PER_BLOCK};
+pub use layout::F2fsNatEntry;
 pub use dir::FileType;
 pub use format::{format, FormatOptions, FormatReport};
 pub use fs::{BlockRef, DirEntry, F2fs, Inode};

@@ -53,40 +53,12 @@ CP=$(get_area cp); SIT=$(get_area sit); NAT=$(get_area nat); MAIN=$(get_area mai
 [[ -n $CP && -n $SIT && -n $NAT && -n $MAIN ]] || {
     printf 'fsck-differential: could not read the layout from `f2fsnt info`: %s\n' "$areas" >&2; exit 2; }
 
-BLK=4096
 corrupt() {
-    # $1 = class, $2 = image
-    local class=$1 img=$2
-    python3 - "$class" "$img" "$CP" "$SIT" "$NAT" "$MAIN" "$BLK" <<'PY'
-import sys
-cls, img = sys.argv[1], sys.argv[2]
-cp, sit, nat, main, blk = (int(x) for x in sys.argv[3:8])
-def poke(off, data):
-    with open(img, "r+b") as f:
-        f.seek(off); f.write(data)
-if cls == "sit-valid-map":
-    # The first SIT entry's valid_map disagrees with its own vblocks count: no loss-free way to decide which
-    # half is right, which is what makes it a structural contradiction rather than a repairable one.
-    poke(sit * blk + 2, b"\x0f")
-elif cls == "checkpoint-body":
-    # Inside the checkpoint block, so the CRC no longer matches what it describes.
-    poke(cp * blk + 0x10, b"\xa5")
-# `superblock-magic` is deliberately absent.  Measured on a 64 MiB `mkfs.f2fs` volume: only offset 1024
-# carries the magic (2048, 4096 and 8192 are zero), and zeroing 1024 leaves **both** tools reading the volume
-# happily.  So it is not a corruption either of them treats as one, and a case where both agree is a case that
-# tests nothing.
-elif cls == "nat-block-address":
-    # A NAT entry pointing past the end of the volume.  Entry 0 is the *first slot of the first NAT block*,
-    # which is nid 0 -- a reserved entry nothing reads, so both tools are right to call this clean and the case
-    # tests nothing yet.  Aiming it at a live nid needs the per-block slot arithmetic; recorded as an open item
-    # rather than left looking like coverage.
-    poke(nat * blk, b"\xff\xff\xff\xf0")
-elif cls == "first-main-block":
-    # The first main-area block, which holds the data summary for a freshly made volume.
-    poke(main * blk, b"\x00" * 64)
-else:
-    sys.exit("unknown corruption class: " + cls)
-PY
+    # One implementation of "what a corruption is", and it is the CLI's: the offsets come from the core, so this
+    # script never carries a copy of the on-disk layout.  That is the point -- every hand-written offset in this
+    # project has eventually been wrong.
+    "$CLI" corrupt --class="$1" "$2" >/dev/null || {
+        printf 'fsck-differential: corrupting %s failed for class %s\n' "$2" "$1" >&2; return 1; }
 }
 
 classify_ours() {   # $1 = image
@@ -118,9 +90,10 @@ printf 'fsck-differential: a fresh image is clean in both tools\n\n'
 # comes back as a surprise.
 declare -A EXPLAINED=(
     [sit-valid-map]="the checkpoint's SIT journal overrides the SIT area, so a stale area entry is normal to us and suspicious to fsck.f2fs"
+    [truncate]="we validate that the device holds the main area its superblock describes; fsck.f2fs does not check the device size, so half an image still passes it"
 )
 
-CLASSES=(sit-valid-map checkpoint-body nat-block-address first-main-block)
+CLASSES=(root-inode-block sit-valid-map checkpoint-body truncate)
 [[ -n $ONLY ]] && CLASSES=("$ONLY")
 
 printf '%-20s %-8s %-8s %s\n' class ours theirs verdict

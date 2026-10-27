@@ -357,6 +357,74 @@ pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
 /// # Errors
 /// Mount, I/O and corruption errors, plus [`f2fs_core::Error::NeedsRepair`] when the checkpoint counters
 /// disagree with the SIT -- a volume that `repair` can settle.
+/// Corrupt a volume **deliberately**, for the differential harness.
+///
+/// This exists so that the harness does not carry its own copy of the on-disk layout.  Every offset here comes
+/// from the core -- the SIT area from the geometry, a NAT slot from `Nat::block_offset`/`block_addr` -- because
+/// this project has repeatedly found that hand-written offsets are wrong (four of them, during development of
+/// the boot reader alone, and the feature word was the memorable one: 0x884, not 0x6C).
+///
+/// It is destructive by design and says so.  The classes are chosen to be things a checker *should* notice, so
+/// that "both tools call it clean" is a finding rather than an accident of where a byte landed.
+///
+/// # Errors
+/// Whatever reading the volume reports, or an unknown class name.
+pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
+    let dev = f2fs_host::FileDevice::open(path, true)?;
+    let sb = f2fs_core::Superblock::read(&dev).map_err(|e| format!("corrupt: {e}"))?;
+    let geo = sb.geometry;
+    let ck = f2fs_core::Checkpoint::read(&dev, &sb).map_err(|e| format!("corrupt: {e}"))?;
+    let blk = f2fs_core::BLK_SIZE as u64;
+    let mut block = vec![0u8; f2fs_core::BLK_SIZE];
+    match class {
+        // The first SIT entry's `valid_map` disagreeing with its own count.
+        "sit-valid-map" => {
+            dev.read_block(u64::from(geo.sit_blkaddr), &mut block).map_err(|e| format!("corrupt: {e}"))?;
+            block[2] ^= 0x0f;
+            dev.write_block(u64::from(geo.sit_blkaddr), &block).map_err(|e| format!("corrupt: {e}"))?;
+        }
+        // A byte inside the checkpoint block, so its CRC no longer describes it.
+        "checkpoint-body" => {
+            dev.read_block(u64::from(geo.cp_blkaddr), &mut block).map_err(|e| format!("corrupt: {e}"))?;
+            block[0x10] ^= 0xa5;
+            dev.write_block(u64::from(geo.cp_blkaddr), &block).map_err(|e| format!("corrupt: {e}"))?;
+        }
+        // **The root inode's node block**, found the way a reader finds it: through the NAT *with the journal
+        // applied*.  Corrupting the NAT area instead was a case that tested nothing -- the checkpoint's NAT
+        // journal overrides the area, exactly as the SIT journal overrides the SIT, so both tools were right to
+        // call it clean.  This corrupts what the journal actually points at.
+        "root-inode-block" => {
+            let nat = f2fs_core::Nat::new(ck.nat_journal(&dev).map_err(|e| format!("corrupt: {e}"))?);
+            let entry = nat
+                .entry(&dev, &geo, &ck, 3)
+                .map_err(|e| format!("corrupt: no NAT entry for the root inode: {e}"))?;
+            let addr = entry.block_addr;
+            if addr == 0 || addr == u32::MAX {
+                return Err(format!("corrupt: the root inode has no block (addr {addr:#x})").into());
+            }
+            dev.read_block(u64::from(addr), &mut block).map_err(|e| format!("corrupt: {e}"))?;
+            // `i_mode` is the first field of the inode; zeroing it makes the root a node with no type at all.
+            block[0] = 0;
+            block[1] = 0;
+            dev.write_block(u64::from(addr), &block).map_err(|e| format!("corrupt: {e}"))?;
+            let _ = &mut block;
+        }
+        // Half the image: the tail of the volume is simply not there, which is what an interrupted write to a
+        // device image looks like.
+        "truncate" => {
+            drop(block);
+            drop(dev);
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            let len = f.metadata()?.len();
+            f.set_len(len / 2)?;
+            return Ok(());
+        }
+        other => return Err(format!("corrupt: unknown class {other}").into()),
+    }
+    let _ = blk;
+    Ok(())
+}
+
 pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
     let fs = F2fs::mount(dev)?;
     let g = *fs.geometry();
@@ -402,6 +470,18 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
                 continue;
             }
         };
+        // A node with no file type is not a file, a directory or anything else a tree can contain: `i_mode`'s
+        // type bits are zero.  `fsck.f2fs` calls this an unreachable-NAT and SIT-bitmap failure; from the tree's
+        // side it is simply an inode that cannot be classified, which is the cheaper and more direct report.
+        if inode.file_type() == f2fs_core::FileType::Unknown {
+            report(
+                &mut problems,
+                format!("{path}: inode {ino} has no file type (i_mode {:#o})", inode.mode()),
+            );
+        }
+        if inode.links() == 0 {
+            report(&mut problems, format!("{path}: inode {ino} has no links"));
+        }
         bytes += inode.size();
         // 3. Every block the inode points at must be live in the SIT.
         //
