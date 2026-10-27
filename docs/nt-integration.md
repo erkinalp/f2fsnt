@@ -552,18 +552,26 @@ The core is verified against real `mkfs.f2fs`/`sload.f2fs` images with
 
 The driver **has run on a real NT-family kernel**, ReactOS 0.4.16-i386 under QEMU, and
 `docs/vm-evidence.md` is the transcript rather than a summary: it loads and registers, a volume is
-offered and mounted (`STATUS_SUCCESS` after nineteen block reads at the on-disk offsets), `dir D:\`
-lists the root, and a file is opened and read through `IRP_MJ_READ` until the console prints it.
-Both images link -- x86-64 through the gate, i386 through `scripts/build-driver.sh` (765021 bytes,
-`machine=0x14c`, `subsystem=1`, 17 `ntoskrnl` imports).
+offered and mounted (`STATUS_SUCCESS` after nineteen block reads at the on-disk offsets), a
+directory's records are correct when enumerated directly, a file's bytes come back through
+`IRP_MJ_READ` matching the host's byte for byte, a written file's bytes are read back by the host
+byte-exact after a clean shutdown and reboot, and `DeleteFile` removes a name from the medium with
+the volume clean.  Both images link -- x86-64 through the gate, i386 through
+`scripts/build-driver.sh` (`machine=0x14c`, `subsystem=1`, 17 `ntoskrnl` imports).
+
+**One sentence here used to say `dir D:\` lists the root, and it was false**: `dir` asserted in
+ReactOS's own `find.c` because the driver ignored `ReturnSingleEntry` and answered with the whole
+directory.  The records were right; the protocol was not.  That is fixed and awaiting its
+confirming boot, which is why the sentence above says "enumerated directly" rather than "`dir`".
 
 This paragraph used to say the driver was "not yet verified on a real ReactOS or Windows kernel:
 there is no such host on this machine", with `cargo check` as the strongest signal.  That was true
 when it was written and stopped being true when the VM came up; leaving it would have told a reader
 the opposite of the project's best evidence.
 
-What that evidence does **not** cover: a write surviving a remount, and Windows itself -- ReactOS is
-the NT-family kernel, not Windows.  `docs/verification.md` is the register; the status of each claim
+What that evidence does **not** cover: Windows itself -- ReactOS is the NT-family kernel, not
+Windows -- and the fixes landed after the last boot, which `STATUS.md` lists as awaiting
+confirmation rather than counting as working.  `docs/verification.md` is the register; the status of each claim
 is tracked there rather than asserted here.
 
 ## 3.1 Who loads the driver, and why the start type is 0
