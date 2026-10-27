@@ -79,32 +79,36 @@ lands with it green.
   which is exactly "zeros with a few varying bytes, different each boot".  Fixed in `4475d87` (choose by
   `IRP_BUFFERED_IO`, measured `0x10`), and a second copy of the same function in `dispatch.rs` was removed
   with it.  **Not yet confirmed on the guest**: the run that found it predates the fix.
-* **Every write-intent operation fails, with `STATUS_NOT_IMPLEMENTED` -- and the cause is ours.**  In-guest,
-  by a probe program rather than through `cmd`:
+* **Writes work now, with one refusal and one caveat.**  `CreateFile(CREATE_ALWAYS)`, `WriteFile`,
+  `FlushFileBuffers`, an in-place overwrite and `CreateDirectory` all succeed on ReactOS, and the bytes a
+  write produced are read back **byte-exact by the host** from the partition after a clean shutdown and a
+  reboot (`sha256` match on a 6400-byte payload) -- the first time a guest write has been read back and
+  agreed.  Two things remain:
 
-  ```
-  [A] CreateFile CREATE_ALWAYS        FAILED err=1 ntstatus=0xc0000002
-  [B] CreateFile GENERIC_WRITE big.txt handle=0000007c
-  [B2] WriteFile                       FAILED err=1 ntstatus=0xc0000002
-  [C] CreateDirectory                  FAILED err=1 ntstatus=0xc0000002
-  ```
+  * **`DeleteFile` is refused**, with `STATUS_INVALID_INFO_CLASS`: the handler serves only
+    `FILE_DISPOSITION_INFORMATION` (class 13) and ReactOS asks for another class.  A missing class, not a
+    missing operation.
+  * **the volume did not survive its own writes, and that is fixed but not yet guest-confirmed.**  The
+    checkpoint dropped the inodes the create path had just made -- `f2fsnt check` found three problems and
+    `fsck.f2fs` six -- and a second write session took the root inode with it, so the next boot could not
+    open the volume.  Cause: `perform::write` cached one writer while every other mutating path opened its
+    own, so the cached writer's next commit published a checkpoint that omitted their entries, and the
+    commit *succeeded*, which is what made it silent.  Fixed in `ffe1241`: in `WriteThrough`, the only
+    selectable mode, each write opens, commits and drops its own writer, so there is one writer at a time.
+    A host test walks write -> create -> write -> remount and fails on the old code.  **A guest run is the
+    only confirmation**, and the image those results came from predates both this and `4475d87`.
 
-  The mechanism was then measured on the host, on the same volume: `repair_at_mount` calls
-  `writer.checkpoint(false)` on **every** mount, so mounting dirties the volume; `perform::create` and
-  `perform::write` then call `Writer::open`, which refuses a volume that is not cleanly unmounted
-  (`mutate.rs`), and `Error::Unsupported` maps to `STATUS_NOT_IMPLEMENTED`.  Host transcript: the same
-  volume that accepts `create_file` + `commit` + remount-read when clean refuses `Writer::open` with
-  *"volume was not cleanly unmounted; the repairing entry point replays its journals"* once the driver's
-  mount has touched it.  **So the driver dirties the volume and then its own write path refuses it** -- a
-  self-inflicted deadlock on every write, not a write-protect and not a missing handler.  Two earlier claims
-  in this file are withdrawn because this measurement contradicts them: "a *directory* create does work"
-  (`CreateDirectory` fails, and the `/newdir` create in the older log has no `create completing` line at
-  all) and "`IRP_MJ_WRITE` is never reached" (for an *existing* file the open takes `Step::Open`, succeeds,
-  and the log does show `entry major=4` and then `major=9`; the refusal is inside the handler).
-* **File data has never round-tripped through the driver.**  `IRP_MJ_READ` and `IRP_MJ_WRITE` both
-  complete with `STATUS_SUCCESS`, but nothing reads a file's contents through the driver and compares
-  them with the image, and the one attempt that did read returned the wrong bytes (above).  Until that
-  exists, "read+write path" is a claim about the core, not about NT.
+  Before those two fixes the same probe saw every write-intent operation fail with
+  `STATUS_NOT_IMPLEMENTED`, because `repair_at_mount` dirties the volume on every mount and every write path
+  used the strict `Writer::open`: the driver dirtied the volume and then its own write path refused it.
+  `683158e` is that fix.  Two claims this file made before the probe are withdrawn, because it contradicts
+  them: "a *directory* create does work" (`CreateDirectory` failed, and the `/newdir` line was `create
+  resolved`, never a completion) and "`IRP_MJ_WRITE` is never reached`" (for an existing file the open
+  succeeds and `entry major=4` is in the log; the refusal was inside the handler).
+* **File data has round-tripped through a write, and not through a read.**  A write's bytes reach the disc
+  and the host reads them back exactly; a *read through the driver* still has to be measured after
+  `4475d87` fixed which buffer the handler writes into.  Until that run, "read path through NT" stays a
+  claim about the core.
 * **A mount followed by a clean shutdown leaves the checkpoint's `nat_bits` corrupted.**  `fsck.f2fs -f` on a
   copy of the post-shutdown partition prints `Info: Corrupted valid nat_bits in checkpoint` and then
   `Info: Write valid nat_bits in checkpoint`, after which every `[FSCK]` check passes.  So the volume is
