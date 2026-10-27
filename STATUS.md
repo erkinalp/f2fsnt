@@ -58,8 +58,10 @@ it is a claim.
 
   The true defect is narrower: the **non**-deferred paths (`NtLockFile`, create, close,
   set-information) were completed by neither side -- leaked IRPs, completion routines never run, and
-  asynchronous I/O that would hang -- and on **Windows**, which has no deferred-completion contract, a
-  driver that never completed anything would hang everywhere.  Completion is now the driver's except when
+  asynchronous I/O that would hang.  `IRP_DEFER_IO_COMPLETION` is in **both** headers (mingw's Windows DDK
+  `wdm.h:5627` and ReactOS's `iotypes.h:1869`), so the rule taken is the portable one -- complete unless the
+  caller marked the request.  That Windows behaves as ReactOS does is inferred from the flag rather than
+  measured: no Windows kernel has run this driver.  Completion is now the driver's except when
   the handler is pending or the caller set `IRP_DEFER_IO_COMPLETION` (measured `0x800`), decided in one
   tested function (`7c84db7`).  **Guest confirmation owed**, and the console probe that never returned is
   the thing to watch.
