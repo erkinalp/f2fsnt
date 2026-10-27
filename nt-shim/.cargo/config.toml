@@ -1,4 +1,18 @@
-# Nothing here.  The absence of the main workspace's kernel flags is the point: this target builds a user-mode
-# DLL, and inheriting `--entry,DriverEntry` / `-nostdlib` / `-lntoskrnl` is what made the first attempt fail to
-# link (`undefined reference to atexit`).
+# A user-mode DLL needs the *opposite* of the main workspace's kernel link flags, and it
+# cannot get rid of them from here.
+#
+# Cargo reads `.cargo/config.toml` from the current directory and every ancestor, so a
+# build started in `nt-shim/` also reads `../.cargo/config.toml` (the main workspace's)
+# and inherits its `[target.i686-pc-windows-gnu] rustflags`: `-nostdlib`,
+# `-Wl,--entry,DriverEntry@8`, `-lntoskrnl` and the rest -- the driver's flags.  Cargo
+# *joins* those with anything declared here rather than letting this file replace them
+# (measured: a `rustflags` list added here appeared on the rustc command line next to the
+# driver's, not instead of it), and `build.rustflags` is a lower-priority source that is
+# ignored once target rustflags exist.  So the flags cannot be removed at the cargo level.
+#
+# They are removed at the linker instead: `link-user-mode.sh` filters exactly those flags
+# out of the command line and runs the real mingw gcc with the rest.  Read that file for
+# what each one did (`-nostdlib` suppressed the startfile `dllcrt2.o`, the only definition
+# of `_atexit`, which is the whole `undefined reference to atexit` story).
 [target.i686-pc-windows-gnu]
+linker = "./link-user-mode.sh"

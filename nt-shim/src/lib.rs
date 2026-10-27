@@ -12,8 +12,11 @@
 //! are prefixed to say so -- a DLL exporting `FormatEx` without honouring its contract would be worse than one
 //! that exports nothing, because `fmifs.dll` would believe it.
 //!
-//! What *is* verified: that this builds as a Windows DLL and that Proton can load it and call into it, which is
-//! the pipeline the real wrapper needs.  See `docs/roadmap.md`.
+//! What *is* verified: the crate links as an `i686-pc-windows-gnu` `cdylib`, a host `.exe` loads it under
+//! wine-9.0 with `LoadLibraryA`, and the verdict it returns agrees with `f2fsnt check` and with `fsck.f2fs` on
+//! clean, corrupted and unreadable images.  Commands and their output are in `README.md`.  Nothing has run on
+//! real Windows NT, and the link needs `link-user-mode.sh` because this directory inherits the driver's
+//! kernel flags from the parent workspace -- see the README for both.
 
 use core::ffi::c_int;
 
@@ -28,8 +31,10 @@ pub struct F2fsVerdict {
 
 /// Check a volume at `path`, reporting a verdict rather than text.
 ///
-/// `path` is a NUL-terminated ASCII path, as Win32 hands one over.  Returns a verdict; the caller owns nothing
-/// and there is no allocation crossing the boundary.
+/// `path` is a NUL-terminated **ASCII** path, at most 4096 bytes before the NUL.  It is not the UTF-16 a real
+/// Win32 caller hands over, so an `fmifs` wrapper would have to convert; a non-ASCII or over-long path yields
+/// `status == 2` rather than a wrong answer.  Returns a verdict; the caller owns nothing and there is no
+/// allocation crossing the boundary.
 ///
 /// # Safety
 /// `path` must point at a NUL-terminated string that stays valid for the call.

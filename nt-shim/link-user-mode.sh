@@ -1,0 +1,84 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The user-mode linker: mingw's gcc, less the *driver's* link flags.
+#
+# ## Why this file has to exist
+#
+# Cargo discovers configuration from the current directory **and every ancestor**, so a
+# build started in `nt-shim/` also reads `../.cargo/config.toml` -- the main workspace's
+# file -- and inherits its `[target.i686-pc-windows-gnu] rustflags`, which belong to
+# `f2fs-nt`, the kernel driver: `-nostdlib`, `-Wl,--entry,DriverEntry@8`,
+# `-Wl,--subsystem,native`, `-Wl,--disable-dynamicbase`, `-lntoskrnl`,
+# `-L.cargo/importlibs-i686`, `-Wl,--as-needed`.
+#
+# This workspace cannot switch them off from its own `.cargo/config.toml`: Cargo
+# *joins* the `rustflags` of every matching `target.<triple>` entry rather than letting
+# the nearer file replace the further one (measured -- a `rustflags` list added here
+# appeared on the rustc command line *next to* the driver's, it did not displace them),
+# and target rustflags outrank `build.rustflags` and are mutually exclusive with the
+# `RUSTFLAGS` environment variable rather than added to it.  So the flags reach the
+# linker, and the only remaining place to take them out is the linker invocation
+# itself -- this script.
+#
+# `-nostdlib` is the one that actually breaks a DLL.  GCC's startfile list for a
+# `-shared` link begins with `dllcrt2.o`, and `dllcrt2.o` is the only object in the
+# toolchain that defines `_atexit` (measured with `nm` over every `*.o` and `*.a` under
+# /usr/i686-w64-mingw32/lib: the CRT import library `libmsvcrt.a` does **not** define it,
+# it only has `__crt_atexit`, `__imp___crt_atexit` and an undefined `_atexit` reference
+# of its own).  `-nostdlib` implies `-nostartfiles`, so `dllcrt2.o` never reaches the
+# link, and `libstd`'s thread-local destructor guard -- which calls `_atexit` -- fails
+# to resolve.  The diagnostic reads `undefined reference to 'atexit'` because ld's PE
+# target prints i386 symbols without their leading underscore, which is what sent the
+# first investigation after `-l` order and `--as-needed`: neither is involved.  Rustc
+# already passes `-nodefaultlibs` itself and names every CRT library explicitly, so the
+# libraries were all present and correctly ordered; only the startfile was missing.
+#
+# This is a workaround for a config-scope defect in the parent workspace, not a
+# property of this crate.  The real fix is to stop applying kernel link flags
+# tree-wide -- emitting them from `crates/f2fs-nt/build.rs` as `cargo::rustc-link-arg`
+# would scope them to the package that needs them -- but that file is outside this
+# crate's scope.  If `../.cargo/config.toml` ever grows a link flag for this target,
+# add it to the filter below or the DLL will inherit it.
+#
+# Usage: cargo does this for you via `.cargo/config.toml`; nothing calls it by hand.
+set -euo pipefail
+
+gcc=i686-w64-mingw32-gcc
+
+# Every linker-visible flag the parent workspace's i686 rustflags list contributes.
+# Matched as a case pattern, so `--entry,DriverEntry@8` and a bare `--entry,DriverEntry`
+# are both caught.
+is_driver_flag() {
+    case "$1" in
+        -nostdlib | \
+        -Wl,--entry,DriverEntry | \
+        -Wl,--entry,DriverEntry@*) return 0 ;;
+        -Wl,--subsystem,native | \
+        -Wl,--disable-dynamicbase | \
+        -Wl,--as-needed | \
+        -L.cargo/importlibs-i686 | \
+        -lntoskrnl) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+kept=()
+dropped=()
+for arg in "$@"; do
+    if is_driver_flag "$arg"; then
+        dropped+=("$arg")
+    else
+        kept+=("$arg")
+    fi
+done
+
+if ((${#dropped[@]})); then
+    printf 'uf2fs-link: dropped the driver link flags inherited from ../.cargo/config.toml:%s\n' \
+        " ${dropped[*]}" >&2
+fi
+if [[ ${UF2FS_LINK_VERBOSE:-0} == 1 ]]; then
+    printf 'uf2fs-link: exec %s with %d args\n' "$gcc" "${#kept[@]}" >&2
+fi
+
+exec "$gcc" "${kept[@]}"
