@@ -316,6 +316,15 @@ impl Irp {
         self.bytes[offset..offset + width].copy_from_slice(&value.to_le_bytes());
     }
 
+    /// `Flags`, which says *which* buffer field is authoritative.
+    ///
+    /// Measured at 8 on i386 and 16 on x86-64 (`offsetof(IRP, Flags)` compiled against mingw's
+    /// `ddk/ntddk.h`), and the bit that matters is [`IRP_BUFFERED_IO`].
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        self.u32_at(crate::measured::IRP_FLAGS)
+    }
+
     /// `AssociatedIrp.SystemBuffer`, the buffer of a buffered request.
     #[must_use]
     pub fn system_buffer(&self) -> *mut c_void {
@@ -593,12 +602,35 @@ pub unsafe fn unpack<'a>(irp: *mut c_void) -> Option<(&'a mut Irp, &'a mut IoSta
 ///
 /// # Safety
 /// `irp` must own the buffer it names, for `length` writable bytes, for the request's duration.
+pub const IRP_BUFFERED_IO: u32 = 0x10;
+
+/// The caller's buffer for a request, chosen by **which field the I/O manager filled**, not by which
+/// happens to be non-null.
+///
+/// The first version of this function preferred `UserBuffer`, on the reasoning that it is set for an
+/// unbuffered request.  That is half true and the wrong half: for a **buffered** request the I/O
+/// manager sets *both* -- `Irp->UserBuffer = OutputBuffer` alongside the allocated
+/// `AssociatedIrp.SystemBuffer` and `Flags = IRP_BUFFERED_IO`
+/// (`ntoskrnl/io/iomgr/iofunc.c:542-548`, reactos 0.4.16) -- and it copies `SystemBuffer` back to
+/// the caller on completion.  So a handler that preferred `UserBuffer` wrote the user's address
+/// directly, the copy-back delivered whatever `SystemBuffer` happened to contain, and the caller saw
+/// the right *length* of stale memory.  That is exactly what the guest reported: correct `n`, contents
+/// that were mostly zeros, and different contents on different boots.
+///
+/// This driver's volume device is created with `DO_BUFFERED_IO` (`dispatch.rs`, `or_flags`), so
+/// `IRP_BUFFERED_IO` is the normal case here and `SystemBuffer` is the buffer.  The fallbacks are kept
+/// because the function is general: a request without the flag has no system buffer to point at.
+///
+/// # Safety
+/// The caller guarantees `length` writable bytes at whichever pointer is returned.
 pub unsafe fn buffer_of<'a>(irp: &Irp, length: usize) -> Option<&'a mut [u8]> {
     if length == 0 {
         return None;
     }
-    let user = irp.user_buffer();
-    let raw = if user.is_null() { irp.system_buffer() } else { user };
+    let buffered = irp.flags() & IRP_BUFFERED_IO != 0;
+    let first = if buffered { irp.system_buffer() } else { irp.user_buffer() };
+    let second = if buffered { irp.user_buffer() } else { irp.system_buffer() };
+    let raw = if first.is_null() { second } else { first };
     if raw.is_null() {
         return None;
     }
@@ -740,25 +772,49 @@ mod tests {
         assert!(unsafe { unpack((&mut bare as *mut Irp).cast()) }.is_some());
     }
 
-    /// A buffer comes from whichever field is set, and a zero length or a null is not a buffer.
+    /// The buffer is chosen by the flag, not by which field happens to be non-null.
+    ///
+    /// The version of this test that came before had the bug written into its own comment: it set
+    /// only `SystemBuffer` for the "buffered" case, *"because `UserBuffer` is null"*.  A real buffered
+    /// request has both set -- the I/O manager assigns `UserBuffer = OutputBuffer` next to the
+    /// allocated `SystemBuffer` (`iofunc.c:542-548`) -- so the test passed while the choice was
+    /// wrong, which is the failure mode a test exists to prevent.
     #[test]
-    fn a_buffer_comes_from_whichever_field_is_set() {
+    fn a_buffer_is_chosen_by_the_buffered_flag_not_by_which_field_is_set() {
+        // Unbuffered: no `IRP_BUFFERED_IO`, so `UserBuffer` is the buffer... and it is used even
+        // when a stale `SystemBuffer` is also present, because the flag says which one counts.
         let mut raw = Irp { bytes: [0u8; IRP_SIZE] };
         let mut data = [0u8; 8];
-        // Not buffered: `UserBuffer` is where a handler writes.
-        raw.set_usize_at(112, data.as_mut_ptr() as usize);
+        let mut decoy = [0u8; 8];
+        raw.set_usize_at(crate::measured::IRP_USRBUF, data.as_mut_ptr() as usize);
+        raw.set_usize_at(crate::measured::IRP_SYSBUF, decoy.as_mut_ptr() as usize);
         // SAFETY: `data` outlives the borrow, and the length is its own length.
         let slice = unsafe { buffer_of(&raw, 8) }.expect("a buffer");
         assert_eq!(slice.len(), 8);
         slice[0] = 0x5A;
         assert_eq!(data[0], 0x5A, "the slice really is the caller's buffer");
+        assert_eq!(decoy[0], 0, "and the system buffer was left alone");
 
-        // Buffered: `AssociatedIrp.SystemBuffer`, because `UserBuffer` is null.
+        // Buffered: BOTH pointers set, as the I/O manager does it, and the system buffer wins.
         let mut buffered = Irp { bytes: [0u8; IRP_SIZE] };
         let mut system = [0u8; 8];
-        buffered.set_usize_at(24, system.as_mut_ptr() as usize);
+        let mut user = [0u8; 8];
+        buffered.set_u32_at(crate::measured::IRP_FLAGS, IRP_BUFFERED_IO);
+        buffered.set_usize_at(crate::measured::IRP_SYSBUF, system.as_mut_ptr() as usize);
+        buffered.set_usize_at(crate::measured::IRP_USRBUF, user.as_mut_ptr() as usize);
         // SAFETY: as above.
-        assert!(unsafe { buffer_of(&buffered, 8) }.is_some(), "the system buffer is used");
+        let slice = unsafe { buffer_of(&buffered, 8) }.expect("the system buffer is used");
+        slice[0] = 0x77;
+        assert_eq!(system[0], 0x77, "a buffered request's data is `SystemBuffer`'s");
+        assert_eq!(user[0], 0, "and the caller's address is not written through");
+
+        // The old behaviour, asserted against explicitly: preferring `UserBuffer` here writes the
+        // wrong side, which is the bug this test now reports.
+        assert_ne!(
+            user.as_ptr(),
+            system.as_ptr(),
+            "the two fields point at different buffers, so the choice is observable"
+        );
 
         // A length of zero is not a buffer, and neither is a null pointer.
         // SAFETY: as above.

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The measured NT layouts, one set per architecture.
 //!
+//! **NOT COMPILED.**  `lib.rs` selects `measured_x64.rs` or `measured_i386.rs` by `#[path]` and
+//! `target_pointer_width`; this file is an earlier combined draft, left in the tree and out of
+//! the build.  Its own claim to be "the only place these numbers appear" was false, and it was
+//! what a reader (and the headers of both real files) believed, so it is labelled here rather
+//! than silently kept.  Delete it and nothing changes.
+//!
 //! **Generated** by `tools/nt-offsets/measure.py` from the constants mingw-w64's compilers emit for
 //! `sizeof` and `offsetof` against the DDK headers.  Do not edit it by hand: run the tool and diff.
 //!

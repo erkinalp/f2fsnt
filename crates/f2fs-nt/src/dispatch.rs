@@ -53,26 +53,11 @@ unsafe fn unpack<'a>(irp: Pvoid) -> Option<(&'a mut Irp, &'a mut IoStackLocation
     Some((irp, unsafe { &mut *stack }))
 }
 
-/// The buffer a query writes into, and the same length it was told about.
-///
-/// `IRP_MJ_QUERY_INFORMATION` may be buffered or not: the I/O manager sets `SystemBuffer` for a
-/// buffered request and leaves `UserBuffer` for a direct one, and a filesystem reads whichever
-/// is there.  A length of zero, or no buffer at all, is not an answer this function invents.
-///
-/// # Safety
-/// `irp` must own the buffer it names, for `length` writable bytes, for the request's duration.
-unsafe fn buffer_of<'a>(irp: &Irp, length: usize) -> Option<&'a mut [u8]> {
-    if length == 0 {
-        return None;
-    }
-    let user = irp.user_buffer();
-    let raw = if user.is_null() { irp.system_buffer() } else { user };
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: the caller guarantees `length` writable bytes at `raw`.
-    Some(unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), length) })
-}
+// There used to be a second `buffer_of` here, for the query handlers, with the same
+// "prefer `UserBuffer`" precedence as the one in `irp.rs` -- and therefore the same bug: on a
+// buffered request both fields are set, so it wrote the caller's address while the I/O manager
+// copied back the system buffer.  Two copies of a rule is two places to be wrong, so the duplicate
+// is gone and these call `irp::buffer_of`, which is the one that consults `IRP_BUFFERED_IO`.
 
 /// Completes a request with what a query produced.
 ///
@@ -120,7 +105,7 @@ unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> N
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let Some(buffer) = (unsafe { buffer_of(irp, length) }) else {
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
         return ffi::STATUS_INVALID_PARAMETER;
     };
@@ -1501,7 +1486,7 @@ unsafe extern "system" fn query_volume_information(device: Pvoid, irp_ptr: Pvoid
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let Some(buffer) = (unsafe { buffer_of(irp, length) }) else {
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
         return ffi::STATUS_INVALID_PARAMETER;
     };

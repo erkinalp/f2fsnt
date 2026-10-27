@@ -73,6 +73,10 @@ off_dio_type3:
 	.align 8
 off_irp_size:
 	.quad	208
+	.globl	off_irp_flags
+	.align 8
+off_irp_flags:
+	.quad	16
 	.globl	off_irp_usrbuf
 	.align 8
 off_irp_usrbuf:

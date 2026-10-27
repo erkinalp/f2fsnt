@@ -91,6 +91,11 @@ _off_dio_type3:
 _off_irp_size:
 	.long	112
 	.long	0
+	.globl	_off_irp_flags
+	.align 8
+_off_irp_flags:
+	.long	8
+	.long	0
 	.globl	_off_irp_usrbuf
 	.align 8
 _off_irp_usrbuf:
