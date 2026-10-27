@@ -71,7 +71,7 @@ it is a claim.
   processes, with a control boot naming `cmd.exe`.  The **conditional** form has not been on a guest: that
   is the open half.
 
-### Fixed, and waiting on one boot
+### Fixed, and confirmed on the guest
 
 * **A sequential read never moved the file position, so `type` never ended.**  Measured on the guest as a
   side observation: `type D:\hello.txt` printed the file forever, with **679 reads, every one at offset
@@ -82,8 +82,14 @@ it is a claim.
   lines (`read.c:910-913`, `write.c:1122-1126`); this driver never touched the field, so every read asked
   for the same bytes.  Now `FileObject::advance_position` implements exactly the reference's condition --
   synchronous and not paging I/O -- and is a method on the type so it is testable without an IRP
-  (`d80f8aa`).  **Guest confirmation owed**, and the test is unambiguous: `type` must print the file once
-  and return.
+  (`d80f8aa`).  The guest confirms it: `type D:\hello.txt` prints once and returns with **one** read at
+  offset 0 where there had been 679, a 6050-byte file comes back in 62 chunked reads whose offsets advance
+  0, 100, ..., 6000 and then a short one and EOF, and `SetFilePointer(1000)` followed by a 50-byte read
+  returns the right bytes from 1000 with `FILE_CURRENT` at 1050.
+* **`dir D:\` lists the volume.**  Six rows, the right sizes, a sane free figure (239,075,320 bytes), and
+  no assertion -- on the same volume where `dir` used to kill the console.  Three defects had to go: the
+  reads delivering uninitialised pool, `ReturnSingleEntry` being answered with the whole directory (below),
+  and the legacy wildcard codes matching nothing.
 
 ### Fixed, with the reference checker as the evidence
 
