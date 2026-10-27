@@ -781,6 +781,502 @@ partition extracted with `dd bs=512 skip=2048 count=522240`.
 * `hostrepro/` -- the scratch Rust program that reproduces the damage from `f2fs-core` alone (modes
   `mount`, `full`, `cached`, `faithful`).
 
+## 2026-10-28, the same night: the reads return the file, the volume survives the writes, and `DeleteFile` is refused before it is ever a delete
+
+The previous two sections ended with two fixes, both host-tested and neither confirmed on a guest:
+`4475d87` (a read filled `UserBuffer` while the caller was given the never-written `SystemBuffer`) and
+`ffe1241` (one cached writer published a checkpoint that omitted the create path's entries).  This section
+is the guest run that was owed.  Both hold, and the volume now survives not one but two write sessions.
+The third thing this round found is that `DeleteFile`'s refusal is **not** what the previous section
+inferred: the delete never reaches the driver at all, because `DeleteFile` first asks a *query* class the
+driver does not serve, and gives up when it is refused.
+
+### The two images, and the tree moving underneath the run
+
+Two images were built and run, because `HEAD` moved while this was being measured (the Lead commits; this
+run does not).  Both were built from a clean `crates/` (`git status --porcelain -- crates/` empty at build
+time) with the documented command, and both printed what the check is for:
+
+```
+$ cd /home/erkinalp/f2fsnt && OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686
+built 994039 bytes -> target/i686-pc-windows-gnu/release/f2fs.sys
+  machine=0x14c PE32+=False subsystem=1 entry=0x1060
+  ntoskrnl.exe imports: 17 -> DbgPrint ExAllocatePoolWithTag ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest IoCallDriver IoCompleteRequest IoCreateDevice IoFreeIrp
+    IoGetFileObjectGenericMapping IoRegisterFileSystem IoRegisterShutdownNotification
+    KeInitializeEvent KeSetEvent KeWaitForSingleObject SeAccessCheck SeCaptureSubjectContext
+    SeReleaseSubjectContext
+DRIVER IMAGE OK
+```
+
+| image | commit | bytes | sha256 |
+| --- | --- | --- | --- |
+| the two fixes | `df36d68` | 994,039 | `57aeed7d47138a6d88f4d992b88e2f0578879874eef6865633b9bc629b417135` |
+| later `HEAD` | `aef3fe8` | 995,646 | `c0ce2f26943ccd790acd6e12dbe8f7bb119eadb94255a780fc97f72fcb78baed` |
+
+`df36d68` is `ffe1241` plus two `STATUS`/docs commits, so it carries both fixes and nothing else that
+matters.  `aef3fe8` is seven commits further and adds `a914c1f` (serve the disposition class `DeleteFile`
+supposedly sends) and `1ed1771` (stop claiming a NAT bitmap the checkpoint never updates), both of which
+the Lead had marked "not yet guest-confirmed".  This run confirms one of them and refutes the other's
+premise (below).
+
+The image that ran is the image that was built: each was copied over `C:\ReactOS\system32\drivers\f2fs.sys`
+from the data CD and the guest's own `dir` reports the byte count -- `994,039 f2fs.sys` in the first
+session, `995,646 f2fs.sys` in the later one -- and the read fix demonstrably changes behaviour, which a
+stale module could not do.
+
+Two volumes were used, each a fresh 255 MB F2FS formatted at LBA 2048 of a 256 MB MBR disk (type 0x83),
+seeded the same way (`mkfs.f2fs -f -l VMVOL`, `hello.txt` 17 bytes, `big.txt` = `0123456789ABCDEF` x 400 =
+6400 bytes, `sload.f2fs -f seed -t /`).  Guest: ReactOS 0.4.16-i386 under QEMU/KVM, installed on
+`-hda`, the F2FS disk on `-hdb`, the data CD as `E:`; the driver started with `sc start f2fs` ->
+`STATE : 4 RUNNING`.  No `dir D:\` and no `GetFileAttributes` were used anywhere in this round.
+
+### The reads: the file comes back, and the host agrees byte for byte
+
+`df36d68`, first session, the same probe as last round -- `vmprobe4`, taken from `/var/tmp/vm-work2/`
+unchanged (`sha256 42bacca9b937636c1f5f716c2808dcc0a60251e8ff96d86e226a880f1d9e77f3`) so that the two rounds
+differ in the driver and nothing else:
+
+```
+=== f2fs vmprobe4 (write) ===
+payload: len=6400 sum=627105
+volume: D: carries hello.txt
+[R1] hello.txt (inline): n=17 sum=1256
+  head: 46 32 46 53 2d 4f 4e 2d 4e 54 20 68 65 6c 6c 6f 0a
+  tail: 54 20 68 65 6c 6c 6f 0a
+[R2] big.txt (data blocks): n=6400 sum=372000
+  head: 30 31 32 33 34 35 36 37 38 39 41 42 43 44 45 46 30 31 32 33 34 35 36 37
+        38 39 41 42 43 44 45 46
+  tail: 38 39 41 42 43 44 45 46
+```
+
+and the host, reading the same two files out of the untouched pristine volume with its own reader:
+
+```
+$ f2fsnt cat fs3.img /hello.txt | sha256sum
+335f880fdc6043279c652eab9fa360954c68e58686a0e19ab6eb90179b3153cc      (17 bytes, sum 1256)
+$ f2fsnt cat fs3.img /big.txt   | sha256sum
+8ae82475582bbaccbd0690029ace58b910210550cd67e828a66ca1350085d86c      (6400 bytes, sum 372000)
+```
+
+The 17-byte inline file sums to **1256** where the previous round measured 275; the 6400-byte file sums to
+**372000** where it measured 15469 in one boot and 16529 in the next.  372000 is the sum of the bytes the
+host wrote into the image with `sload`, so the guest is now handing back the file rather than uninitialised
+pool.  The driver's own trace names the branch that made the difference:
+
+```
+f2fs.sys: read: handler entered
+f2fs.sys: read length=65536 offset=0
+f2fs.sys: read: buffered          <- buffer_of chose SystemBuffer, on IRP_BUFFERED_IO
+f2fs.sys: read: ino=5
+f2fs.sys: read: done
+```
+
+The head and tail nibbles are also the ones to check for a *rotation* or a *shift*: `46 32 46 53` is
+`F2FS`, and the tail of the 6400-byte file is `38 39 41 42 43 44 45 46` = `89ABCDEF`, i.e. both ends of the
+file are at the ends of the buffer, not somewhere else in it.
+
+### The writes, and the volume they leave
+
+Same session, after the reads: `CreateFile(CREATE_ALWAYS)` -> handle, `WriteFile` 6400 bytes,
+`FlushFileBuffers`, an in-place 24-byte overwrite of `big.txt`, a flush, `CreateDirectory`, and a
+create-then-`DeleteFile`:
+
+```
+[A] CreateFile CREATE_ALWAYS: handle=0000007c
+[A2] WriteFile: ok 6400 bytes
+[A3] FlushFileBuffers: ok
+[B] CreateFile GENERIC_WRITE big.txt: handle=00000080
+[B2] WriteFile: ok 24 bytes
+[B3] FlushFileBuffers: ok
+[C] CreateDirectory: ok
+[D2] DeleteFile: FAILED err=87 ntstatus=0xc0000003
+[R3] read back vmprobe.txt: n=6400 sum=627105
+[R4] read back big.txt: n=6400 sum=372118
+```
+
+`system_powerdown` ran the shutdown handler -- `f2fs.sys: clean shutdown; volume marked clean`, then
+`Entering sleep state S5` -- and the partition was extracted with the documented `dd bs=512 skip=2048
+count=522240`.  **`f2fsnt check` reports no problems**, which is this fix's specific claim:
+
+```
+$ f2fsnt check vol3-after-session1.img
+checked 6 inodes, 21019 bytes, 12 live blocks in 119 segments
+no problems found
+```
+
+against the previous round's same session, which reported three:
+
+```
+problem: /: "vmprobe-dir" points at inode 7, which does not exist
+problem: root: link count is 3, the tree implies 2
+problem: the tree reaches 5 inodes, the checkpoint claims 4
+```
+
+The directory that could not be found now resolves, and so does the temp file that had no dentry:
+
+```
+$ f2fsnt ls vol3-after-session1.img /
+-rw-rw-r--         6400 ino=4      links=1   /big.txt
+-rw-rw-r--           17 ino=5      links=1   /hello.txt
+-rw-r--r--         6400 ino=6      links=1   /vmprobe.txt
+drwxr-xr-x         4096 ino=7      links=2   /vmprobe-dir
+-rw-r--r--           10 ino=8      links=1   /vmprobe-tmp.txt
+```
+
+and the bytes are the bytes the host can regenerate from the probe's own formula:
+
+```
+$ f2fsnt cat vol3-after-session1.img /vmprobe.txt > cat-vmprobe.txt
+$ python3 payload.py cat-vmprobe.txt
+len 6400 sum 627105 sha256 475121a55daf2dc27ba37fc3a54dec9335d4763cd4559fc2e74c1523fb9e0ddc
+file cat-vmprobe.txt len 6400 sum 627105 sha256 475121a55daf2dc27ba37fc3a54dec9335d4763cd4559fc2e74c1523fb9e0ddc
+MATCH
+```
+
+The overwrite is present with its untouched tail, checked against the file the host rebuilds itself:
+
+```
+00000000: 4f56 4552 5752 4954 452d 4f4b 2d32 3032  OVERWRITE-OK-202
+00000010: 362d 3130 2d32 380a 3839 4142 4344 4546  6-10-28.89ABCDEF
+   host: len 6400 sum 372118 sha256 2c0edd57...   guest: n=6400 sum=372118   MATCH
+```
+
+`hello.txt` is still `sha256 335f880f...`, the bytes `sload` put there, so the session did not disturb a file
+it was not asked to touch.
+
+**The checker is not blind**, which is the control that makes "no problems found" mean something: the same
+binary, on last round's damaged volume, still says:
+
+```
+$ f2fsnt check /var/tmp/vm-work2/vol3-after-session.img
+problem: /: "vmprobe-dir" points at inode 7, which does not exist
+problem: root: link count is 3, the tree implies 2
+problem: the tree reaches 5 inodes, the checkpoint claims 4
+3 problem(s) found
+```
+
+### The remount
+
+The same disk booted again with the same driver still installed, read-only probe:
+
+```
+=== f2fs vmprobe4 (read) ===
+payload: len=6400 sum=627105
+volume: D: carries hello.txt
+[R1] hello.txt (inline): n=17 sum=1256
+[R2] big.txt (data blocks): n=6400 sum=372118
+[R3] vmprobe.txt: n=6400 sum=627105
+[R4] big.txt after the overwrite: n=6400 sum=372118
+[R5] open vmprobe-dir: present
+```
+
+Every sum is the host's sum, checked independently after that boot's clean shutdown: `vmprobe.txt` is still
+`sha256 475121a5...`, `big.txt` still `2c0edd57...`, and `f2fsnt check` still says `no problems found`
+(6 inodes, 21019 bytes, 12 live blocks).  `[R5]` is the sharpest single line in the round: the previous
+image answered `absent` for the very directory whose `CreateDirectory` had reported success.
+
+**Where the two readings are trusted:** the guest is trusted for "the driver served this content to a
+caller", because that is the path under test and the probe prints what it received; the host is trusted for
+"this is what is on the medium", because it reads the raw image through `f2fs-core` with nothing in
+between.  They agree in this round on every file, which they never did before.
+
+### The second write session -- the previous round's worst case
+
+The same volume, a third boot, another full write probe (create-with-content of the same file, the
+in-place overwrite again, a directory create that must now collide, create-then-delete):
+
+```
+[R1] hello.txt (inline): n=17 sum=1256
+[R2] big.txt (data blocks): n=6400 sum=372118
+[A] CreateFile CREATE_ALWAYS: handle=0000007c
+[A2] WriteFile: ok 6400 bytes
+[A3] FlushFileBuffers: ok
+[B] CreateFile GENERIC_WRITE big.txt: handle=00000080
+[B2] WriteFile: ok 24 bytes
+[B3] FlushFileBuffers: ok
+[C] CreateDirectory: FAILED err=183 ntstatus=0xc0000035
+[D2] DeleteFile: FAILED err=87 ntstatus=0xc0000003
+[R3] read back vmprobe.txt: n=6400 sum=627105
+[R4] read back big.txt: n=6400 sum=372118
+```
+
+`err=183` is `ERROR_ALREADY_EXISTS` (`0xC0000035`, `STATUS_OBJECT_NAME_COLLISION`) and is the *correct*
+answer for a directory that is already there -- a refusal of the second create, not of the session.  Every
+create resolved (`create resolving` followed by `create resolved` ten times, zero
+*"Broken driver did not complete!"*), and the create of the already-existing temp file completed
+`action=3` (`FILE_OVERWRITTEN`) rather than `action=2`.
+
+After the clean shutdown, on the extracted partition:
+
+```
+$ f2fsnt check vol3-after-session2.img
+checked 6 inodes, 21019 bytes, 12 live blocks in 119 segments
+no problems found
+$ f2fsnt cat ... /vmprobe.txt | sha256sum     -> 475121a5...   (the payload)
+$ f2fsnt cat ... /big.txt     | sha256sum     -> 2c0edd57...   (the overwrite)
+$ f2fsnt cat ... /hello.txt   | sha256sum     -> 335f880f...   (untouched)
+```
+
+and a fourth boot served all of it to the guest again (`[R3] sum=627105`, `[R5] present`).  **This is the
+case that destroyed the root inode last round** (`f2fsnt check`: `/: inode 3 unreadable ... 
+ERROR_INCONSISTENT_FOOTER`, six `fsck` `NID[x] is unreachable` lines, and a boot that could not open
+`D:\hello.txt`).  It does not happen now.
+
+A third session on the same volume -- the delete-class probes below, which create four files and delete one
+-- left it at `checked 9 inodes, 21019 bytes, 15 live blocks` and `no problems found`, with the deleted
+name gone and the three it could not delete still listed.
+
+### `nat_bits`: unchanged at `df36d68`, and gone at `aef3fe8`
+
+`fsck.f2fs -f` on a **copy** of the partition, in the order the two images were run.  There are two
+controls, and they disagree with each other, which is the point:
+
+| volume | `nat_bits` line | checkpoint state | `[FSCK] other corrupted bugs` |
+| --- | --- | --- | --- |
+| `mkfs.f2fs` alone, never mounted (`mkfs-only.img`) | `Corrupted valid nat_bits in checkpoint` | `185 : trimmed nat_bits compacted_summary unmount` | **`[Ok..]`, exit 0** |
+| `mkfs.f2fs` + `sload.f2fs`, no driver write (`fs3.img`) | `Checked valid nat_bits in checkpoint` | `181 : trimmed nat_bits unmount` | `[Ok..]`, exit 0 |
+| `df36d68`, after session 1 | `Corrupted valid nat_bits in checkpoint` | `185 : ...` | `[Fail]` |
+| `df36d68`, after the remount | `Corrupted valid nat_bits in checkpoint` | `185 : ...` | `[Fail]` |
+| `df36d68`, after session 2 | `Corrupted valid nat_bits in checkpoint` | `185 : ...` | `[Fail]` |
+| `aef3fe8`, after its session | *no `nat_bits` line at all* | `105 : trimmed compacted_summary unmount` | `[Fail]` (the extent assert below) |
+
+The first row is a correction to how this complaint should be attributed, and it was measured because the
+last paragraph of this file warns that `mkfs` alone is not a valid control.  It is not: a bare `mkfs`
+volume, which no driver has ever touched, prints the same `Corrupted valid nat_bits` and lands on the same
+checkpoint state (`185`) as a volume the driver wrote -- and `fsck` still exits **0** with every `[FSCK]`
+line `[Ok..]`, i.e. the flag describes a bitmap nobody refreshed and fsck repairs it without calling it a
+fault.  The `sload` in the second row is what makes it `Checked` (`181`), because `sload` writes a
+checkpoint of its own.
+
+So the honest attribution is narrower than "the driver corrupts `nat_bits`": the flag is inherited from the
+`mkfs` lineage, our writer never refreshes the bitmap behind it, and a driver checkpoint therefore carries
+`185` exactly as `mkfs`'s own did.  Either way it belongs to **neither of the two fixes under test** -- it
+is identical before and after the first write, on a volume whose data is intact, and it does not appear in
+`f2fsnt check`.  At `aef3fe8` the checkpoint sets no `nat_bits` flag at all (`state 105`, `1ed1771`), so
+`fsck` has nothing to check and says nothing -- the guest side of a commit that was host-only until now.
+
+### The one `fsck` assert that is left is the core's in-place overwrite, not NT
+
+Every `fsck` run on a volume this driver has written still prints exactly one assertion:
+
+```
+[ASSERT] (fsck_chk_inode_blk:1042)  --> ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]
+```
+
+ino 4 is `big.txt`, the file the probe overwrites in place.  Before that write its data blocks are
+`[6656, 6657]`; after it, `f2fsnt stat` reads `[7170, 6657]` -- the first block was relocated -- while the
+inode's inline extent cache still names `6656`.  That is what "wrong ext" is complaining about, and it is
+in `f2fs-core`'s `write_at`, not in the NT layer, because the same sequence through `f2fs-core` alone
+produces the same three things:
+
+```
+$ hostrepro h-full.img full
+mount: open_repairing ok, changed=false
+create /vmprobe.txt: ok, committed
+write /vmprobe.txt 6400: ok, committed
+write /big.txt 24 @0: ok, committed
+mkdir /vmprobe-dir: ok, committed
+create /vmprobe-tmp.txt: ok, committed
+$ f2fsnt check h-full.img
+checked 6 inodes, 21009 bytes, 12 live blocks in 119 segments
+no problems found
+$ fsck.f2fs -f
+Info: Corrupted valid nat_bits in checkpoint
+[ASSERT] (fsck_chk_inode_blk:1042)  --> ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]
+[FSCK] other corrupted bugs                           [Fail]
+```
+
+21009 against the guest's 21019 is the 10 bytes the guest's `[D]` writes into `vmprobe-tmp.txt`, which the
+host model does not; nothing else differs.  So the guest's `fsck` transcript is now **exactly** what the
+host produces with no driver in the loop, which is the strongest statement this comparison can make: the
+driver adds no inconsistency of its own, and the two complaints that remain (`nat_bits` at `df36d68`, the
+stale extent cache at both) are older and elsewhere.
+
+### `DeleteFile`: the refusal is a query, not a disposition -- and `a914c1f` cannot be the fix
+
+The previous section said ReactOS's `DeleteFile` "sends a class this driver does not serve" and closed
+with "which class it sends is not measured".  It is measured now, and the inference was wrong in an
+interesting way: **no `IRP_MJ_SET_INFORMATION` arrives at all** when `DeleteFile` fails.  Both images were
+run with a probe that calls the syscall directly, and the driver logs every major it receives:
+
+```
+=== f2fs vmprobe5 (delete classes) ===              [df36d68]
+T1 FileDispositionInformation (13): class=13 len=1 -> ntstatus=00000000 file=GONE
+T2 FileDispositionInformationEx (64): class=64 len=4 -> ntstatus=0xc0000003 file=still there
+T3 Ex with ON_CLOSE (64, 0x9): class=64 len=4 -> ntstatus=0xc0000003 file=still there
+T4 DeleteFileA: FAILED err=87 ntstatus=0xc0000003 file=still there
+```
+
+and on `aef3fe8`, which *does* serve class 64, byte-identical output -- `T2` and `T4` still
+`0xc0000003`.  The driver's log for that run contains **one** `entry major=6` (`IRP_MJ_SET_INFORMATION`),
+and it is T1's; T2, T3 and T4 produce none.  Class 13, sent through the same syscall, deletes the file for
+real -- `f2fsnt ls` on the extracted partition has no `/del13.txt` and `f2fsnt check` is clean -- so the
+driver's delete path works and the refusal happens above it.
+
+The control is ReactOS's own volume, same three operations on `C:` (fastfat, not this driver) and `D:`:
+
+```
+-- C: (fastfat, not this driver) --
+C class=13: ntstatus=00000000 file=GONE
+C class=64: ntstatus=0xc0000003 file=GONE
+C DeleteFileA: ok, GONE
+-- D: (f2fs.sys) --
+D class=13: ntstatus=00000000 file=GONE
+D class=64: ntstatus=0xc0000003 file=still there
+D DeleteFileA: FAILED err=87 ntstatus=0xc0000003 file=still there
+```
+
+Class 64 is refused by the guest's syscall layer on **both** volumes -- serving it in the driver changes
+nothing, which is why `a914c1f` produced identical output -- while `DeleteFileA` works on `C:` and fails on
+`D:`.  So the refusal is specific to our volume but not specific to the disposition call at all.  One line
+in that transcript is left unexplained on purpose rather than tidied away: `C class=64` reports
+`0xc0000003` and a file that is already `GONE`.  That call never touches this driver, so it says something
+about ReactOS's own `NtSetInformationFile`, and nothing in this round establishes what.
+
+What it is, measured rather than guessed: the guest's own `kernel32.dll`, pulled out of the installed
+ReactOS image with a 40-line FAT32 reader (`sha256 5156d78f...`, PE32 i386), and disassembled.
+`DeleteFileA` at `rva 0x2b293` is a wrapper that calls `0x7c60ae20` (`DeleteFileW`), which opens the file
+and then, before any disposition:
+
+```
+7c60af58: mov DWORD PTR [esp+0x10],0x23      ; FileInformationClass = 0x23 = 35
+7c60af60: mov DWORD PTR [esp+0xc],0x8        ; Length = 8
+7c60af7c: call DWORD PTR ds:0x7c6717c8       ; NtQueryInformationFile
+7c60af89: js 0x7c60b086
+7c60b086: cmp eax,0xc0000002                 ; STATUS_NOT_IMPLEMENTED
+7c60b08b: je 0x7c60b1b7                      ; -> tolerate, carry on to the delete
+7c60b091: cmp eax,0xc000000d                 ; STATUS_INVALID_PARAMETER
+7c60b096: je 0x7c60b1b7                      ; -> tolerate, carry on
+7c60af8f: test BYTE PTR [ebp-0x4f],0x4       ; FILE_ATTRIBUTE_REPARSE_POINT (0x400), high byte
+7c60af99: cmp DWORD PTR [ebp-0x4c],0xa0000003 ; ReparseTag vs IO_REPARSE_TAG_MOUNT_POINT
+                                             ; anything else is returned to the caller
+```
+
+`0x23` is 35, `FileAttributeTagInformation` (the mingw enum in `winternl.h`/`ddk/wdm.h`, anchored by its
+own `FileShortNameInformation = 40`), an 8-byte `FILE_ATTRIBUTE_TAG_INFORMATION`.  `DeleteFileW` asks for
+it to see whether the file is a reparse point before deciding how to delete it.  And what the two volumes
+answer, with the access mask `DeleteFileW` actually uses (`DELETE | FILE_READ_ATTRIBUTES`, 0x10080):
+
+```
+C: access=0x10080 class=35: ntstatus=0xc000000d info=0    <- tolerated, delete proceeds
+D: access=0x10080 class=35: ntstatus=0xc0000003 info=0    <- returned as DeleteFile's error
+```
+
+`f2fs-nt/src/classes.rs:84` `query_for` serves eleven `FILE_INFORMATION_CLASS` values and answers
+everything else with `unserved_class()` -- `STATUS_INVALID_INFO_CLASS`, which is exactly the status above
+and exactly the one `DeleteFileW` refuses to tolerate.  So the chain is: `DeleteFile` -> open ->
+`NtQueryInformationFile(35)` -> our query dispatch has no arm for 35 -> `STATUS_INVALID_INFO_CLASS` ->
+`DeleteFile` returns err 87 before it ever sets a disposition.  Serving class 64 was answering a question
+the guest never asked.
+
+### What is still broken, measured this round
+
+* **`DeleteFile` still fails on both images** (`err=87`), for the reason above.  A fix means serving
+  `FileAttributeTagInformation` (35) in the query dispatch -- 8 bytes, `FileAttributes` then `ReparseTag`,
+  both of which this driver already knows how to compute from the inode's mode and its reparse mapping --
+  and then a guest run to see the disposition call finally arrive.  That is a code change and was **not**
+  made here.
+* **The console still never comes back to the prompt after a write probe.**  `=== done ===` is the last
+  thing printed, an `Enter` changes nothing, and the shutdown names it: `VMPROBE4.EXE is still RUNNING
+  (00000310)` in the first session and `(00000300)` in the second, and again on `aef3fe8`.  A read-only
+  run of the same probe *does* return to the prompt.  It needs a write, it is reproducible, it is not
+  either of the two fixes (they changed nothing about it), and **no mechanism is established**.
+* **The extent cache is stale after an in-place overwrite** (above): `fsck` fails one assertion for
+  `big.txt`, `f2fs-core`'s own write does it with no driver in the loop, and `f2fsnt check` does not look
+  for it.
+
+### What this round proves
+
+* `4475d87` works on the guest: a 6400-byte file read through the driver sums to **372000** and a 17-byte
+  inline file to **1256**, which are the host's sums for the same files, where the previous image gave
+  15469/16529 and 275 -- and the driver's trace shows the `IRP_BUFFERED_IO` branch being taken;
+* `ffe1241` works on the guest: after a write session and a clean shutdown, `f2fsnt check` on the
+  extracted partition reports **no problems** (6 inodes, 21019 bytes, 12 live blocks) where the same
+  session previously reported three, and the directory and temp file the create path made are both
+  reachable;
+* the volume **survives a remount and a second write session**: the files read back byte-exact in the
+  guest and on the host, the second session's creates all resolve, and the root inode -- destroyed by
+  this exact sequence last round -- is intact;
+* `nat_bits` was unchanged at `df36d68` (byte-identical complaint before and after the first write, and a
+  bare `mkfs` volume shows the same one, so it is nobody's regression), and is gone from the checkpoint at
+  `aef3fe8` -- `state 105`, no flag, no line -- so `1ed1771` holds in the guest;
+* the remaining `fsck` assertion is `f2fs-core`'s, reproduced with no driver and no VM;
+* `DeleteFile`'s refusal is a **query** class (35, `FileAttributeTagInformation`) refused above the
+  delete, not a disposition class the driver does not serve -- measured from the guest's own
+  `kernel32.dll` and from the driver's IRP log, which shows no `IRP_MJ_SET_INFORMATION` at all for it.
+
+### What it does not prove
+
+* **That the directory listing works.**  `dir D:\` still cannot be run (it trips ReactOS's own
+  `NextEntryOffset` assertion and kills the console), so the names, the zero timestamp and the 312-byte
+  buffer are exactly as untested as they were -- and the one handler that shared `buffer_of` with the read
+  path is still unmeasured on the guest.
+* **That either fix touched the console stall** -- it did not; the stall is still there.
+* **Anything about `WriteMode::WriteBack`**: only write-through was exercised, as before.
+* **That `DeleteFile` would work if class 35 were served.**  It is the next thing to measure, not a result:
+  `DeleteFileW` may ask for more than one class before it sets a disposition.
+* **Anything about the security handlers**, unchanged from the previous section.
+
+### Where the next person should start
+
+Serve `FileAttributeTagInformation` in `query_for` (`crates/f2fs-nt/src/classes.rs:84`, with a
+`Query::AttributeTag` arm and an 8-byte encoder beside the others in `serve.rs`), then run `vmprobe4` and
+`DeleteFile` on a fresh volume and watch for the `entry major=6` that has never appeared for a guest
+delete.  The evidence for the class is in this round's scratch tree: `vmprobe8.c`, the disassembly of
+`guest-kernel32.dll` at `rva 0x2ae20`, and `probe8`'s two status lines.
+
+### Artifacts
+
+All under `/var/tmp/vm-work3/`, which is this round's own directory; `/var/tmp/vm-work/` and
+`/var/tmp/vm-work2/` were read but not written.  `disk*.img` are the 256 MB MBR disks (`reactos3.qcow2`
+is a qcow2 overlay on last round's installed system, so `reactos.img` itself was never written), each
+`vol*.img` is the partition extracted with `dd bs=512 skip=2048 count=522240`.
+
+* the two images: `F2FS.SYS`
+  (`57aeed7d47138a6d88f4d992b88e2f0578879874eef6865633b9bc629b417135`, `df36d68`) and `F2FS-HEAD.SYS`
+  (`c0ce2f26943ccd790acd6e12dbe8f7bb119eadb94255a780fc97f72fcb78baed`, `aef3fe8`), with
+  `build-driver.log` / `build-driver-head2.log` and `build-commit.txt` / `build-commit-aef3fe8.txt`;
+* the volumes, with their hashes: `fs3.img`
+  (`78eab4b56229f3e5de493681be52cbb7caad9b079621f5371057945b452ec5f6`, the pristine F2FS used for the
+  first image), `disk3.img` (`b07fa4d4a999457e20e58ca1f772d946582f0dd5e16ae3792228f2bf3e5cd843`,
+  final state after five boots), `vol3-after-session1.img`
+  (`6dbaf8b061f9738a1c442c686167dcd0f74f3d8e9e8f21c435f887e8aae333f8`),
+  `vol3-after-remount1.img` (`052dd91713a1952b7c21a9b7e5f875bb5472a640a0635841a3979333c18ef2c9`),
+  `vol3-after-session2.img` (`4ff4fb76a22d18870b42da4ff4b2c3d9f638665514a7bb68cd39b91ab1530ef9`),
+  `vol3-after-remount2.img` (`4ca47251b35e098fde5536fb1ea55ea2cb945de86a3f414e06b41da5545d2ea9`),
+  `vol3-after-delete.img` (`2decc61171683c81c435d321bb5e7bd19967ec598156df4c3cdbd62623debac0`),
+  `mkfs-only.img` (the bare-`mkfs` `nat_bits` control, with `fsck-mkfs-only.txt`), and the
+  second image's `fs4.img` (`e71f3147981da429b2491f8839d330ec9cef498d319173b15b3e72978dbdbc8e`),
+  `disk4.img` (`513f2780b27f577ebd9b4c05a8e1ca0c9f300256658df9c70e8dbf72689d211f`),
+  `vol4-after-session1.img` (`871c279596af61e887801455117fab9a72a432f8e9c6d3b931d009e1f437edb7`);
+* what the host read out: `cat-vmprobe.txt`
+  (`475121a55daf2dc27ba37fc3a54dec9335d4763cd4559fc2e74c1523fb9e0ddc`),
+  `cat-big-after-overwrite.txt` (`2c0edd5785e58f04e5d2d0a4db76f03b9d92e7263ee11e85aaad26e1d55f0d36`),
+  `cat-hello.txt`, `host-hello.txt`, `host-big.txt`;
+* every verdict: `host-check-pristine.txt`, `host-check-session1.txt`, `host-check-after-remount1.txt`,
+  `host-check-session2.txt`, `host-check-after-remount2.txt`, `host-check-head-session1.txt`,
+  `host-ls-session1.txt`, and the `fsck-*.txt` transcripts (pristine, session 1, remount, session 2,
+  `h-full` for the host reproduction, `head-session1`);
+* the guest's traces, one per boot: `serial-boot1.log` (write session on `df36d68`), `serial-boot2.log`
+  (remount), `serial-boot3.log` (second write session), `serial-boot4.log` (remount after two sessions),
+  `serial-boot5.log` (delete-class probe on `df36d68`), `serial-boot6.log` (the `aef3fe8` session);
+* the screenshots quoted: `boot1-t45.png`, `dir-driver.png`, `sc-start.png`, `probe1-write.png`,
+  `probe1-after.png`, `probe1-enter.png`, `boot2-read.png`, `boot2-scstart.png`, `boot3-write2.png`,
+  `boot4-read.png`, `boot5-probe5.png`, `boot6-probe5.png`, `boot6-probe6.png`, `boot6-probe7.png`,
+  `boot6-probe8.png`, `boot6-write2.png`;
+* the probes, all scratch and not repo code: `vmprobe4.c` (last round's, reused unchanged),
+  `vmprobe4.exe` (`42bacca9b937636c1f5f716c2808dcc0a60251e8ff96d86e226a880f1d9e77f3`), `vmprobe5.c` /
+  `vmprobe5.exe` (`481ff67ace8380f1976c28fa2599006696875e418f0e8d13724ccaa49b797452`, delete classes),
+  `vmprobe6.c` / `vmprobe6.exe` (`4ea5a5aaac97f189612018b0f0a2cab16663935e63a5e468afbbcae8d6e79372`,
+  `C:` against `D:`), `vmprobe7.c`, `vmprobe8.c` / `vmprobe8.exe`
+  (`024597fe79302b8b01b138b82c0fce7d12983a8e0b3cf00957e99390bbdc432b`, class 35 with `DeleteFile`'s
+  access mask); `payload.py`, `drive.py`;
+* the evidence for the delete diagnosis: `guest-kernel32.dll`
+  (`5156d78fd00ccec43395480229184bc19aaea320371fb09c6c69de6579acd95f`, extracted from the installed
+  ReactOS image), `fat32.py` (the reader that extracted it), and the data CDs `drv3.iso`, `drv5.iso`,
+  `drv6.iso`, `drv7.iso`, `drv8.iso`, `drv9.iso`, `drv10.iso`.
+
 ## What this evidence does *not* cover
 
 * File **contents**: a read IRP is now issued and completes, and the bytes it delivers are wrong (above).
@@ -816,3 +1312,20 @@ bitmap that no longer described the volume, so fsck repaired a volume whose only
 It reproduces with no driver in the loop (an `mkfs.f2fs` + `sload.f2fs` image, our writer's mount and clean
 checkpoint, then fsck's own verdict), which is how it was fixed without a VM; the same test also found that
 `mkfs.f2fs` alone is not a valid control on this f2fs-tools, because its own nat_bits already read stale.
+
+**The two fixes have now been confirmed on a guest, and the section above is that run.**  `4475d87` holds:
+the same 6400-byte read that summed to 15469/16529 sums to 372000, and the 17-byte inline file to 1256.
+`ffe1241` holds: `f2fsnt check` on the partition extracted after a clean shutdown reports no problems, the
+volume takes a second write session without losing its root inode, and it still serves every file after a
+remount.  Two things this file recorded as open are closed differently: the `nat_bits` complaint is not a
+consequence of the writer lifetime (a bare `mkfs` image carries it too, and `1ed1771` removes the claim),
+and `DeleteFile`'s refusal is **not** a disposition class the driver fails to serve -- the guest never
+sends `IRP_MJ_SET_INFORMATION` for it, because `DeleteFileW` first asks `FileAttributeTagInformation` (35)
+and returns the driver's `STATUS_INVALID_INFO_CLASS` before any delete happens.  Serving class 64
+(`a914c1f`) therefore cannot fix it, and that commit was guest-tested here and changed nothing.
+
+**Class 35 is served now (`7fd323a`)**, so the delete probe is worth re-running: the expectation is
+`entry major=6` followed by an `IRP_MJ_SET_INFORMATION` for the first time, and then the disposition path
+that this round showed already works.  `DeleteFileW` may ask further classes before it sets one, in which
+case the trace will say which, and the fix will be another arm rather than another theory -- which is the
+lesson this round paid for: a class list read off the header is not evidence about what a caller asks.
