@@ -1277,17 +1277,504 @@ is a qcow2 overlay on last round's installed system, so `reactos.img` itself was
   ReactOS image), `fat32.py` (the reader that extracted it), and the data CDs `drv3.iso`, `drv5.iso`,
   `drv6.iso`, `drv7.iso`, `drv8.iso`, `drv9.iso`, `drv10.iso`.
 
+## 2026-10-28, the third round: the delete lands, the names were never the problem, and the assert is ours
+
+Three changes had landed since the last guest round and none had been confirmed on ReactOS: `7fd323a`
+served `FileAttributeTagInformation`, the *query* `DeleteFileW` makes before it deletes anything;
+`4475d87` made a read fill the buffer the caller actually receives, which the directory listing shared;
+and `03ef3ad` made `rewrite_inode` drop the cached extent that went stale on an in-place overwrite.
+This round asked one question per change, on the guest, with the host's own reader as the arbiter of
+what reached the medium -- and the three answers came out differently from each other:
+
+* **`DeleteFile` works.**  `DeleteFileW` queries class 35 and is answered in eight bytes, the delete
+  produces an `IRP_MJ_SET_INFORMATION` from `DeleteFile` for the first time in this project (the previous
+  round saw one only from a raw `NtSetInformationFile`), and the file leaves the medium with the volume
+  still clean.  So does a raw `NtSetInformationFile` class 13.
+* **The listing's names were right, and the assert is not ReactOS's fault.**  Asked directly, the
+  driver returns every name with the right attributes, sizes, name lengths in bytes and per-inode
+  timestamps.  But `FindFirstFile` asks for **one** record (`ReturnSingleEntry`) and the driver hands it
+  five, so ReactOS's own `ASSERT(DirInfo.FullDirInfo->NextEntryOffset == 0)` fires -- correctly.  The
+  flag is read nowhere in this driver, and the fix is ours, not the guest's.  Behind it sits a second
+  one: the DOS wildcards ReactOS rewrites every pattern into (`<`, `>`, `"`) match nothing here, so the
+  flag is necessary and not sufficient for `dir`.
+* **The stale extent cache is gone.**  Before the overwrite `dump.f2fs` reads `i_ext: fofs:0
+  blkaddr:1c00 len:2`; after it `fofs:0 blkaddr:0 len:0`, the block really did move (`0x1c00` ->
+  `0x1a01`), and `fsck.f2fs -f` prints **no assertion at all** -- not the extent one, not any other.
+
+One thing found on the way is worse than any of the three questions: **a directory query can panic the
+driver**, and it did (`irp.rs:479`, killed guest).  That is a fourth defect, measured once, unfiled.
+
+### The image under test
+
+Built from the tree with `HEAD` at `6bc8d01` (`git status --porcelain -- crates/` was empty; `dd23588`,
+which touches `docs/roadmap.md` only, was `HEAD` by the time the image was recorded, so every crate in
+the image is the tree at `6bc8d01`):
+
+```
+$ cd /home/erkinalp/f2fsnt && OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686
+built 996251 bytes -> target/i686-pc-windows-gnu/release/f2fs.sys
+  machine=0x14c PE32+=False subsystem=1 entry=0x1060
+  ntoskrnl.exe imports: 17 -> DbgPrint ExAllocatePoolWithTag ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest IoCallDriver IoCompleteRequest IoCreateDevice IoFreeIrp
+    IoGetFileObjectGenericMapping IoRegisterFileSystem IoRegisterShutdownNotification
+    KeInitializeEvent KeSetEvent KeWaitForSingleObject SeAccessCheck SeCaptureSubjectContext
+    SeReleaseSubjectContext
+DRIVER IMAGE OK
+```
+
+`sha256 1cea388d80db99461bee3da703351416f1e549b9ec6e1bfa255e7b8f7b9bc1c6`.  It was copied over
+`C:\ReactOS\system32\drivers\f2fs.sys` from a data CD in every boot, and the guest's own `dir` reported
+**996,251 bytes** each time (`boot1-dir.png`; repeated in `boot2`, `boot3`, `boot4`), so the image that
+ran is the image that was built.  `sc start f2fs` -> `STATE : 4 RUNNING` in every session.
+
+Two fresh 255 MB F2FS volumes, byte-identical at the start (`fs5.img` == `fs6.img`,
+`sha256 479628dd...`), formatted with `mkfs.f2fs -f -l VMVOL` and seeded with `sload.f2fs -f seed -t /`:
+`hello.txt` 17 bytes, `big.txt` 6400 bytes, `sub/one.txt` 8, `sub/two.txt` 20 -- so **`/big.txt` is
+inode 4**, the inode the previous round's `fsck` assertion named.  `f2fsnt check` on the seed:
+`checked 6 inodes, 14637 bytes, 10 live blocks`, no problems.  Guest: ReactOS 0.4.16-i386 under
+QEMU/KVM, installed system on a qcow2 overlay of the shared `reactos.img` (never written), F2FS disk on
+`-hdb`, probes on a data CD (`E:`).  No `dir D:\` and no `GetFileAttributes` anywhere in the round.
+
+### (1) `DeleteFile` works, and the delete IRP arrives for the first time
+
+One probe, three measurements: the class-35 query with the access mask `DeleteFileW` uses
+(`DELETE | FILE_READ_ATTRIBUTES`, `0x10080`), `DeleteFileA` itself, and a raw
+`NtSetInformationFile` class 13 so a failure could be attributed to the right layer.  Guest's words:
+
+```
+=== f2fs vmprobe9 (delete) ===
+Q query35 class=35 len=8 access=0x10080 -> ntstatus=00000000 info=8 attrs=00000020 tag=00000000
+T1 DeleteFileA: ok file=GONE
+T2 set class=13 len=1 -> ntstatus=00000000 file=GONE
+=== done ===
+```
+
+`attrs=00000020` is `FILE_ATTRIBUTE_ARCHIVE`, `tag=0` is "not a reparse point", and `info=8` is the
+eight bytes the class is defined to be.  The premise of `7fd323a` is therefore measured, not inferred:
+this is what `DeleteFileW` asks, and it is now answered instead of refused.
+
+The trace shows the delete arriving.  `major=6` is `IRP_MJ_SET_INFORMATION`, and the previous round saw
+one only from a raw `NtSetInformationFile`; `DeleteFile` had never produced one:
+
+```
+f2fs.sys: create resolved text='/delapi.txt' disposition=1
+f2fs.sys: create decided
+f2fs.sys: ctx store file=0xb18d24b8 context=0xb1973790
+f2fs.sys: create completing ino=10 action=1
+f2fs.sys: entry major=5 irql=0              # the class-35 query
+f2fs.sys: entry major=6 irql=0              # the disposition, from DeleteFileA
+f2fs.sys: entry major=18 irql=0
+...
+f2fs.sys: create resolved text='/del13.txt' disposition=1
+f2fs.sys: create completing ino=10 action=1
+f2fs.sys: entry major=6 irql=0              # the raw class-13 call
+```
+
+`grep -c 'entry major=6'` on the whole session is **2**, and both are the two deletes: one open, one
+query, one disposition, one cleanup for the kernel32 path; one disposition for the raw path.  That is
+exactly the shape the previous round predicted, and the `major=5` before the `major=6` is the query that
+used to end the attempt.
+
+The host, on the partition extracted after a clean shutdown (`system_powerdown` -> `clean shutdown;
+volume marked clean` -> `Entering sleep state S5`):
+
+```
+$ f2fsnt ls vol5-after-delete.img /
+-rw-rw-r--         6400 ino=4      links=1   /big.txt
+-rw-rw-r--           17 ino=5      links=1   /hello.txt
+drwxr-xr-x         4096 ino=6      links=2   /sub
+-rw-r--r--            0 ino=9      links=1   /del-q.txt
+$ f2fsnt check vol5-after-delete.img
+checked 7 inodes, 14637 bytes, 11 live blocks in 119 segments
+no problems found
+```
+
+`/delapi.txt` and `/del13.txt` are **gone from the medium** -- not merely "the API returned success".
+The one file the probe only *queried* (`/del-q.txt`, ino 9) is still there, so the delete removed its own
+file and nothing else, and the volume is clean.  The probe process exited too: `VP9.EXE` is not in the
+shutdown's list of processes still running, which the write probe below cannot say for itself.
+
+**What this proves.**  `DeleteFile` works end to end on ReactOS: the query that used to refuse it is
+answered, an `IRP_MJ_SET_INFORMATION` reaches the driver from a `DeleteFile` for the first time, and the
+name leaves the medium with the volume consistent.  Both layers are attributable separately: kernel32's
+`DeleteFileA` and the raw class-13 call each deleted their own file.
+
+**What it does not prove.**  Anything about deleting a *non-empty directory*, about a file with the
+read-only attribute, or about a reparse point (the tag is always zero because this filesystem creates
+none); nothing about concurrent handles on the file being deleted; and nothing about `SET_SECURITY`,
+which is still untested on the target.
+
+### (2) The names come back; the assert is the driver ignoring `ReturnSingleEntry`
+
+The previous round could not test the listing because `dir D:\` kills the console, and it offered the
+read-buffer defect as the candidate cause for both symptoms.  This round asked the same question through
+`FindFirstFileA` rather than `dir`, and the console died the same way -- but this time with a reason
+attached, and the reason is not ReactOS's fault:
+
+```
+=== f2fs vmprobe10 (listing) ===
+-- FindFirstFileA("D:\*.*")
+```
+
+and the serial log, immediately after the driver placed the records:
+
+```
+f2fs.sys: dirctl length=16384
+f2fs.sys: dirctl: buffered
+f2fs.sys: params @8=0xb18d7528 @12=0x00000003 @16=0x00000000 @20=0xb18e0858 ptr=0xb1e624b4
+f2fs.sys: pattern: indirect
+f2fs.sys: rd: readdir
+f2fs.sys: rd: entries=5
+f2fs.sys: rd: placed
+f2fs.sys: cursor from=0 bytes=528 next=5
+f2fs.sys: qdir: finishing
+
+*** Assertion failed: DirInfo.FullDirInfo->NextEntryOffset == 0
+***   Source File: ../dll/win32/kernel32/client/file/find.c, line 902
+
+Break repeatedly, break Once, Ignore, terminate Process or terminate Thread (boipt)?
+kdb:>
+```
+
+That is ReactOS's own `ASSERT`, in its own `kernel32`, and the console never comes back.  The call it
+sits behind, from the guest's `kernel32` source (external -- `reactos/reactos` 0.4.16,
+`dll/win32/kernel32/client/file/find.c`, fetched for this round, `sha256 3656cfd7...`):
+
+```c
+Status = NtQueryDirectoryFile(hDirectory, NULL, NULL, NULL, &IoStatusBlock,
+                              DirInfo.DirInfo, sizeof(DirectoryInfo),
+                              FileBothDirectoryInformation,
+                              TRUE, /* Return a single entry */
+                              &FilePattern, TRUE);
+...
+ASSERT(DirInfo.FullDirInfo->NextEntryOffset == 0);
+```
+
+`TRUE` is `ReturnSingleEntry`: the caller asks for **exactly one** record, and the contract is that that
+record's `NextEntryOffset` is zero because it is the only one it will see.  The driver logs
+`bytes=528 next=5` -- it placed all five records it found.  So the assert is a correct check on a reply
+that does not honour the request, and the string `ReturnSingleEntry` appears **nowhere** in this
+repository (`grep -rn 'ReturnSingleEntry\|single_entry' --include=*.rs --include=*.md .` -> no matches):
+`dispatch.rs`'s `query_directory` reads the length, the class, the pattern and the handle's cursor, and
+hands the whole buffer to `perform::read_directory`.
+
+The names themselves are fine, and this is measured by asking the same syscall directly and walking the
+records in the probe rather than letting kernel32 walk them.  Guest output, verbatim -- written by the
+probe to `C:\vp13.txt`, pulled off the installed system's FAT32 partition with `fat32.py`, so no
+transcription sits between the driver and this quote:
+
+```
+=== f2fs vmprobe13 (listing, compact) ===
+D:\ "*.*" single=TRUE st=0 info=424 recs=4 first_next=96 NOT-SINGLE
+D:\ "*" single=TRUE st=0 info=528 recs=5 first_next=96 NOT-SINGLE
+D:\sub "*" single=TRUE st=0 info=424 recs=4 first_next=96 NOT-SINGLE
+D:\ "*" single=FALSE st=0 info=528
+ [0] .            attrs=00000010 size=4096 nlen=2 next=96 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ [1] ..           attrs=00000010 size=4096 nlen=4 next=104 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ [2] big.txt      attrs=00000020 size=6400 nlen=14 next=112 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ [3] hello.txt    attrs=00000020 size=17 nlen=18 next=112 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ [4] sub          attrs=00000010 size=4096 nlen=6 next=0 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ 5 record(s)
+D:\sub "*" single=FALSE st=0 info=424
+ [0] .            attrs=00000010 size=4096 nlen=2 next=96 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ [1] ..           attrs=00000010 size=4096 nlen=4 next=104 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ [2] one.txt      attrs=00000020 size=8 nlen=14 next=112 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ [3] two.txt      attrs=00000020 size=20 nlen=14 next=0 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ 4 record(s)
+D:\ "h*.txt" single=FALSE st=0 info=112
+ [0] hello.txt    attrs=00000020 size=17 nlen=18 next=0 cr=01dd6663:d27a2a80 wr=01dd6663:d27a2a80
+ 1 record(s)
+=== done ===
+```
+
+Every name the volume holds is there, with the sizes `sload` gave them (6400, 17, 8, 20), `attrs=0x10`
+(`FILE_ATTRIBUTE_DIRECTORY`) on the two directories and `0x20` (`ARCHIVE`) on the files, `nlen` in
+**bytes** (14 for `big.txt`, 18 for `hello.txt`, 6 for `sub` -- 2x the character count, which is the
+unit trap this file has recorded before), and the record lengths are `96 + 104 + 112 + 112 + 104 = 528`
+-- `align8(94 + name_bytes)` for each -- with the last record's `next=0` terminating the chain exactly
+where `info=528` says the buffer ends.  The wildcard matches one file out of five, and the timestamps
+are non-zero, per-inode, and identical for the four
+entries `sload` created (`01dd6663:d27a2a80`) -- the listing's "zero timestamp" defect of earlier rounds
+is gone with the same fix.
+
+Both readings of the same call are in one output, which is the point: `single=TRUE` (what kernel32 asks
+for) returns `info=528 recs=5 first_next=96` and `NOT-SINGLE`; `single=FALSE` (what this probe asks for)
+returns the same 528 bytes and the records above.  The driver ignores the flag, so the difference between
+the two calls is nothing at all, where NT's contract says it is one record.
+
+**The pattern kernel32 sends is one the matcher does not implement.**  ReactOS does not forward the
+caller's pattern: its `find.c` rewrites `*.*` to `*` and translates the rest into the legacy DOS
+wildcards -- `*` before a `.` becomes `<`, `?` becomes `>`, and a `.` before either becomes `"`.  This
+driver's own `perform::matches` says of the three: *"are not implemented, and a pattern containing one
+matches literally.  That is a deliberate gap rather than an oversight"*.  The two statements together
+predict an empty listing for anything kernel32 sends with a `*` in front of a dot; the probe that asked
+with those exact strings, in a fifth boot on the same volume, measured it:
+
+```
+=== f2fs vmprobe15 (patterns) ===
+pat="*" st=0 info=528 recs=5 [.,..,big.txt,hello.txt,sub]
+pat="<.txt" st=0x80000006 info=0 recs=0 []
+pat="h<.txt" st=0x80000006 info=0 recs=0 []
+pat="*.txt" st=0 info=224 recs=2 [big.txt,hello.txt]
+pat="h*.txt" st=0 info=112 recs=1 [hello.txt]
+pat=">" st=0x80000006 info=0 recs=0 []
+pat="\"txt" st=0x80000006 info=0 recs=0 []
+=== done ===
+```
+
+`0x80000006` is `STATUS_NO_SUCH_FILE`.  So: the patterns as the caller *writes* them work (`*.txt` finds
+both, `h*.txt` finds one), and the patterns as ReactOS *sends* them find nothing -- measured, not
+inferred.  This is behind the assert and therefore not reachable from `FindFirstFile` today; it becomes
+the next thing that stops `dir` once `ReturnSingleEntry` is honoured, and it is a second entry in the same
+handler's fix list.  One more measurement in the same table: a literal `*.*` returns four of the five
+records, omitting `sub` because the name has no dot after it -- which kernel32 never asks for (it rewrites
+`*.*` to `*` first), but a direct `NtQueryDirectoryFile` caller can.
+
+**One thing that is worse than the question asked.**  Eighteen directory queries were issued in the boot
+that followed the assert, and the last of them -- from a differently shaped probe (`vmprobe14`, same
+syscall, same pattern `*`, a 65536-byte buffer) -- took a different branch inside the driver and killed
+the guest:
+
+```
+f2fs.sys: dirctl length=65536
+f2fs.sys: params @8=0xb18e0f80 @12=0x00000003 @16=0x00000000 @20=0xb18e4c88 ptr=0xb198152c
+f2fs.sys: pattern: embedded
+f2fs.sys: PANIC -- panicked at crates/f2fs-nt/src/irp.rs:479:18:
+unsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be aligned and non-null,
+and the total size of the slice not to exceed `isize::MAX`
+```
+
+The seventeen earlier queries all logged `pattern: indirect`; the panicking one logged
+`pattern: embedded` and then built a slice in `UnicodeString::as_units` from what that branch said
+`Buffer` was (`grep -c 'pattern: indirect'` = 17, `grep -c 'pattern: embedded'` = 1).  The
+parameter slot logged the **same** address for the panicking call and the five before it
+(`ptr=0xb198152c`), so the branch was decided by what that address held, not by the slot -- and this
+round did not establish what put those bytes there.  It is recorded because the failure mode is a dead
+guest from an ordinary read, and because `dispatch.rs`'s comment claims the plausibility guard means
+"neither guess can make the driver walk memory": it did.
+
+**What this proves.**  The listing *content* was fixed by `4475d87`: names, attributes, sizes, name
+lengths and timestamps all arrive, and the chain terminates.  The kernel32 assertion is **not** ReactOS
+mis-walking a correct buffer -- the request asks for one record (`ReturnSingleEntry`, in ReactOS's own
+source) and the reply carries four to seven, so the check at `find.c:902` is a correct check on a reply
+that is wrong.  Two more defects live in the same handler and are measured here: the DOS wildcards
+ReactOS rewrites every pattern into (`<`, `>`, `"`) match nothing, so `FindFirstFile("*.txt")` will get an
+empty listing even after the assert is dealt with; and the pattern branch can be talked into a
+`from_raw_parts` on a pointer it has not validated, which panicked the guest once.
+
+**What it does not prove.**  That honouring `ReturnSingleEntry` makes `FindFirstFile` work -- that is the
+next measurement, not a result, and the pattern measurement above says it is not even sufficient.
+Nothing about `dir` (which needs the assert fixed first), nothing about
+`FileFullDirectoryInformation` or `FileIdBothDirectoryInformation` (this driver serves only the *both*
+shape and refuses the others by design), nothing about enumerating a directory bigger than one buffer
+(the five-record volume never got near the 16384-byte buffer kernel32 passes), and nothing about the
+panic's mechanism or which callers can reach it.
+
+### (3) The stale extent cache is gone
+
+The previous round's last `fsck` assertion was `ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]` after
+an in-place overwrite of `big.txt` -- inode 4 here too.  This round does that overwrite and nothing else,
+then asks both the reference checker and the raw inode.
+
+Guest, `VP11.EXE` on a fresh volume, opening the file `sload` made and overwriting its **first** 24 bytes:
+
+```
+=== f2fs vmprobe11 (in-place overwrite) ===
+payload: len=24
+[A] open D:\big.txt: handle=00000798
+[B] WriteFile: ok 24 bytes at offset 0
+[C] FlushFileBuffers: ok
+[D] read back: n=6400 sum=372118
+    head: 4f 56 45 52 57 52 49 54 45 2d 4f 4b 2d 32 30 32 36 2d 31 30 2d 32 38 0a
+    tail: 38 39 41 42 43 44 45 46
+[E] creation time: 01dd6663:d27a2a80
+=== done ===
+```
+
+`sum=372118` is the previous round's sum for this same file after the same overwrite, and the head is
+`OVERWRITE-OK-2026-10-28\n` exactly.  The trace is the minimal shape: `create resolved text='/big.txt'
+disposition=1` -> `entry major=4` (write) -> `major=9` (flush) -> `major=3` (the read-back, 8192 bytes)
+-> `major=5` -> `major=18`.
+
+The host, on the partition extracted after the clean shutdown -- the inode's cached extent on both sides
+of the write, from `dump.f2fs`:
+
+```
+$ dump.f2fs -i 4 fs6.img                  # pristine, as sload.f2fs left it
+i_ext: fofs:0 blkaddr:1c00 len:2
+i_addr[0x0]                                   [0x    1c00 : 7168]
+i_addr[0x1]                                   [0x    1c01 : 7169]
+
+$ dump.f2fs -i 4 vol7-after-overwrite.img # after the driver's in-place write
+i_ext: fofs:0 blkaddr:0 len:0
+i_addr[0x0]                                   [0x    1a01 : 6657]
+i_addr[0x1]                                   [0x    1c01 : 7169]
+```
+
+That is the fix doing exactly what it says, and the vacuity guard is in the same output: the cache
+**did** exist and **did** name block `0x1c00`, and the block **did** move (`0x1c00` -> `0x1a01`, i.e.
+7168 -> 6657) -- so this is not a file that was rewritten in place without reallocating.  `i_ext` now
+says `len:0`, which is consistent with any `i_addr` by construction.
+
+`fsck.f2fs -f` on a copy of that partition, with the pristine volume as the control:
+
+```
+$ fsck.f2fs -f fsck-pristine.img          # control: mkfs + sload, never mounted
+Info: CKPT version = 436eac37
+Info: Checked valid nat_bits in checkpoint
+Info: checkpoint state = 181 :  trimmed nat_bits unmount
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+... every [FSCK] line [Ok..] ...
+[FSCK] other corrupted bugs                           [Ok..]
+Done: 0.005531 secs                        # exit 0
+
+$ fsck.f2fs -f fsck-vol7.img              # after the driver's overwrite
+Info: CKPT version = 436eac3a
+Info: checkpoint state = 105 :  trimmed compacted_summary unmount
+[FSCK] Max image size: 20 MB, Free space: 234 MB
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+[FSCK] SIT valid block bitmap checking                [Ok..]
+[FSCK] Hard link checking for regular file            [Ok..] [0x0]
+[FSCK] valid_block_count matching with CP             [Ok..] [0xa]
+[FSCK] valid_node_count matching with CP (de lookup)  [Ok..] [0x6]
+[FSCK] valid_node_count matching with CP (nat lookup) [Ok..] [0x6]
+[FSCK] valid_inode_count matched with CP              [Ok..] [0x6]
+[FSCK] free segment_count matched with CP             [Ok..] [0x6f]
+[FSCK] next block offset is free                      [Ok..]
+[FSCK] fixing SIT types
+[FSCK] other corrupted bugs                           [Ok..]
+Done: 0.014033 secs                        # exit 0
+```
+
+**No `[ASSERT]` line of any kind**, and in particular no `has wrong ext`.  The state is `105` with no
+`nat_bits` line, which is the expected shape: `1ed1771` clears the flag so there is no bitmap for fsck to
+mistrust, and its absence here is the fix, not a defect (the same round's pristine control, never mounted
+by this writer, says `181` with `Checked valid nat_bits` -- the flag `sload`'s checkpoint left behind).
+The checkpoint version moved `436eac37` -> `436eac3a`, so the volume that was checked is the one the
+session produced and not a stale copy.
+
+`f2fsnt check` agrees on the data: `checked 6 inodes, 14637 bytes, 10 live blocks`, no problems, with
+`/big.txt` at 6400 bytes, `hello.txt` still `sha256 335f880f...` (the bytes `sload` put there, so the
+overwrite touched only the file it was asked to), and the extracted `/big.txt` head and tail are the
+payload above.  The host's bytes are `sha256 2c0edd57...`, which is byte-identical to the previous round's
+`cat-big-after-overwrite.txt` from the same 24-byte overwrite.
+
+**What this proves.**  `03ef3ad` works on the guest: after an in-place overwrite through the driver the
+inode's `i_ext` no longer names the old block, and `fsck.f2fs` -- which asserted on exactly this inode
+for exactly this reason last round -- prints nothing at all.  The volume is clean under both checkers and
+the overwritten bytes are on the medium.
+
+**What it does not prove.**  Nothing about other write patterns (append, truncate, a second file
+overwritten in the same session); nothing about whether a *reader* would have used the stale extent for
+anything (this crate's reader walks `i_addr`, so the cache was only ever fsck's business); and
+`f2fsnt check` still does not look for a stale extent, so its silence in this round is not evidence --
+`dump.f2fs` is what measured it.
+
+### The console came back this time, and the process did not
+
+The previous two sections record that "the console never returns to the prompt after a write probe", and
+that the probe process is still running at shutdown.  This round splits those two:
+
+* after the in-place overwrite and its read-back, the prompt **did** return: the window shows
+  `=== done ===` and then `C:\Documents and Settings\Administrator>`, with nothing typed between them
+  (`boot4-probe11.png`);
+* at shutdown, `VP11.EXE is still RUNNING (00000314)` -- so the process that never exits is still there,
+  exactly as measured before; it is the *console* that came back this time;
+* the delete probe's process did **not** linger (`VP9.EXE` is absent from the same list), so whatever
+  keeps a write's process alive is not shared by the delete path.
+
+The previous round's stall was measured with a probe that creates a file with content, overwrites a
+second file, makes a directory and deletes a file; this round's is a single 24-byte in-place overwrite
+and a flush.  **No mechanism is established** for either observation, and this round does not reproduce
+the console stall -- which narrows it to something in that larger sequence, not to "a write" as such.
+
+### What this round proves
+
+* `7fd323a` works: `DeleteFileW`'s class-35 query is answered in eight bytes
+  (`ntstatus=00000000 info=8 attrs=0x20 tag=0`), `DeleteFileA` returns success, an `IRP_MJ_SET_INFORMATION`
+  reaches the driver for a `DeleteFile` **for the first time** (two of them, one per delete), and the
+  file is gone from the extracted partition while the volume stays clean;
+* the listing's **content** was fixed by `4475d87`: five records, correct names, attributes, sizes,
+  name lengths in bytes, non-zero per-inode timestamps, a terminating chain, and a working wildcard --
+  measured at the syscall and captured verbatim from the guest;
+* the kernel32 assertion is **ours**: ReactOS asks for one record (`ReturnSingleEntry=TRUE`) and the
+  driver returns all of them, so `ASSERT(...->NextEntryOffset == 0)` is a correct check on a wrong reply;
+* and the pattern ReactOS sends is one this driver does not implement: `<.txt`, `h<.txt`, `>` and `"txt`
+  all return `info=0 recs=0` (`STATUS_NO_SUCH_FILE`) where `*.txt` and `h*.txt` return two records and
+  one, so the assert is not the only thing between `dir` and a listing;
+* `03ef3ad` works: after an in-place overwrite the inode's `i_ext` is `fofs:0 blkaddr:0 len:0` where it
+  named `blkaddr:1c00 len:2`, the block really moved, and `fsck.f2fs` prints no `[ASSERT]` at all
+  (state 105, every `[FSCK]` line `[Ok..]`, exit 0) against a pristine control that is `181` and clean;
+* a directory query can **panic** the driver (`irp.rs:479`, `from_raw_parts` on an unvalidated pointer)
+  when the pattern branch chooses "embedded" -- measured once, guest killed.
+
+### What it does not prove
+
+* That honouring `ReturnSingleEntry` makes `FindFirstFile` (or `dir`) work.  It is the obvious next
+  measurement and it is not made here;
+* anything about `WriteMode::WriteBack` -- only write-through was exercised, as in every round so far;
+* the mechanism of the pattern-branch panic, which callers can reach it, or whether it and the
+  `ReturnSingleEntry` defect share a cause (they are in the same handler and nowhere else so far);
+* nothing new about `SET_SECURITY`, which remains untested on the target;
+* nothing about deleting directories, read-only files, or files with open handles.
+
+### Where the next person should start
+
+Serve the flag, in one place.  `dispatch.rs`'s `query_directory` already has the buffer and the placed
+records; the change is to read `Parameters.QueryDirectory.ReturnSingleEntry` (the same parameter block it
+already unpacks for `Length` and `FileName`) and, when it is set, place **one** record and zero its
+`NextEntryOffset`.  `dirquery::place(&entries[..1], buffer)` already produces exactly that, so the fix is
+a decision about *which* record (the first of the cursor's page, which is what NT means) rather than new
+record-building code, plus a test that `place` with one entry reports `records == 1` and a zero first
+dword.
+
+The measurement that will say it worked is one boot: `FindFirstFileA("D:\*.*")` returns a name instead of
+asserting, the trace shows `recs=1`, and `dir D:\` -- still a killer today -- can be run without the
+console dying.  Until then, `dir` and `FindFirstFile` remain untested on this volume, and the leftover
+assert is the reason.
+
+Then the patterns.  With the flag honoured, `FindFirstFileA("D:\*.txt")` still gets nothing, because the
+pattern that reaches the driver is `<.txt`: `perform::matches` documents the legacy wildcards as not
+implemented and matching literally, and the probe measured exactly that (`info=0`, `STATUS_NO_SUCH_FILE`).
+The fix is three characters of translation (`<` -> `*`, `>` -> `?`, `"` -> `.`) before matching, or a
+refusal of the forms the volume's callers actually send, but it has to be decided rather than discovered
+by the next `dir`.
+
+Third, and worse: find out why the pattern branch read "embedded" for one caller out of eighteen and
+then built a slice from `Buffer` without checking it.  A driver may not dereference a pointer it took
+from a caller's `UNICODE_STRING` without a probe or an SEH frame -- the same lesson `STATUS.md` records
+for `SET_SECURITY` -- and here it is not a theory but a panic with a stack that names `as_units`.
+
+### Artifacts
+
+All under `/var/tmp/vm-work4/`, which is this round's own directory; the earlier round directories were
+read and not written.  The image, the two seed volumes, the two disks, both extracted partitions, the
+probes and their sources, the five serial logs, the transcripts of every `f2fsnt`/`fsck`/`dump.f2fs` run
+and the screenshots quoted above are indexed with `sha256` values in that directory's `README.md`.
+
+The files the quotes come from: `serial-boot1.log` (the delete session), `serial-boot2.log` (the assert),
+`serial-boot3.log` (the record walk and the panic), `serial-boot4.log` (the listing again and the
+overwrite), `serial-boot5.log` (the pattern table); `boot5-probe15.png`, `boot4-probe11.png`,
+`boot3-probe12a.png`, `boot1-probe9.png`; `host-check-delete.txt`, `host-check-overwrite.txt`, `host-stat-overwrite.txt`,
+`host-i_ext.txt`, `fsck-pristine.txt`, `fsck-vol7-after-overwrite.txt`; `vp13-guest.txt` (the guest's own
+`C:\vp13.txt`, pulled out of the system partition with `fat32.py`); `find.c` (ReactOS 0.4.16's
+`kernel32` file, external, quoted not adopted).
+
 ## What this evidence does *not* cover
 
-* File **contents**: a read IRP is now issued and completes, and the bytes it delivers are wrong (above).
-  Nothing yet reads a file's contents through the driver and gets the image's bytes, so anything comparing
-  them is still a claim about the core rather than about NT.
+* File **contents**: no longer a gap -- a read IRP completes and delivers the image's bytes (17 bytes
+  summing to 1256, 6400 summing to 372000, both the host's sums; see the 2026-10-28 sections).  What is
+  still uncovered is *size*: the largest file read through the driver on the guest so far is 6400 bytes,
+  so a read that spans many blocks, or one past a single buffer, is unmeasured.
 * The security handlers, `SET_SECURITY` included, are untested on the target.
 * Writes through the driver (`IRP_MJ_WRITE`, create-with-content, delete): the `STATUS_NOT_IMPLEMENTED`
-  refusal this bullet used to describe was measured on `18564fc` and is gone in `683158e` -- see the
-  2026-10-28 section, where `IRP_MJ_WRITE` and `IRP_MJ_FLUSH_BUFFERS` arrive and the data is read back by
-  the host.  What is *not* covered is a write that leaves a volume still consistent: the checkpoint drops
-  the inodes the create path just made, and `DeleteFile` is refused with `STATUS_INVALID_INFO_CLASS`.
+  refusal this bullet used to describe was measured on `18564fc` and is gone in `683158e`; the inconsistent
+  volume that followed was fixed in `ffe1241` and confirmed on the guest; and `DeleteFile` works as of
+  `7fd323a` (the 2026-10-28 *third* section: two `entry major=6`, the name gone from the extracted
+  partition, the volume clean).  What is *not* covered is a volume that has taken both a
+  create-with-content and an in-place overwrite in one session and is then handed to `fsck.f2fs` -- the
+  third section's clean `fsck` is a volume with one 24-byte overwrite and no created file -- nor a delete
+  of a non-empty directory, a read-only file, or a file another handle holds open.
 * `WriteMode::WriteBack`: implemented and tested on the host, never selected in a VM -- `dispatch.rs:1407`
   builds the volume with the default, `WriteThrough`, and nothing outside `perform.rs`'s tests assigns the
   other.
@@ -1329,3 +1816,18 @@ and returns the driver's `STATUS_INVALID_INFO_CLASS` before any delete happens. 
 that this round showed already works.  `DeleteFileW` may ask further classes before it sets one, in which
 case the trace will say which, and the fix will be another arm rather than another theory -- which is the
 lesson this round paid for: a class list read off the header is not evidence about what a caller asks.
+
+**That run is the third 2026-10-28 section, and the expectation held**: class 35 answers in eight bytes,
+two `entry major=6` arrive (one per delete), and both deleted names leave the medium with the volume
+clean -- so the query, not the disposition, was the whole of it.  The same run found two things nobody had
+asked about: `FindFirstFile` asserts because the driver ignores `ReturnSingleEntry`, and the DOS wildcards
+ReactOS rewrites every pattern into are not implemented by the matcher, so the assert is necessary and not
+sufficient for `dir`.
+
+**All three defects this section found are fixed (`16c8425`) and none is confirmed on a guest yet.**  The
+flag is read from an offset mingw's header does not declare (measured 36 on x86-64, 20 on i386, through a
+mirror struct whose shared prefix is `_Static_assert`ed against the header); `<`, `>` and `"` are
+translated to `*`, `?` and `.` before matching; and `UnicodeString` reads no longer panic, because a
+directory query took the driver down in `as_units` after a plausibility check had passed on the *length*
+of a name whose *pointer* was junk.  What the next boot should show is `recs=1` in the trace for a
+`FindFirstFile`, and a `dir D:\*.*` that lists names instead of asserting.
