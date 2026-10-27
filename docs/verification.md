@@ -670,7 +670,7 @@ means exactly what it says.
 | ... its write path | format, create, mkdir, unlink, rmdir, rename across directories, truncate, xattrs, ACLs -- each one leaves a volume `fsck.f2fs` accepts without repair, and `dump.f2fs` decodes the result | **done** |
 | ... file data | the single- and double-indirect trees, to about 3.96 GiB, checked by `dump.f2fs` reading the same `i_nid` shape the reference uses | **done** |
 | NT integration: a WinFsp user-mode or NT kernel driver | a kernel driver that loads, registers, mounts a real image, enumerates, opens and reads on ReactOS (`docs/vm-evidence.md`), with 13 of 17 documented majors `Implemented` and 15 handlers installed | **done as a driver; the read bytes and the directory buffer are still wrong, and Windows itself has never run it** |
-| verified against real `mkfs.f2fs`/`sload.f2fs` images with `dump.f2fs` + `fsck.f2fs` as ground truth | `oracle/build-image.sh` runs all four; 29 oracle tests compare against them; they SKIP rather than pass when the images are absent | **done** |
+| verified against real `mkfs.f2fs`/`sload.f2fs` images with `dump.f2fs` + `fsck.f2fs` as ground truth | `oracle/build-image.sh` runs all four; the oracle suite compares against them (37 tests today -- `cargo test --test oracle` prints the live count, and this line said 29 for long enough that it was measuring nothing); they SKIP rather than pass when the images are absent | **done** |
 
 What is not done, in one place:
 
