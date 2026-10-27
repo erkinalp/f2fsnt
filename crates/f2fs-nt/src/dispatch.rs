@@ -1249,8 +1249,10 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
     // `NtReadFile`/`NtQueryDirectoryFile` are deferred.  The requests that are **not** deferred --
     // `NtLockFile`, and the create/close/set-information paths -- were left uncompleted, which leaks them:
     // completion routines never run, the file object is never dereferenced, and asynchronous I/O hangs.
-    // On Windows the contract is unconditional -- a driver completes its own IRPs -- and no such flag
-    // exists, so a driver that leaned on ReactOS's behaviour would hang there.
+    // The flag exists in the Windows headers too (`ddk/wdm.h:5627`), so the same rule is the portable one:
+    // complete unless the caller said it would.  That Windows behaves as ReactOS does is inferred from the
+    // flag, not measured -- no Windows kernel has run this driver -- but *not* completing what the caller
+    // marked is the conservative reading either way.
     //
     // So: complete, unless the caller said it would.  `should_complete` is that decision, in one tested
     // place, and `verify_volume` no longer completes privately (that would be the second completion).

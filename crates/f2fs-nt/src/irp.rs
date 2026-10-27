@@ -620,15 +620,20 @@ pub const fn should_complete(status: i32, flags: u32) -> bool {
 
 /// `IRP_DEFER_IO_COMPLETION`: **the caller will complete this IRP itself**, so the driver must not.
 ///
-/// A ReactOS flag (`sdk/include/xdk/iotypes.h:1869`, measured `0x00000800`), not an NT one.  Its meaning
-/// is in `IopPerformSynchronousRequest` (`ntoskrnl/io/iomgr/iofunc.c:145-160`): when the caller passed
-/// `Deferred` and the dispatch routine returns anything other than `STATUS_PENDING`, the I/O manager
-/// completes the request with `IopCompleteRequest` itself.  `NtReadFile` and `NtQueryDirectoryFile` pass
-/// `Deferred = TRUE`; `NtLockFile` passes `FALSE`.
+/// `0x00000800`, and it is in **both** headers: mingw's Windows DDK at `ddk/wdm.h:5627`, and ReactOS's own
+/// `sdk/include/xdk/iotypes.h:1869`.  (An earlier version of this comment called it ReactOS-only, which the
+/// headers refute -- worth stating, because the whole argument for the flag would change if it were.)
 ///
-/// So a driver that always calls `IoCompleteRequest` -- which is what Windows requires, and what every
-/// real filesystem does -- would complete a deferred request twice on ReactOS.  Checking this flag is what
-/// makes one body correct on both: complete unless the caller said it would.
+/// What is **measured** is ReactOS's behaviour: `IopPerformSynchronousRequest`
+/// (`ntoskrnl/io/iomgr/iofunc.c:145-160`) completes the IRP itself when the caller passed `Deferred` and
+/// the dispatch routine returns anything other than `STATUS_PENDING`; `NtReadFile` and
+/// `NtQueryDirectoryFile` pass `Deferred = TRUE`, `NtLockFile` passes `FALSE`.  So on ReactOS the flag is
+/// the signal, and a driver that also completed would complete twice.
+///
+/// What is **inferred, not measured here**: that Windows treats it the same way.  The flag's presence and
+/// name in the Windows header, and its absence from every documented driver contract, are consistent with
+/// it but are not a test -- no Windows kernel has ever run this driver.  The conservative reading is the
+/// one taken: do not complete what the caller marked, on either kernel.
 pub const IRP_DEFER_IO_COMPLETION: u32 = 0x0800;
 
 /// The caller's buffer for a request, chosen by **which field the I/O manager filled**, not by which
