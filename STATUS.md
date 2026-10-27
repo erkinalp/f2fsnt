@@ -159,7 +159,8 @@ it is a claim.
   from `FileFsFullSizeInformation` (**class 7**), which `volume_query_for` did not serve -- a refused query
   writes nothing, so the caller printed uninitialised memory.  The same defect as `DeleteFile`'s refused
   query, found the same way.  Class 7 is served now (`90b3f76`) with total, caller-available and
-  actual-available units; **guest confirmation owed**, since the probe has not run against this build.
+  actual-available units.  The guest confirms it: `dir D:\` now prints "239,075,320 bytes free" on a
+  256 MB volume, where it used to print ~1.4e19.
 * **`SET_SECURITY` reads the caller's descriptor pointer with no SEH guard.**  Measured: ReactOS puts the
   raw user pointer in `Parameters.SetSecurity.SecurityDescriptor` (`file.c:1837`) with nothing probed.  It
   works because the IRP arrives in the calling thread's context; a bad pointer bugchecks.  `ProbeForRead`

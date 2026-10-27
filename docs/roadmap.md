@@ -22,7 +22,7 @@ out of date.*
 | `IRP_MJ_CLEANUP` (`:405`), `FLUSH_BUFFERS` (`:425`) | **implemented** | ops-layer and ordering tests |
 | `IRP_MJ_QUERY/SET_SECURITY` | **implemented, and the kernel is asked** -- `SeCaptureSubjectContext` + `SeAccessCheck`, fail-closed, both in the 17 imports | `acl.rs`/`ntsec.rs` round-trip tests, `majors`' verdict tests; the kernel's own answer is only exercisable on a guest, and `SET_SECURITY` still reads the caller's descriptor without an SEH frame (STATUS.md) |
 | the file position (`FileObject::advance_position`, `SET_INFORMATION` position) | **implemented** -- reads and writes advance it, a caller can place it | `irp.rs`'s advance test; guest: `type` used to print a file forever with every read at offset 0 |
-| the directory-query protocol (`ReturnSingleEntry`, the wildcard codes, continuations) | **implemented** | `perform.rs` tests for all three; guest confirmation owed |
+| the directory-query protocol (single-entry, the wildcard codes, continuations, filters) | **implemented** | `dir D:\` and `FindFirstFile` are confirmed on the guest; the flags are read from `IO_STACK_LOCATION.Flags` there, not from the struct field a first version used; the filter fix awaits its boot |
 | i386 vs x86-64 codegen | **both checked** | `scripts/gate.sh` compiles `f2fs-nt` both ways |
 
 ### Write-back: implemented, tested, and not reachable
