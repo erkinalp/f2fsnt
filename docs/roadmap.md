@@ -175,9 +175,19 @@ three different answers to the question behind it.
   that only looks equivalent.
 * **The layout knob that *is* analogous is `-s`, "segments per section".**  A section is `-s` segments
   of 2 MiB, so raising it trades locality of allocation against flexibility -- the same trade a cluster
-  size makes, in the units the filesystem actually has.  It should be offered **as itself**, labelled
-  segments-per-section, with the resulting section size shown.  `f2fs-core` cannot set it today: the
-  superblock has `segs_per_sec` and `format` hardcodes it to 1, which is a small gap to close.
+  size makes, in the units the filesystem actually has.  It is offered **as itself**, labelled
+  segments-per-section, with the resulting section size shown: `f2format -s N` exists now and
+  `f2fs-core::format` takes it.  This bullet used to end "`f2fs-core` cannot set it today: the superblock
+  has `segs_per_sec` and `format` hardcodes it to 1", which is no longer true.
+
+  It is **not one field**, which is why the parameter was worth doing carefully rather than flipping a
+  word: measured against `mkfs.f2fs -s 4` on 256 MiB, ours reports `65536 blocks, 124 segments (116
+  main)`, `cp=2048 sit=3072 nat=4096 ssa=5120 main=6144`, and the reference agrees on every one of those
+  (`segs_per_sec 4`, `secs_per_zone 1`, `section_count 29`, `segment_count 124`,
+  `segment_count_main 116`, `segment0_blkaddr 0x800`, and the same four area addresses).  The one field
+  that differs is the usable capacity -- `169869312` bytes against the reference's `150994944` -- and that
+  is the overprovision policy divergence that predates `-s` and is documented in `overprovision_policy`
+  and in commit `b6aa7f1`, not something `-s` introduced.
 * **The erase block enters as information and as a constraint, not as a setting.**  What the OS
   actually exposes is the **discard granularity** (`/sys/block/*/queue/discard_granularity`, 4096 on
   this machine) rather than a NAND erase size, and that is the closest honest proxy.  It needs no
