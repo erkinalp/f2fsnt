@@ -618,6 +618,44 @@ because that is the list `IoRegisterFileSystem` inserts into.  A driver that cre
 control device with the wrong type is never offered a volume, and nothing about the
 compile would say so.
 
+### The security layout, re-confirmed by the compiler rather than by reasoning
+
+`IRP_MJ_QUERY_SECURITY` / `SET_SECURITY` hand the kernel an address, so three numbers decide
+whether that is a security check or memory corruption: `sizeof(SECURITY_SUBJECT_CONTEXT)`
+(32 on x86-64, 16 on i386), `offsetof(IRP, RequestorMode)` (64 / 32), and the offsets of
+`Parameters.QuerySecurity.Length` and `Parameters.SetSecurity.SecurityDescriptor` (336 / 16
+and 338 / 8).
+
+The sizes can be checked without a Windows host, because the structure is in mingw's copy of
+the header (`/usr/share/mingw-w64/include/ddk/wdm.h:2161`).  The expected value has to be per
+target -- a single file asserting both 16 and 32 cannot compile on either, which is the kind of
+"obvious" snippet that fails the first time it is actually run:
+
+```sh
+for t in i686 x86_64; do
+  esc=$([ "$t" = i686 ] && echo 16 || echo 32)      # sizeof(SECURITY_SUBJECT_CONTEXT)
+  rmo=$([ "$t" = i686 ] && echo 32 || echo 64)      # offsetof(IRP, RequestorMode)
+  cat > /var/tmp/sec-layout.c <<EOF
+#include <ntddk.h>
+char subject_context_size[sizeof(SECURITY_SUBJECT_CONTEXT) == $esc ? 1 : -1];
+char requestor_mode_offset[offsetof(IRP, RequestorMode) == $rmo ? 1 : -1];
+EOF
+  ${t}-w64-mingw32-gcc -I/usr/${t}-w64-mingw32/include/ddk -c /var/tmp/sec-layout.c -o /dev/null \
+    && echo "$t: both hold"
+done
+```
+
+Run on 2026-10-27, both targets compile: the constants are confirmed by the compiler rather
+than by reading the layout.  This is a *re-confirmation* rather than a discovery -- `irp.rs`
+already derived the offsets by printing them -- but it is the difference between "measured
+once, in a transcript" and "asserted by a compiler anyone can re-run", and the second is what a
+constant guarding a kernel call should have.
+
+The two `Parameters` offsets are **not** re-confirmed by this trick: they are inside anonymous
+unions that do not carry a portable `offsetof` path, which is exactly why `irp.rs` stores the
+stack location as bytes and indexes it.  So those stay measured-once, and that is said here
+rather than left to look uniform with the others.
+
 
 ## Closing audit
 
