@@ -60,6 +60,22 @@ impl Default for DeviceState {
     }
 }
 
+impl core::ops::Deref for DeviceState {
+    type Target = VolumeContext;
+    /// A `DeviceState` *is* the volume's state plus a writer, so every read-only caller takes the context
+    /// without knowing the writer exists -- which is why the write-back change touched the `write` call sites
+    /// and almost nothing else.
+    fn deref(&self) -> &VolumeContext {
+        &self.volume
+    }
+}
+
+impl core::ops::DerefMut for DeviceState {
+    fn deref_mut(&mut self) -> &mut VolumeContext {
+        &mut self.volume
+    }
+}
+
 /// One open file's state, held in `FILE_OBJECT::FsContext`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileContext {
