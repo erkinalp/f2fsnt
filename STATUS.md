@@ -63,8 +63,25 @@ it is a claim.
   caller marked the request.  That Windows behaves as ReactOS does is inferred from the flag rather than
   measured: no Windows kernel has run this driver.  Completion is now the driver's except when
   the handler is pending or the caller set `IRP_DEFER_IO_COMPLETION` (measured `0x800`), decided in one
-  tested function (`7c84db7`).  **Guest confirmation owed**, and the console probe that never returned is
-  the thing to watch.
+  tested function (`7c84db7`).  A guest round confirmed the **unconditional** form (`89c1d5b`): no
+  bugcheck, every operation behaved, and the probe that had printed its results and never exited for four
+  rounds now returns -- `VMPROBE4.EXE` is absent from a shutdown report that named fourteen other
+  processes, with a control boot naming `cmd.exe`.  The **conditional** form has not been on a guest: that
+  is the open half.
+
+### Fixed, and waiting on one boot
+
+* **A sequential read never moved the file position, so `type` never ended.**  Measured on the guest as a
+  side observation: `type D:\hello.txt` printed the file forever, with **679 reads, every one at offset
+  0**, and the same image without the completion change looped identically -- so it predates all of it, and
+  a probe that reads once at offset 0 could never see it.  The cause is a missing half of a contract: the
+  I/O manager sets `FO_SYNCHRONOUS_IO` from the create options (`iomgr/file.c:860-865`) and the
+  *filesystem* keeps `FileObject->CurrentByteOffset` current.  ReactOS's own `fastfat` does it in two
+  lines (`read.c:910-913`, `write.c:1122-1126`); this driver never touched the field, so every read asked
+  for the same bytes.  Now `FileObject::advance_position` implements exactly the reference's condition --
+  synchronous and not paging I/O -- and is a method on the type so it is testable without an IRP
+  (`d80f8aa`).  **Guest confirmation owed**, and the test is unambiguous: `type` must print the file once
+  and return.
 
 ### Fixed, with the reference checker as the evidence
 
