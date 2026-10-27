@@ -48,6 +48,14 @@ fn dispatch() -> CliResult<ExitCode> {
         .iter()
         .any(|f| matches!(*f, "-R" | "-r" | "--recursive"));
 
+    // `<command> --help` has to work.  It is the first thing anyone types, and a command that
+    // answers "--class=<name> is required" to `corrupt --help` has told the user nothing about
+    // what the class names are.  Handled here, before dispatch, so every command gets it.
+    if flags.iter().any(|f| matches!(*f, "-h" | "--help")) {
+        usage();
+        return Ok(ExitCode::SUCCESS);
+    }
+
     // The volume is always opened read-only: every command inspects, and `extract`
     // writes only outside the volume.
     let device = |idx: usize| -> CliResult<FileDevice> {
@@ -138,7 +146,14 @@ fn dispatch() -> CliResult<ExitCode> {
             let class = flags
                 .iter()
                 .find_map(|f| f.strip_prefix("--class="))
-                .ok_or_else(|| String::from("corrupt: --class=<name> is required"))?;
+                .ok_or_else(|| {
+                    // The help text tells the user this command lists its class names, so it has to:
+                    // one source for the list, in the library where `corrupt` itself reads it.
+                    format!(
+                        "corrupt: --class=<name> is required\n  known classes: {}",
+                        f2fs_cli::CORRUPT_CLASSES.join(", ")
+                    )
+                })?;
             let path = pos
                 .first()
                 .ok_or_else(|| String::from("corrupt: a volume path is required"))?;
@@ -184,8 +199,13 @@ fn usage() {
          \x20 extract <volume> <path> <dir>  copy a file or tree out of the volume\n\
          \x20 install <image> --payload=<dir> [--boot-files=<dir>] [--align=<bytes>] [--verify]\n\
          \x20                            lay out, format, populate and verify a bootable install\n\
+         \x20 corrupt <volume> --class=<name>\n\
+         \x20                            **destructive**: corrupt a copy on purpose, for the\n\
+         \x20                            differential harness against fsck.f2fs.  The class names\n\
+         \x20                            are listed by `f2fsnt corrupt <volume>` with no --class.\n\
          \x20 version\n\
          \n\
-         A <volume> is an image file or a device path; it is always opened read-only."
+         \x20 <volume> is an image file or a device path, always opened read-only -- except by\n\
+         \x20 `install` and `corrupt`, which write by design."
     );
 }

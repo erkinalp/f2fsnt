@@ -427,6 +427,23 @@ fn mutate_inode(
     Ok(())
 }
 
+/// Every class [`corrupt`] accepts, in one place, so the help text, the "missing `--class`" error and
+/// the "unknown class" error cannot drift apart from each other.
+///
+/// It is *not* the authority on what the code can do -- the match inside [`corrupt`] is -- which is why
+/// `every_documented_class_is_reachable` runs each name through `corrupt` and fails if one arrives at
+/// the catch-all.  A list that is documented and unreachable is exactly the failure this guards.
+pub const CORRUPT_CLASSES: &[&str] = &[
+    "sit-valid-map",
+    "checkpoint-body",
+    "root-inode-block",
+    "root-inode-links",
+    "dentry-hash",
+    "symlink-target",
+    "block-address-past-end",
+    "truncate",
+];
+
 /// Corrupt a volume **deliberately**, for the differential harness.
 ///
 /// This exists so that the harness does not carry its own copy of the on-disk layout.  Every offset here comes
@@ -597,7 +614,18 @@ pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
             f.set_len(len / 2)?;
             return Ok(());
         }
-        other => return Err(format!("corrupt: unknown class {other}").into()),
+        // The list is spelled out here rather than derived, and deliberately adjacent to the arms it
+        // describes: an arm added without a word here shows up in the same diff.  It is also the one
+        // place the help text and the "missing --class" error read from, so a name cannot be documented
+        // and unreachable -- `every_documented_class_is_reachable` fails if it is.
+        other => {
+            return Err(format!(
+                "corrupt: unknown class {other}\n\
+                 \x20 known classes: {}",
+                CORRUPT_CLASSES.join(", ")
+            )
+            .into())
+        }
     }
     let _ = blk;
     Ok(())
@@ -1532,5 +1560,37 @@ mod tests {
         assert_eq!(deep.len(), 9000);
         assert!(deep.iter().all(|b| *b == 0x7E));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every name in [`CORRUPT_CLASSES`] must reach an arm of `corrupt`, and the error for a name that
+    /// does not must name all of them.
+    ///
+    /// This is the drift guard for a hand-written list: the list is what the help text and the two
+    /// errors read, the `match` is what actually exists, and nothing in the type system connects them.
+    /// Without this, adding a class to the list and forgetting the arm would advertise a class that
+    /// always fails with "unknown class".  A *fresh* image per name, because `corrupt` mutates: reusing
+    /// one would let the first class destroy the fixture the rest are judged against.
+    #[test]
+    fn every_documented_class_is_reachable() {
+        for class in CORRUPT_CLASSES {
+            let path = image_file("classes", volume());
+            let message = match corrupt(&path, class) {
+                Ok(()) => String::new(),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                !message.contains("unknown class"),
+                "{class} is in CORRUPT_CLASSES but no arm of `corrupt` handles it: {message}"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+        // And the other direction: an unknown name is refused *and* the refusal is the documentation.
+        let path = image_file("classes-unknown", volume());
+        let err = corrupt(&path, "no-such-class").unwrap_err().to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("unknown class no-such-class"), "{err}");
+        for class in CORRUPT_CLASSES {
+            assert!(err.contains(class), "the refusal must name {class}:\n{err}");
+        }
     }
 }
