@@ -90,6 +90,15 @@ pub fn populate(
     let mut copied = Copied::default();
     walk(&mut writer, root, source, &mut copied)?;
     // One clean checkpoint, so the installed volume is complete on media rather than in a cache.
+    // **One checkpoint for the whole tree: the installer writes back.**
+    //
+    // Every file's blocks and node entries go into the log as they are written; this single checkpoint
+    // publishes them.  That is the right default here for reasons that do not transfer to a mounted volume:
+    // nothing reads the image while it is being populated, so the only reason to commit earlier -- making a
+    // write visible -- never applies, and the volume is finished, so the checkpoint is **clean**
+    // (`CP_UMOUNT_FLAG`), which is what an installer should leave behind.  A driver cannot do this: its reads
+    // interleave with its writes, and an uncommitted write is not replayed on the next mount (measured in
+    // `f2fs-nt`'s `an_uncommitted_write_is_NOT_replayed_by_the_next_mount`), so it needs a read view instead.
     writer.checkpoint(true)?;
     Ok(copied)
 }

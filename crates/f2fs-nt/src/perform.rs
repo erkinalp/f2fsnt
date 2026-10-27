@@ -1624,6 +1624,34 @@ mod tests {
         );
     }
 
+    /// **An uncommitted write does not survive a remount**, measured here rather than assumed, because the
+    /// whole shape of write-back depends on it: if the mount replayed the writer's log, write-back would be a
+    /// delayed commit; it does not, so write-back needs a read view over the live writer.
+    #[test]
+    fn an_uncommitted_write_is_NOT_replayed_by_the_next_mount() {
+        use f2fs_core::blockdev::VecDevice;
+
+        let dev = VecDevice::zeroed(16384);
+        f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).unwrap();
+        let ino = {
+            let mut writer = Writer::open(&dev).expect("open");
+            let ino = writer.create_file(3, b"probe", b"").expect("create");
+            writer.write_at(ino, 0, b"replay me").expect("write");
+            // No commit: the writer is dropped here, which is exactly what a crashed or unflushed session is.
+            ino
+        };
+
+        let fs = f2fs_core::F2fs::mount(&dev).expect("mount");
+        // Measured, and it decides the write-back design: an uncommitted write is **gone** on the next mount,
+        // so `F2fs::mount` does not replay a writer's log and write-back cannot rest on a delayed commit.  It
+        // needs a read view over the live writer, which is the work this test exists to justify.
+        assert!(
+            fs.inode(ino).is_err(),
+            "the log WAS replayed: write-back could then be a delayed commit alone, and this test should be \
+             replaced by one that asserts the data"
+        );
+    }
+
     /// A flush reaches the device, and refuses without a mount.
     #[test]
     fn flushing_reaches_the_volume() {
