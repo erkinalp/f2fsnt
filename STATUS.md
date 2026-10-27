@@ -91,7 +91,7 @@ it is a claim.
 * **No Windows kernel has ever loaded the driver**, and `uf2fs.dll` has never been loaded by a real
   `fmifs.dll`.  It is a `fmifs` provider now -- `Format` and `Chkdsk` in the measured provider ABI, with
   `ProcCount=2`, `Format` writing volumes both checkers accept and `Chkdsk` reporting 0/1/2 -- but no drive
-  letter was ever formatted, no raw volume (`\\\\.\\X:`) was ever passed, and the `PROGRESS`/`TEXTOUTPUT`
+  letter was ever formatted, no raw volume (`\\.\X:`) was ever passed, and the `PROGRESS`/`TEXTOUTPUT`
   payload conventions are our reading of the header rather than a measurement.
 * **VSS shadow copies, the property page, the libparted plugin** are design-only, deliberately: shadow copy
   needs an F2FS `FEATURE_*` bit, and `docs/roadmap.md` section 5 records that inventing one is acceptable
