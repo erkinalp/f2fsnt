@@ -802,7 +802,10 @@ pub fn create(
 
     let mut writer = open_writer(device).map_err(map_error)?;
     let ino = match step {
-        Step::Open => unreachable!("handled above"),
+        // True because `Step::Open` returned above -- but a kernel driver returns an error rather than
+        // panicking on an invariant it would like to hold.  `unreachable!` here was a bugcheck waiting
+        // for a reordering, and the guest has already been killed once by a panic in this crate.
+        Step::Open => return Err(status::STATUS_INVALID_PARAMETER),
         Step::Create => {
             if directory_requested {
                 writer.mkdir(parent, name)
