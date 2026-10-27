@@ -548,12 +548,23 @@ that verification covers matters, so to be precise:
 ## 7. Verification status (honest)
 
 The core is verified against real `mkfs.f2fs`/`sload.f2fs` images with
-`dump.f2fs`/`fsck.f2fs` as ground truth, on Linux.  The driver is **not yet
-verified on a real ReactOS or Windows kernel**: there is no such host on this
-machine, and `cargo check --target x86_64-pc-windows-msvc` is the strongest
-available signal for the driver crates until a ReactOS VM is available.  What
-that does and does not prove is spelled out in `docs/verification.md`; the status
-of each claim is tracked there rather than being asserted here.
+`dump.f2fs`/`fsck.f2fs` as ground truth, on Linux.
+
+The driver **has run on a real NT-family kernel**, ReactOS 0.4.16-i386 under QEMU, and
+`docs/vm-evidence.md` is the transcript rather than a summary: it loads and registers, a volume is
+offered and mounted (`STATUS_SUCCESS` after nineteen block reads at the on-disk offsets), `dir D:\`
+lists the root, and a file is opened and read through `IRP_MJ_READ` until the console prints it.
+Both images link -- x86-64 through the gate, i386 through `scripts/build-driver.sh` (765021 bytes,
+`machine=0x14c`, `subsystem=1`, 17 `ntoskrnl` imports).
+
+This paragraph used to say the driver was "not yet verified on a real ReactOS or Windows kernel:
+there is no such host on this machine", with `cargo check` as the strongest signal.  That was true
+when it was written and stopped being true when the VM came up; leaving it would have told a reader
+the opposite of the project's best evidence.
+
+What that evidence does **not** cover: a write surviving a remount, and Windows itself -- ReactOS is
+the NT-family kernel, not Windows.  `docs/verification.md` is the register; the status of each claim
+is tracked there rather than asserted here.
 
 ## 3.1 Who loads the driver, and why the start type is 0
 
@@ -1623,8 +1634,11 @@ what makes the driver's *claims* match what it installs.  Two tests pinned the o
 updated -- which is the honesty mechanism working: the table's state cannot drift from the dispatch table
 without a test noticing, even when the change is a legitimate addition.
 
-`FILE_PERSISTENT_ACLS` still is **not** claimed, because `SET_SECURITY` does not exist yet and the flag is a
-promise that ACLs round-trip both ways.
+`FILE_PERSISTENT_ACLS` is **not** claimed at this point in the sequence -- and the reason given here, that
+`SET_SECURITY` does not exist yet, was true only for a few rounds.  `SET_SECURITY` landed immediately below,
+and the flag was claimed once both majors round-tripped.  See the two later sections, which record that the
+claim was made and then **withdrawn again** for a better reason; the final position is at the end of this
+document, and it is "not claimed".
 
 ### Writing attributes back: `Writer::set_attributes`
 
@@ -1657,10 +1671,24 @@ root: 0755, owner from format
 
 A second test asserts the partial case: a DACL-only mask changes the mode and leaves owner and group alone.
 
-**`FILE_PERSISTENT_ACLS` is now claimed** (0x0000_0008), for the first time, because it is finally true.
-That flag had been deliberately absent through sixty-nine rounds, with a comment saying why, and the commit
-that adds it also rewrites that comment.  Claiming a capability is a promise; this is the only ordering in
-which the promise is honest.
+**`FILE_PERSISTENT_ACLS` was claimed at this point** (0x0000_0008), for the first time, because both
+security majors round-tripped and that was the evidence the earlier rounds had been waiting for.  It had
+been deliberately absent through sixty-nine rounds, with a comment saying why, and the commit that added it
+rewrote that comment.  Claiming a capability is a promise, and this was the ordering in which the promise
+was honest *at that moment*.
+
+**It is withdrawn again now, and the reason is better.**  The flag is Windows' promise that a file system
+*preserves and enforces* security on files, and by the end of this document that is measurably not true:
+`IRP_MJ_QUERY_SECURITY` and `IRP_MJ_SET_SECURITY` call `SeAccessCheck`, but `IRP_MJ_CREATE`,
+`IRP_MJ_READ`, `IRP_MJ_WRITE` and the query majors still consult no descriptor -- so a file's permissions
+are checked when they are read or changed, and not when the file is opened.  `majors.rs` therefore asserts
+the flag is **absent**, which turns the position into something a test can hold rather than a comment that
+can be edited twice.
+
+What that cost, stated plainly: the claim was made and then taken back, and the two paragraphs above are
+the record of it rather than a tidied-up single answer.  What it buys is that the flag now means what NT
+says it means, and the test that asserts its absence is the thing that would have to be deliberately
+reversed to claim it again.
 
 `FILE_NAMED_STREAMS` stays absent: F2FS has no alternate data streams, and claiming it would hand callers a
 surface the driver cannot serve.
