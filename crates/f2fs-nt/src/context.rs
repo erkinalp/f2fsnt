@@ -18,6 +18,24 @@ use alloc::vec::Vec;
 use crate::serve::FileFacts;
 use crate::serve::VolumeFacts;
 
+/// How a write becomes durable.
+///
+/// The difference is *when a write can be read back*, not speed in the abstract:
+///
+/// * [`WriteThrough`](WriteMode::WriteThrough) commits on every write, so a read sees it at once.  The
+///   default, and the safe one.
+/// * [`WriteBack`](WriteMode::WriteBack) leaves the write in the log and commits on flush and shutdown -- what
+///   NT's `FlushFileBuffers` contract asks for.  Reads go through `Writer::view()`, which replays the writer's
+///   uncommitted NAT entries, so they see it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteMode {
+    /// Commit per write.
+    #[default]
+    WriteThrough,
+    /// Leave writes in the log; commit on flush and shutdown.
+    WriteBack,
+}
+
 /// A mounted volume's state, held in the driver's device extension.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VolumeContext {
@@ -35,6 +53,8 @@ pub struct VolumeContext {
     /// The mounted volume, once `IRP_MN_MOUNT_VOLUME` has claimed one.  `None` means attached but
     /// not mounted, and every operation that needs the tree refuses rather than guessing.
     pub mount: Option<crate::perform::Mount>,
+    /// How writes become durable.  See [`WriteMode`].
+    pub write_mode: WriteMode,
 }
 
 /// What the device extension actually holds: the volume's state, plus the write-back writer.

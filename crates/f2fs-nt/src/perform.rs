@@ -102,6 +102,18 @@ impl Mount {
         unsafe { &*self.device }
     }
 
+    /// The device, with the mount's own lifetime.
+    ///
+    /// `Writer<'static>` needs a `&'static dyn BlockDevice`, and the mount already holds one -- its field is
+    /// `*mut (dyn BlockDevice + 'static)` and the constructor's contract is that it stays valid as long as the
+    /// mount does.  This is that contract, given a name.
+    ///
+    /// # Safety
+    /// The mount must outlive the returned borrow.
+    unsafe fn device_static(&self) -> &'static dyn BlockDevice {
+        &*self.device
+    }
+
     /// Mounts the volume, for the duration of one operation.
     fn open(&self) -> core::result::Result<F2fs<'_>, i32> {
         F2fs::mount(self.device()).map_err(map_error)
@@ -411,11 +423,12 @@ pub fn query_security(
 /// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, the mapped status of an inode that cannot be
 /// read, and [`status::STATUS_INVALID_DEVICE_REQUEST`] for a directory.
 pub fn read(
-    volume: &VolumeContext,
+    state: &crate::context::DeviceState,
     ino: u32,
     offset: u64,
     buffer: &mut [u8],
 ) -> core::result::Result<usize, i32> {
+    let volume = &state.volume;
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
 
@@ -424,7 +437,20 @@ pub fn read(
     };
     trace_num("read: ino", ino);
     trace_num("read: length", u32::try_from(buffer.len()).unwrap_or(u32::MAX));
-    let fs = mount.open()?;
+    // **Prefer the live view**: it replays the entries the writer has set since the last commit, which a
+    // fresh mount cannot see.  With no writer there is nothing uncommitted and the checkpoint is the truth.
+    let live;
+    let fresh;
+    let fs = match state.writer.as_ref() {
+        Some(writer) => {
+            live = writer.view().map_err(map_error)?;
+            &live
+        }
+        None => {
+            fresh = mount.open()?;
+            &fresh
+        }
+    };
     trace("read: mounted");
     let inode = fs.inode(ino).map_err(map_error)?;
     trace("read: inode");
@@ -451,11 +477,12 @@ pub fn read(
 /// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, and the mapped status of whatever the write
 /// path refuses -- a directory, or a position past what this driver's write path reaches.
 pub fn write(
-    volume: &VolumeContext,
+    state: &mut crate::context::DeviceState,
     ino: u32,
     offset: u64,
     buffer: &[u8],
 ) -> core::result::Result<usize, i32> {
+    let volume = &state.volume;
     // Serialised against every other request on this volume, like the read path.
     let _held = crate::gate::enter();
     // A read-only mount answers like a write-protected volume rather than pretending to write.
@@ -471,9 +498,25 @@ pub fn write(
             return Err(status::STATUS_INVALID_DEVICE_REQUEST);
         }
     }
-    let mut writer = Writer::open(mount.device()).map_err(map_error)?;
+    // **One writer for the volume's lifetime.**  A writer opened per request reads the checkpoint and knows
+    // nothing of an earlier request's entries, so dropping it there would leave data in log blocks no
+    // checkpoint references -- unrecoverable, because an uncommitted write is not replayed on the next mount.
+    if state.writer.is_none() {
+        let device = {
+            let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+            // SAFETY: the writer is dropped with the extension, and the mount is the device's own state.
+            unsafe { Mount::device_static(mount) }
+        };
+        state.writer = Some(Writer::open(device).map_err(map_error)?);
+    }
+    let write_mode = state.volume.write_mode;
+    let writer = state.writer.as_mut().expect("installed above");
     let written = writer.write_at(ino, offset, buffer).map_err(map_error)?;
-    writer.commit().map_err(map_error)?;
+    // Write-through publishes now so the next read sees it without the live view; write-back leaves it in the
+    // log and `flush` commits, which is the NT contract.
+    if write_mode == crate::context::WriteMode::WriteThrough {
+        writer.commit().map_err(map_error)?;
+    }
     Ok(written)
 }
 
@@ -563,11 +606,40 @@ pub fn remove(
 ///
 /// # Errors
 /// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, and the mapped status of a device that fails.
-pub fn flush(volume: &VolumeContext) -> core::result::Result<(), i32> {
+/// Publishes what write-back left in the log, for `IRP_MJ_CLEANUP`.
+///
+/// NT closes a handle and then expects the data to be there: a write acknowledged without a flush is durable
+/// once the file is closed.  This commits the writer and does **not** flush the device -- the checkpoint is
+/// what makes the data reachable, and `flush` is for the caller that asks for the cache to be pushed too.
+///
+/// # Errors
+/// Whatever the commit reports.
+pub fn cleanup(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
     let _held = crate::gate::enter();
-    let Some(mount) = volume.mount.as_ref() else {
+    if let Some(writer) = state.writer.as_mut() {
+        writer.commit().map_err(map_error)?;
+    }
+    Ok(())
+}
+
+/// Make what has been written durable: commit the writer, **then** push the device's cache out.
+///
+/// The order is the whole contract.  Committing publishes the checkpoint, which is what makes the data
+/// reachable; flushing the device first would acknowledge blocks that no checkpoint references, and a power
+/// cut between the two would leave a volume whose cache said "durable" and whose checkpoint disagreed.
+///
+/// # Errors
+/// Whatever the commit or the device flush reports.
+pub fn flush(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
+    let _held = crate::gate::enter();
+    let Some(mount) = state.volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
+    // **The checkpoint first, then the device cache.**  Reversing these acknowledges blocks no checkpoint
+    // references -- the one ordering bug in a write-back design that loses data while reporting success.
+    if let Some(writer) = state.writer.as_mut() {
+        writer.commit().map_err(map_error)?;
+    }
     // `BlockDevice::flush` reports `IoError`, and the crate's error type wraps it -- so it goes
     // through the same tested NTSTATUS mapping as every other device failure rather than getting a
     // status invented for this one call.
@@ -980,15 +1052,18 @@ mod tests {
         f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).unwrap();
         let boxed: alloc::boxed::Box<dyn BlockDevice> = alloc::boxed::Box::new(dev);
         let mount = leak(boxed, 3).expect("mount");
-        let mut volume = with_mount(crate::serve::VolumeFacts::default(), mount);
-        volume.read_only = true;
+        let mut state = crate::context::DeviceState {
+            volume: with_mount(crate::serve::VolumeFacts::default(), mount),
+            writer: None,
+        };
+        state.volume.read_only = true;
 
-        let status = write(&volume, 3, 0, b"x").expect_err("a read-only mount refuses writes");
+        let status = write(&mut state, 3, 0, b"x").expect_err("a read-only mount refuses writes");
         assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
-        let status = set_end_of_file(&volume, 3, 0).expect_err("truncate too");
+        let status = set_end_of_file(&state, 3, 0).expect_err("truncate too");
         assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
         // Reading is what the volume is still for, so it must not be gated with the writes.
-        let _ = read(&volume, 3, 0, &mut [0u8; 1]);
+        let _ = read(&state, 3, 0, &mut [0u8; 1]);
     }
 
     /// **The boot path, on the host.**  A torn commit leaves the checkpoint counters disagreeing with
@@ -1058,16 +1133,16 @@ mod tests {
     /// `IRP_MJ_SET_SECURITY` wrap, so a bug in the mapping, the writer or the parse fails here.
     #[test]
     fn security_round_trips_through_the_nt_layer() {
-        let volume = volume();
+        let mut state = state();
         let mut before = [0u8; 512];
-        let n = query_security(&volume, 3, &mut before).expect("the root has a descriptor");
+        let n = query_security(&state, 3, &mut before).expect("the root has a descriptor");
         let parsed = crate::security::parse(&before[..n]).expect("it parses");
         assert_eq!(parsed.mode, 0o755, "as `format` made it");
 
         // Change every part, the way an NT caller with a DACL and owner change would.
         let (bytes, _) = crate::security::Descriptor::from_mode(0o640, 4242, 4343, true).encode();
         set_security(
-            &volume,
+            &state,
             3,
             DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
             &bytes,
@@ -1075,7 +1150,7 @@ mod tests {
         .expect("the descriptor applies");
 
         let mut after = [0u8; 512];
-        let n = query_security(&volume, 3, &mut after).expect("read back");
+        let n = query_security(&state, 3, &mut after).expect("read back");
         let back = crate::security::parse(&after[..n]).expect("it parses");
         assert_eq!(back.mode, 0o640, "the DACL round-tripped");
         assert_eq!(back.uid, Some(4242), "the owner round-tripped");
@@ -1085,12 +1160,12 @@ mod tests {
     /// A mask that does not name a part does not touch it.
     #[test]
     fn set_security_writes_only_what_the_mask_names() {
-        let volume = volume();
+        let mut state = state();
         let (bytes, _) = crate::security::Descriptor::from_mode(0o600, 7, 8, false).encode();
         // DACL only: the owner and group must keep the values `format` gave them.
-        set_security(&volume, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
+        set_security(&state, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
         let mut after = [0u8; 512];
-        let n = query_security(&volume, 3, &mut after).expect("read back");
+        let n = query_security(&state, 3, &mut after).expect("read back");
         let back = crate::security::parse(&after[..n]).expect("it parses");
         assert_eq!(back.mode, 0o600, "the DACL was applied");
         assert_ne!(back.uid, Some(7), "but the owner was not");
@@ -1104,9 +1179,9 @@ mod tests {
     /// known by construction -- and finds the child by name rather than assuming which record is which.
     #[test]
     fn the_listing_records_carry_name_inode_and_type() {
-        let volume = volume();
+        let mut state = state();
         let mut buffer = alloc::vec![0u8; 16384];
-        let listing = read_directory(&volume, 3, 0, None, &mut buffer).expect("list the root");
+        let listing = read_directory(&state, 3, 0, None, &mut buffer).expect("list the root");
         assert!(listing.information > 0, "the root has entries");
         let record = &buffer[..listing.information];
         let at = |i: usize, r: &[u8]| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
@@ -1138,9 +1213,9 @@ mod tests {
     /// The descriptor a query returns is built from the inode, not from a default.
     #[test]
     fn the_security_descriptor_comes_from_the_inode() {
-        let volume = volume();
+        let mut state = state();
         let mut buffer = [0u8; 512];
-        let written = query_security(&volume, 3, &mut buffer).expect("the root has a descriptor");
+        let written = query_security(&state, 3, &mut buffer).expect("the root has a descriptor");
         let parsed =
             crate::security::parse(&buffer[..written]).expect("a descriptor this driver wrote");
         // `format` makes the root a directory with 0755, and the descriptor must say so.
@@ -1150,9 +1225,14 @@ mod tests {
         // A buffer too small is refused with the status that says so, not silently truncated.
         let mut tiny = [0u8; 8];
         assert_eq!(
-            query_security(&volume, 3, &mut tiny),
+            query_security(&state, 3, &mut tiny),
             Err(status::STATUS_BUFFER_TOO_SMALL)
         );
+    }
+
+    /// The writable view of `volume()`: the same volume with an empty writer slot.
+    fn state() -> crate::context::DeviceState {
+        crate::context::DeviceState { volume: volume(), writer: None }
     }
 
     /// A formatted volume, mounted, with a directory to create in.
@@ -1173,7 +1253,7 @@ mod tests {
     /// Returns the context and the inode, and deliberately keeps the device reachable through the mount
     /// (`Mount::device_of`) so a test can *remount* it -- which is the only way to ask "is this durable?"
     /// without pretending that a `Writer` still open is the same thing as a volume on disk.
-    fn rw_volume_with_file() -> (VolumeContext, u32) {
+    fn rw_volume_with_file() -> (crate::context::DeviceState, u32) {
         let device = VecDevice::zeroed(16384);
         format(&device, &FormatOptions::default()).expect("format");
         let ino = {
@@ -1183,10 +1263,11 @@ mod tests {
             ino
         };
         let mount = leak(Box::new(device), 3).expect("a mount with a UUID");
-        (with_mount(crate::serve::VolumeFacts::default(), mount), ino)
+        let volume = with_mount(crate::serve::VolumeFacts::default(), mount);
+        (crate::context::DeviceState { volume, writer: None }, ino)
     }
 
-    fn read_back(volume: &VolumeContext, ino: u32, expect: &[u8], what: &str) {
+    fn read_back(volume: &crate::context::DeviceState, ino: u32, expect: &[u8], what: &str) {
         let mut buffer = alloc::vec![0u8; expect.len()];
         let read = read(volume, ino, 0, &mut buffer).expect("read back");
         assert_eq!(read, expect.len(), "{what}: short read");
@@ -1198,28 +1279,28 @@ mod tests {
     /// without it, so this is the test that fails if the commit and the device flush get reversed.
     #[test]
     fn a_write_survives_a_flush_and_a_remount() {
-        let (volume, ino) = rw_volume_with_file();
-        write(&volume, ino, 0, b"after a flush").expect("write");
-        flush(&volume).expect("flush");
+        let (mut state, ino) = rw_volume_with_file();
+        write(&mut state, ino, 0, b"after a flush").expect("write");
+        flush(&mut state).expect("flush");
 
-        let mount = volume.mount.as_ref().expect("mounted");
+        let mount = state.volume.mount.as_ref().expect("mounted");
         let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
         assert!(
             fresh.inode(ino).is_ok(),
             "the inode must exist in the checkpoint after a flush, or the write was never committed"
         );
-        read_back(&volume, ino, b"after a flush", "flush");
+        read_back(&state, ino, b"after a flush", "flush");
     }
 
     /// A clean shutdown must commit too: it is what `IRP_MJ_CLEANUP` ends in, and a write acknowledged before
     /// it is what a user closes an editor for.
     #[test]
     fn a_write_survives_a_clean_shutdown() {
-        let (volume, ino) = rw_volume_with_file();
-        write(&volume, ino, 0, b"after cleanup").expect("write");
-        let mount = volume.mount.as_ref().expect("mounted");
+        let (mut state, ino) = rw_volume_with_file();
+        write(&mut state, ino, 0, b"after cleanup").expect("write");
+        let mount = state.volume.mount.as_ref().expect("mounted");
         clean_shutdown(Mount::device_of(mount)).expect("clean shutdown");
-        read_back(&volume, ino, b"after cleanup", "clean shutdown");
+        read_back(&state, ino, b"after cleanup", "clean shutdown");
     }
 
     /// The invariant that matters when nothing was flushed: the volume must still **mount**.  The data may be
@@ -1227,10 +1308,10 @@ mod tests {
     /// called flush must not lose the volume, only the unsaved write.
     #[test]
     fn an_unflushed_write_leaves_the_volume_mountable() {
-        let (volume, ino) = rw_volume_with_file();
-        write(&volume, ino, 0, b"never flushed").expect("write");
+        let (mut state, ino) = rw_volume_with_file();
+        write(&mut state, ino, 0, b"never flushed").expect("write");
 
-        let mount = volume.mount.as_ref().expect("mounted");
+        let mount = state.volume.mount.as_ref().expect("mounted");
         let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount))
             .expect("an unflushed write must not make the volume unmountable");
         // Whatever the checkpoint says about the inode, the volume reads consistently.
@@ -1252,40 +1333,40 @@ mod tests {
     /// error.
     #[test]
     fn resolving_reports_the_three_states() {
-        let volume = volume();
-        assert_eq!(resolve(&volume, "/").expect("the root"), (Presence::Directory, 3));
-        assert_eq!(resolve(&volume, "/dir").expect("a directory"), (Presence::Directory, resolve(&volume, "/dir").unwrap().1));
-        assert_eq!(resolve(&volume, "/nope").expect("missing"), (Presence::Missing, 0));
-        assert!(matches!(resolve(&volume, "/dir").unwrap().0, Presence::Directory));
+        let mut state = state();
+        assert_eq!(resolve(&state, "/").expect("the root"), (Presence::Directory, 3));
+        assert_eq!(resolve(&state, "/dir").expect("a directory"), (Presence::Directory, resolve(&state, "/dir").unwrap().1));
+        assert_eq!(resolve(&state, "/nope").expect("missing"), (Presence::Missing, 0));
+        assert!(matches!(resolve(&state, "/dir").unwrap().0, Presence::Directory));
     }
 
     /// Creating a file, a directory, and opening what is there.
     #[test]
     fn a_create_carries_out_what_the_decision_said() {
-        let volume = volume();
+        let mut state = state();
         // `FILE_OPEN_IF` with nothing there: create.
-        let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&volume, "/new.txt").unwrap().0)
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&state, "/new.txt").unwrap().0)
             .expect("a decision");
         assert_eq!(action, create::FILE_CREATED);
-        let outcome = create(&volume, "/new.txt", action, step, 0).expect("create");
+        let outcome = create(&state, "/new.txt", action, step, 0).expect("create");
         assert_eq!(outcome.action, create::FILE_CREATED);
         assert_eq!(
-            resolve(&volume, "/new.txt").expect("resolve").0,
+            resolve(&state, "/new.txt").expect("resolve").0,
             Presence::File,
             "and it is really there"
         );
 
         // A directory.
-        let (action, step) = create::decide(FILE_OPEN_IF, FILE_DIRECTORY_FILE, resolve(&volume, "/sub").unwrap().0)
+        let (action, step) = create::decide(FILE_OPEN_IF, FILE_DIRECTORY_FILE, resolve(&state, "/sub").unwrap().0)
             .expect("a decision");
-        create(&volume, "/sub", action, step, FILE_DIRECTORY_FILE).expect("mkdir");
-        assert_eq!(resolve(&volume, "/sub").unwrap().0, Presence::Directory);
+        create(&state, "/sub", action, step, FILE_DIRECTORY_FILE).expect("mkdir");
+        assert_eq!(resolve(&state, "/sub").unwrap().0, Presence::Directory);
 
         // `FILE_OPEN_IF` with something there: open, and nothing is written.
-        let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&volume, "/new.txt").unwrap().0)
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&state, "/new.txt").unwrap().0)
             .expect("a decision");
         assert_eq!(action, create::FILE_OPENED);
-        let opened = create(&volume, "/new.txt", action, step, 0).expect("open");
+        let opened = create(&state, "/new.txt", action, step, 0).expect("open");
         assert_ne!(opened.ino, 0, "and it names the file that was there");
     }
 
@@ -1293,16 +1374,16 @@ mod tests {
     /// the status a caller expects, rather than truncating something that is not a file.
     #[test]
     fn a_replace_truncates_a_file_and_refuses_a_directory() {
-        let volume = volume();
+        let mut state = state();
         // A file with content, then an overwrite.
         {
             let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-            create(&volume, "/data.bin", action, step, 0).expect("create");
+            create(&state, "/data.bin", action, step, 0).expect("create");
         }
         let (action, step) =
             create::decide(FILE_OVERWRITE_IF, 0, Presence::File).expect("a decision");
         assert_eq!(action, create::FILE_OVERWRITTEN);
-        create(&volume, "/data.bin", action, step, 0).expect("overwrite a file");
+        create(&state, "/data.bin", action, step, 0).expect("overwrite a file");
 
         // **A directory cannot be replaced at all**, and the validation rule is what says so:
         // `FILE_DIRECTORY_FILE` is legal only with CREATE, OPEN or OPEN_IF, so no replace
@@ -1319,7 +1400,7 @@ mod tests {
         // refusal rather than an attempt, because there is no legal request that produces it.
         assert_eq!(
             create(
-                &volume,
+                &state,
                 "/dir",
                 create::FILE_OVERWRITTEN,
                 Step::Replace,
@@ -1333,34 +1414,34 @@ mod tests {
     /// refused before anything is written.
     #[test]
     fn impossible_parents_and_names_are_refused() {
-        let volume = volume();
+        let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
         assert_eq!(
-            create(&volume, "/nowhere/file", action, step, 0),
+            create(&state, "/nowhere/file", action, step, 0),
             Err(status::STATUS_OBJECT_PATH_NOT_FOUND)
         );
         // `/new.txt` is created first, so a create *under* it has a parent that is not a directory.
-        create(&volume, "/new.txt", action, step, 0).expect("create");
+        create(&state, "/new.txt", action, step, 0).expect("create");
         assert_eq!(
-            create(&volume, "/new.txt/child", action, step, 0),
+            create(&state, "/new.txt/child", action, step, 0),
             Err(status::STATUS_NOT_A_DIRECTORY)
         );
         // **The root is opened, not created.**  A create that insists on making it is told it is
         // already there, and a plain open hands back the root -- which is the request `dir D:\`
         // starts with, and the one every later request on the handle depends on.
         assert_eq!(
-            create(&volume, "/", action, step, 0),
+            create(&state, "/", action, step, 0),
             Err(status::STATUS_OBJECT_NAME_COLLISION)
         );
         // `FILE_OPEN_IF` on something that exists opens it, which is the case `dir` sends.
         let (open_action, open_step) =
             create::decide(FILE_OPEN_IF, 0, Presence::Directory).unwrap();
-        let root = create(&volume, "/", open_action, open_step, 0).expect("the root opens");
-        let (_, resolved) = super::resolve(&volume, "/").expect("resolve the root");
+        let root = create(&state, "/", open_action, open_step, 0).expect("the root opens");
+        let (_, resolved) = super::resolve(&state, "/").expect("resolve the root");
         assert_eq!(root.ino, resolved, "the same inode the path resolves to");
         let long = alloc::format!("/{}", "x".repeat(300));
         assert_eq!(
-            create(&volume, &long, action, step, 0),
+            create(&state, &long, action, step, 0),
             Err(status::STATUS_NAME_TOO_LONG)
         );
     }
@@ -1368,7 +1449,7 @@ mod tests {
     /// A volume with no mount refuses rather than answering about a volume nobody attached.
     #[test]
     fn an_unmounted_volume_refuses() {
-        let bare = VolumeContext::default();
+        let mut bare = crate::context::DeviceState::default();
         assert_eq!(resolve(&bare, "/"), Err(status::STATUS_NOT_IMPLEMENTED));
         assert_eq!(
             create(&bare, "/x", create::FILE_CREATED, Step::Create, 0),
@@ -1404,10 +1485,10 @@ mod tests {
     /// A file's facts come from its inode, and a file that was just created has them.
     #[test]
     fn a_files_facts_come_from_its_inode() {
-        let volume = volume();
-        let mount = volume.mount.as_ref().expect("mounted");
+        let mut state = state();
+        let mount = state.volume.mount.as_ref().expect("mounted");
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&volume, "/facts.bin", action, step, 0).expect("create");
+        let outcome = create(&state, "/facts.bin", action, step, 0).expect("create");
         let facts = file_facts(mount, outcome.ino).expect("facts");
         assert_eq!(facts.index, u64::from(outcome.ino), "the file id is the inode number");
         assert_eq!(facts.standard.end_of_file, 0, "a new file is empty");
@@ -1479,14 +1560,14 @@ mod tests {
     /// Reading a file: the whole thing, a window into it, past its end, and the two refusals.
     #[test]
     fn reading_a_file_follows_its_offsets_and_its_end() {
-        let volume = volume();
+        let mut state = state();
         // Long enough to leave the inline and single-block paths: the CLI's own test uses this size
         // for the same reason.
         let content: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
         // Written through the same writer the create handler uses, so the read is tested against
         // data this project produced rather than against a fixture's.
         let ino = {
-            let mount = volume.mount.as_ref().expect("mounted");
+            let mount = state.volume.mount.as_ref().expect("mounted");
             let mut writer = Writer::open(mount.device()).expect("writer");
             let ino = writer
                 .create_file(3, b"payload.bin", &content)
@@ -1497,22 +1578,22 @@ mod tests {
 
         // The whole file.
         let mut buffer = vec![0u8; content.len()];
-        let got = read(&volume, ino, 0, &mut buffer).expect("read");
+        let got = read(&state, ino, 0, &mut buffer).expect("read");
         assert_eq!(got, content.len(), "a whole-file read returns its length");
         assert_eq!(buffer, content, "and its bytes");
 
         // A window into it, at an offset that is not a block boundary.
         let mut window = vec![0u8; 100];
-        assert_eq!(read(&volume, ino, 4097, &mut window).expect("read"), 100);
+        assert_eq!(read(&state, ino, 4097, &mut window).expect("read"), 100);
         assert_eq!(window, content[4097..4197]);
 
         // At the end: nothing left is not a failure.
-        assert_eq!(read(&volume, ino, content.len() as u64, &mut window).expect("at eof"), 0);
-        assert_eq!(read(&volume, ino, 999_999, &mut window).expect("past eof"), 0);
+        assert_eq!(read(&state, ino, content.len() as u64, &mut window).expect("at eof"), 0);
+        assert_eq!(read(&state, ino, 999_999, &mut window).expect("past eof"), 0);
 
         // A directory is not a byte stream.
         assert_eq!(
-            read(&volume, 3, 0, &mut window),
+            read(&state, 3, 0, &mut window),
             Err(status::STATUS_INVALID_DEVICE_REQUEST)
         );
     }
@@ -1520,7 +1601,7 @@ mod tests {
     /// A volume with no mount refuses, as everywhere else.
     #[test]
     fn reading_without_a_mount_refuses() {
-        let bare = VolumeContext::default();
+        let mut bare = crate::context::DeviceState::default();
         assert_eq!(read(&bare, 1, 0, &mut [0u8; 4]), Err(status::STATUS_NOT_IMPLEMENTED));
     }
 
@@ -1528,44 +1609,44 @@ mod tests {
     /// asked for -- the three cases a caller distinguishes.
     #[test]
     fn writing_a_file_round_trips_and_extends() {
-        let volume = volume();
+        let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&volume, "/w.bin", action, step, 0).expect("create");
+        let outcome = create(&state, "/w.bin", action, step, 0).expect("create");
 
         // A write into the empty file.
-        assert_eq!(write(&volume, outcome.ino, 0, b"hello").expect("write"), 5);
+        assert_eq!(write(&mut state, outcome.ino, 0, b"hello").expect("write"), 5);
         // An extending write, past the end, which leaves a hole between.
         assert_eq!(
-            write(&volume, outcome.ino, 5 + 4096, b"tail").expect("extend"),
+            write(&mut state, outcome.ino, 5 + 4096, b"tail").expect("extend"),
             4
         );
 
         let mut buf = [0u8; 5];
-        assert_eq!(read(&volume, outcome.ino, 0, &mut buf).expect("read"), 5);
+        assert_eq!(read(&state, outcome.ino, 0, &mut buf).expect("read"), 5);
         assert_eq!(&buf, b"hello");
         let mut tail = [0u8; 4];
-        assert_eq!(read(&volume, outcome.ino, 5 + 4096, &mut tail).expect("read tail"), 4);
+        assert_eq!(read(&state, outcome.ino, 5 + 4096, &mut tail).expect("read tail"), 4);
         assert_eq!(&tail, b"tail");
         // The hole reads as zeros rather than failing.  It lies between the five bytes written at
         // offset 0 and the four written at 4101, so it is read *where it is* -- reading at 4096
         // runs into the tail, which is what a first version of this test did.
         let mut gap = [0xFFu8; 16];
-        read(&volume, outcome.ino, 100, &mut gap).expect("read hole");
+        read(&state, outcome.ino, 100, &mut gap).expect("read hole");
         assert!(gap.iter().all(|b| *b == 0), "the hole reads as zeros: {gap:?}");
     }
 
     /// The two refusals: a directory, and a volume with no mount.
     #[test]
     fn writing_refuses_what_it_cannot_write() {
-        let volume = volume();
+        let mut state = state();
         assert_eq!(
-            write(&volume, 3, 0, b"x"),
+            write(&mut state, 3, 0, b"x"),
             Err(status::STATUS_INVALID_DEVICE_REQUEST),
             "a directory is not a byte stream"
         );
-        let bare = VolumeContext::default();
+        let mut bare = crate::context::DeviceState::default();
         assert_eq!(
-            write(&bare, 1, 0, b"x"),
+            write(&mut bare, 1, 0, b"x"),
             Err(status::STATUS_NOT_IMPLEMENTED),
             "no mount, no write"
         );
@@ -1574,21 +1655,21 @@ mod tests {
     /// Setting the end of a file shrinks it and extends it, and both are visible to a reader.
     #[test]
     fn setting_the_end_of_file_shrinks_and_extends() {
-        let volume = volume();
+        let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&volume, "/eof.bin", action, step, 0).expect("create");
-        write(&volume, outcome.ino, 0, b"hello world").expect("write 11 bytes");
+        let outcome = create(&state, "/eof.bin", action, step, 0).expect("create");
+        write(&mut state, outcome.ino, 0, b"hello world").expect("write 11 bytes");
 
         // Shrink to five: the core's truncate is exactly this.
-        set_end_of_file(&volume, outcome.ino, 5).expect("shrink");
+        set_end_of_file(&state, outcome.ino, 5).expect("shrink");
         let mut buf = [0u8; 16];
-        assert_eq!(read(&volume, outcome.ino, 0, &mut buf).expect("read"), 5);
+        assert_eq!(read(&state, outcome.ino, 0, &mut buf).expect("read"), 5);
         assert_eq!(&buf[..5], b"hello");
 
         // Extend: the bytes between are zeros, written for real.
-        set_end_of_file(&volume, outcome.ino, 5000).expect("extend");
+        set_end_of_file(&state, outcome.ino, 5000).expect("extend");
         let mut tail = [0xFFu8; 16];
-        let n = read(&volume, outcome.ino, 4990, &mut tail).expect("read tail");
+        let n = read(&state, outcome.ino, 4990, &mut tail).expect("read tail");
         assert_eq!(n, 10);
         // Only the bytes the read filled: the rest of the buffer is the sentinel, untouched.  This
         // is the third test in this project whose assertion covered a window wider than the read.
@@ -1596,7 +1677,7 @@ mod tests {
 
         // And a directory cannot have its end set.
         assert_eq!(
-            set_end_of_file(&volume, 3, 0),
+            set_end_of_file(&state, 3, 0),
             Err(status::STATUS_INVALID_DEVICE_REQUEST)
         );
     }
@@ -1604,21 +1685,21 @@ mod tests {
     /// Removing a name takes it out of its parent, and the filesystem says so afterwards.
     #[test]
     fn removing_a_name_takes_it_out_of_the_directory() {
-        let volume = volume();
+        let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&volume, "/gone.bin", action, step, 0).expect("create");
-        assert_eq!(resolve(&volume, "/gone.bin").expect("resolve").0, Presence::File);
+        let outcome = create(&state, "/gone.bin", action, step, 0).expect("create");
+        assert_eq!(resolve(&state, "/gone.bin").expect("resolve").0, Presence::File);
 
-        remove(&volume, 3, b"gone.bin").expect("remove");
+        remove(&state, 3, b"gone.bin").expect("remove");
         assert_eq!(
-            resolve(&volume, "/gone.bin").expect("resolve").0,
+            resolve(&state, "/gone.bin").expect("resolve").0,
             Presence::Missing,
             "the name is gone from the root"
         );
         // The inode it named is gone too, which is what `unlink`'s accounting is about -- and the
         // status says so: the inode cannot be read because there is no longer one to read.
         assert_eq!(
-            read(&volume, outcome.ino, 0, &mut [0u8; 4]),
+            read(&state, outcome.ino, 0, &mut [0u8; 4]),
             Err(status::STATUS_OBJECT_NAME_NOT_FOUND),
             "the inode the name referred to is gone"
         );
@@ -1652,13 +1733,91 @@ mod tests {
         );
     }
 
+    /// **The objective's second ordering case: write, cleanup, remount.**  `IRP_MJ_CLEANUP` is what NT sends
+    /// when a handle closes, and a caller that wrote and closed -- without ever calling `FlushFileBuffers` --
+    /// expects the data to be there.  Write-back makes that a commit at cleanup rather than at write.
+    #[test]
+    fn a_write_back_write_survives_cleanup_and_a_remount() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        write(&mut state, ino, 0, b"closed handle").expect("write");
+        cleanup(&mut state).expect("cleanup commits");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        let inode = fresh.inode(ino).expect("the closed handle's write must be in the checkpoint");
+        let mut buf = alloc::vec![0u8; 13];
+        let n = fresh.read(&inode, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"closed handle", "cleanup must publish what write-back left in the log");
+    }
+
+    /// **`FILE_WRITE_THROUGH`'s promise**: a write that returns has been committed, so it survives a remount
+    /// with no flush in between.  This is the mode NT uses for metadata it cannot afford to lose, and it is
+    /// the default here.
+    #[test]
+    fn a_write_through_write_survives_without_a_flush() {
+        let (mut state, ino) = rw_volume_with_file();
+        assert_eq!(state.volume.write_mode, crate::context::WriteMode::WriteThrough, "the default");
+        write(&mut state, ino, 0, b"through").expect("write");
+        // Deliberately no flush.
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        assert!(
+            fresh.inode(ino).is_ok(),
+            "a write-through write must be in the checkpoint when the write returns"
+        );
+        read_back(&state, ino, b"through", "write-through");
+    }
+
+    /// **Write-back's promise**: the write is visible to a reader *now* -- through the live view, which is
+    /// what makes this mode usable rather than merely faster -- and durable after a flush.
+    #[test]
+    fn a_write_back_write_is_visible_before_it_is_durable() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        write(&mut state, ino, 0, b"pending").expect("write");
+
+        // Visible before any commit: this read goes through `Writer::view()`, because a fresh mount cannot
+        // see an uncommitted write (measured: `an_uncommitted_write_is_NOT_replayed_by_the_next_mount`).
+        read_back(&state, ino, b"pending", "write-back, unflushed");
+
+        flush(&mut state).expect("flush");
+        read_back(&state, ino, b"pending", "after flush");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        assert!(fresh.inode(ino).is_ok(), "after a flush the checkpoint must carry it");
+    }
+
+    /// **What write-back gives up**, stated as a test: a write that is never flushed is gone after a remount.
+    /// The volume must still **mount** -- losing unsaved data is the contract, losing the volume is corruption
+    /// -- and the data's absence is asserted rather than tolerated, so a future change that quietly starts
+    /// reporting it as durable fails here.
+    #[test]
+    fn an_unflushed_write_back_write_is_absent_but_the_volume_mounts() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        write(&mut state, ino, 0, b"never flushed").expect("write");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount))
+            .expect("an unflushed write must not make the volume unmountable");
+        // The inode was created by the fixture and committed, so it exists; the *write* is what is missing.
+        if let Ok(inode) = fresh.inode(ino) {
+            let mut buf = alloc::vec![0u8; 13];
+            if let Ok(n) = fresh.read(&inode, 0, &mut buf) {
+                assert_ne!(&buf[..n], b"never flushed", "unflushed data must not claim to be durable");
+            }
+        }
+    }
+
     /// A flush reaches the device, and refuses without a mount.
     #[test]
     fn flushing_reaches_the_volume() {
-        let volume = volume();
-        flush(&volume).expect("flush a mounted volume");
-        let bare = VolumeContext::default();
-        assert_eq!(flush(&bare), Err(status::STATUS_NOT_IMPLEMENTED));
+        let mut state = state();
+        flush(&mut state).expect("flush a mounted volume");
+        let mut bare = crate::context::DeviceState::default();
+        assert_eq!(flush(&mut bare), Err(status::STATUS_NOT_IMPLEMENTED));
     }
 
 }

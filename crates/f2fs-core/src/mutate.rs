@@ -1554,7 +1554,10 @@ impl<'d> Writer<'d> {
     /// Whatever re-reading the superblock and checkpoint reports -- the device is shared, not copied, so the
     /// usual I/O failures are possible.
     pub fn view(&self) -> crate::Result<crate::F2fs<'_>> {
-        crate::F2fs::mount_with_nat(self.dev, self.nat.clone())
+        // **Both journals.**  `self.nat` holds what was replayed at mount; the entries set since then live in
+        // `pending_nat` until a commit publishes them, and handing only the first to a reader is what makes a
+        // just-created inode invisible to it.
+        crate::F2fs::mount_with_nat(self.dev, self.nat.extended(&self.pending_nat))
     }
 
     /// addresses (the direct-node path, likewise); plus I/O and corruption errors.

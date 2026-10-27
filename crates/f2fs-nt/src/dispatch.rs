@@ -377,7 +377,7 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+    let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     if length == 0 {
@@ -389,7 +389,7 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
         note("read: buffered");
-match crate::perform::read(volume, context.ino, offset, buffer) {
+match crate::perform::read(state, context.ino, offset, buffer) {
         Ok(0) => {
             irp::finish(irp, ffi::STATUS_END_OF_FILE, 0);
             ffi::STATUS_END_OF_FILE
@@ -467,10 +467,10 @@ unsafe extern "system" fn flush_buffers(device: Pvoid, irp_ptr: Pvoid) -> NTSTAT
     let Some((irp, _stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+    let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    match crate::perform::flush(volume) {
+    match crate::perform::flush(state) {
         Ok(()) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
@@ -567,7 +567,7 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+    let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     if length == 0 {
@@ -577,7 +577,7 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    match crate::perform::write(volume, context.ino, offset, buffer) {
+    match crate::perform::write(state, context.ino, offset, buffer) {
         Ok(written) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, written);
             ffi::STATUS_SUCCESS
@@ -1245,6 +1245,9 @@ unsafe extern "system" fn mount_body(
                     total_blocks: block_count,
                     mount: Some(mount),
                     read_only,
+                    // Write-through unless something asks otherwise: a volume's mode is its own property, and
+                    // nothing outside this driver can request write-back yet.
+                    write_mode: crate::context::WriteMode::default(),
                 },
                 writer: None,
             },
@@ -1339,6 +1342,27 @@ unsafe extern "system" fn query_volume_information(device: Pvoid, irp_ptr: Pvoid
 /// # Safety
 /// `device` must be the `DEVICE_OBJECT` this driver created, and the extension it holds must be
 /// either null or a `VolumeContext` this driver put there.
+/// The device extension as a `DeviceState`, mutably.
+///
+/// The write path holds a live `Writer` across requests, so it needs `&mut`.  Handing one out is sound here
+/// because every handler runs under `crate::gate::enter()`, which is what serialises requests on a volume --
+/// the same reason `volume_context_of` can hand out a `'static` reference at all.
+///
+/// # Safety
+/// Called by the I/O manager with a device object this driver created, from one request at a time.
+unsafe fn device_state_of(device: Pvoid) -> Option<&'static mut crate::context::DeviceState> {
+    if device.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees a device object this driver created.
+    let extension = unsafe { (*device.cast::<crate::irp::DeviceObject>()).device_extension() };
+    if extension.is_null() {
+        return None;
+    }
+    // SAFETY: the driver stores a `DeviceState` there, and `gate::enter` serialises the mutations.
+    Some(unsafe { &mut *extension.cast::<crate::context::DeviceState>() })
+}
+
 unsafe fn volume_context_of(device: Pvoid) -> Option<&'static VolumeContext> {
     if device.is_null() {
         return None;

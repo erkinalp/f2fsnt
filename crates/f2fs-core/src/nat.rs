@@ -71,6 +71,20 @@ impl Nat {
         Self { cache: RefCell::new(Vec::new()), journal }
     }
 
+    /// A NAT reader that replays this one's journal **and then** `extra`.
+    ///
+    /// A `Writer` keeps the entries it has set since the last commit in a separate list, because they are
+    /// published (and journalled) as part of the commit.  A reader that wants to see the writer's live view has
+    /// to have both: the replayed journal, and the entries that have not been committed yet.  The block cache
+    /// starts empty rather than shared -- a cached block may be one the writer has since rewritten, and a
+    /// stale block in a reader is exactly the failure this is trying to make impossible.
+    #[must_use]
+    pub fn extended(&self, extra: &[(u32, F2fsNatEntry)]) -> Self {
+        let mut journal = self.journal.clone();
+        journal.extend_from_slice(extra);
+        Self { cache: RefCell::new(Vec::new()), journal }
+    }
+
     /// A NAT reader with no journal.
     #[must_use]
     pub fn empty() -> Self {
