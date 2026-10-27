@@ -98,8 +98,6 @@ unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> N
         return classes::unserved_class();
     };
     // The file's state, from the handle this request is for.
-    let fs_context = stack.file_object().cast::<Irp>();
-    let _ = fs_context;
     let Some(file) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
         // Never created, or a handle this driver did not make: refuse rather than invent.
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
@@ -109,7 +107,19 @@ unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> N
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let served = serve::serve(query, &file.facts, buffer);
+    // **The file position is live, not the snapshot taken at create.**  `FileFacts` is captured when the
+    // handle is opened, and `FilePositionInformation` is the one class whose answer changes with every
+    // transfer -- reporting the captured zero would contradict the position the read and write paths now
+    // maintain (`FileObject::advance_position`).  Everything else is honestly a snapshot.
+    let mut facts = file.facts.clone();
+    if query == serve::Query::Position {
+        let file_object = stack.file_object();
+        if !file_object.is_null() {
+            // SAFETY: the I/O manager keeps the file object live for the duration of its request.
+            facts.position = unsafe { (*file_object).current_byte_offset() };
+        }
+    }
+    let served = serve::serve(query, &facts, buffer);
     unsafe { complete(irp, served) }
 }
 
