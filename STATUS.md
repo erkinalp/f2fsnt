@@ -49,16 +49,20 @@ it is a claim.
 
 ### Fixed, with the image as the evidence
 
-* **No request was ever completed.**  `objdump` on the built driver found exactly **one** call to
-  `IoCompleteRequest`, inside `verify_volume`; every other handler filled `IoStatus` and returned.  It
-  looked correct because ReactOS's synchronous path reads `Irp->IoStatus` when a dispatch routine does not
-  return `STATUS_PENDING` -- so callers got the right data from an IRP nobody had completed, which is why
-  hundreds of rounds of guest testing never caught it.  What it cost was invisible in a transcript:
-  completion routines never ran, file objects were never dereferenced, requests were never freed, and
-  asynchronous I/O would have hung forever.  The visible symptom was the probe that printed every result
-  and never exited.  Completed once now, in `through_big_stack`, which is installed for every major
-  (`2bd0864`), and the rebuilt image has one call site.  **Guest confirmation owed**, with an unmistakable
-  signal: the probe should return to its prompt and not appear in the shutdown report.
+* **Only one request path completed its IRPs.**  `objdump` found exactly one `IoCompleteRequest` call in
+  the built driver, inside `verify_volume`; every other handler filled `IoStatus` and returned.  The first
+  reading of that -- "no request was ever completed" (`2bd0864`) -- was **wrong**, and ReactOS's own source
+  refutes it: `IopPerformSynchronousRequest` (`iofunc.c:145-160`) completes the IRP itself when the caller
+  passed `Deferred` and the driver returns non-pending, and `NtReadFile`/`NtQueryDirectoryFile` do pass it.
+  So reads were completed by the I/O manager for a caller that had asked to.
+
+  The true defect is narrower: the **non**-deferred paths (`NtLockFile`, create, close,
+  set-information) were completed by neither side -- leaked IRPs, completion routines never run, and
+  asynchronous I/O that would hang -- and on **Windows**, which has no deferred-completion contract, a
+  driver that never completed anything would hang everywhere.  Completion is now the driver's except when
+  the handler is pending or the caller set `IRP_DEFER_IO_COMPLETION` (measured `0x800`), decided in one
+  tested function (`7c84db7`).  **Guest confirmation owed**, and the console probe that never returned is
+  the thing to watch.
 
 ### Fixed, with the reference checker as the evidence
 
