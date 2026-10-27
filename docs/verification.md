@@ -477,7 +477,19 @@ from a failure message:
   flaky ICE it is.  It cost three tool calls to notice that the only difference from a passing
   run was the variable;
 * **`-j 2`**, because the linker has segfaulted on this box under memory pressure with the
-  default job count.
+  default job count;
+* **one observed flake, recorded rather than buried.**  On 2026-10-28 the gate failed once on
+  `f2fs-install`'s `a_payload_larger_than_the_direct_nodes_survives_the_install`, at the final
+  `assert_eq!(got, big, "the payload must survive the round trip byte for byte")` -- the *count* that
+  `populate` reported was right and the *content* was not.  It happened while two QEMU guests were
+  running on the same machine with 34 GB of page cache in use, and it has not recurred in five
+  consecutive runs of that crate on an otherwise idle box, nor when the gate was re-run.  **No cause is
+  established**, and the two things that would matter are already ruled out: each test in that crate
+  uses a scratch directory with its own prefix (`f2fs-install-<test>-<pid>`), so they do not collide,
+  and there is no `Vec::set_len` anywhere in `f2fs-install` or `f2fs-core`, so it is not the
+  uninitialised-memory pattern it first looked like.  If it recurs, the payload is `i % 251` and the
+  reader is the same one the oracle tests use, so a failing `got` against `big` is worth diffing at the
+  first differing offset.
 
 The Windows check is `cargo check --release --target x86_64-pc-windows-msvc`; without
 `--release` it fails on a crate that cannot unwind, which is correct (see its own section).
