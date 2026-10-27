@@ -20,7 +20,9 @@ out of date.*
 | `IRP_MJ_WRITE` (`dispatch.rs:546`), `SET_INFORMATION` (`:482`) | **implemented** | ops-layer tests in `majors.rs`, and the ordering tests in `perform.rs` |
 | write-back (`WriteMode::WriteBack`) | **implemented and tested; not selectable** (below) | six ordering tests in `perform.rs` |
 | `IRP_MJ_CLEANUP` (`:405`), `FLUSH_BUFFERS` (`:425`) | **implemented** | ops-layer and ordering tests |
-| `IRP_MJ_QUERY/SET_SECURITY` (`:701`, `:640`) | **mapping implemented; `SeAccessCheck` missing** | `acl.rs`/`ntsec.rs` round-trip tests |
+| `IRP_MJ_QUERY/SET_SECURITY` | **implemented, and the kernel is asked** -- `SeCaptureSubjectContext` + `SeAccessCheck`, fail-closed, both in the 17 imports | `acl.rs`/`ntsec.rs` round-trip tests, `majors`' verdict tests; the kernel's own answer is only exercisable on a guest, and `SET_SECURITY` still reads the caller's descriptor without an SEH frame (STATUS.md) |
+| the file position (`FileObject::advance_position`, `SET_INFORMATION` position) | **implemented** -- reads and writes advance it, a caller can place it | `irp.rs`'s advance test; guest: `type` used to print a file forever with every read at offset 0 |
+| the directory-query protocol (`ReturnSingleEntry`, the wildcard codes, continuations) | **implemented** | `perform.rs` tests for all three; guest confirmation owed |
 | i386 vs x86-64 codegen | **both checked** | `scripts/gate.sh` compiles `f2fs-nt` both ways |
 
 ### Write-back: implemented, tested, and not reachable
