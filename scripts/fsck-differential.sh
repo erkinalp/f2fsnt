@@ -45,6 +45,11 @@ rm -rf "$WORK"; mkdir -p "$WORK"
 BASE=$WORK/base.img
 truncate -s 64M "$BASE"
 mkfs.f2fs -q -f "$BASE" >/dev/null 2>&1 || { printf 'fsck-differential: mkfs.f2fs failed\n' >&2; exit 2; }
+# **A child, not just a root.**  Some corruptions are only meaningful in a tree: a dentry whose hash no longer
+# matches is a file nothing can find, and a volume with no files has nothing to lose in that way.
+mkdir -p "$WORK/seed" && printf 'a child, so a lost dentry has something to lose\n' > "$WORK/seed/child.txt"
+sload.f2fs -f "$WORK/seed" "$BASE" >/dev/null 2>&1 || {
+    printf 'fsck-differential: sload.f2fs failed (f2fs-tools)\n' >&2; exit 2; }
 
 # The geometry comes from our own oracle, not from constants typed here.
 areas=$("$CLI" info "$BASE" 2>/dev/null | sed -n 's/^areas *: *//p')
@@ -89,11 +94,13 @@ printf 'fsck-differential: a fresh image is clean in both tools\n\n'
 # `DISAGREE`, so it stays visible in every run -- a divergence quietly removed from a test is a divergence that
 # comes back as a surprise.
 declare -A EXPLAINED=(
-    [sit-valid-map]="the checkpoint's SIT journal overrides the SIT area, so a stale area entry is normal to us and suspicious to fsck.f2fs"
+    # (No `sit-valid-map` entry: with a child in the image the corruption matters and both tools catch it.  The
+    # divergence seen before the base image had a child was an artefact of a volume with nothing to lose, and
+    # leaving the explanation behind would have excused a real disagreement if one appeared here later.)
     [truncate]="we validate that the device holds the main area its superblock describes; fsck.f2fs does not check the device size, so half an image still passes it"
 )
 
-CLASSES=(root-inode-block root-inode-links sit-valid-map checkpoint-body truncate)
+CLASSES=(root-inode-block root-inode-links dentry-hash sit-valid-map checkpoint-body truncate)
 [[ -n $ONLY ]] && CLASSES=("$ONLY")
 
 printf '%-20s %-8s %-8s %s\n' class ours theirs verdict

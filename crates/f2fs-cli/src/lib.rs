@@ -430,6 +430,32 @@ pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
             block[f2fs_core::I_LINKS_OFFSET..f2fs_core::I_LINKS_OFFSET + 4].copy_from_slice(&0u32.to_le_bytes());
             dev.write_block(u64::from(addr), &block).map_err(|e| format!("corrupt: {e}"))?;
         }
+        // The **child's dentry hash**, so a lookup stops finding a file that is still there.  The route is the
+        // one a reader takes: root inode (NAT + journal) -> `i_addr[0]` -> the dentry block -> the second slot,
+        // which is the first real name (slot 0 is ".").  Only the hash changes; the name and inode stay, so
+        // this is an entry that cannot be found rather than an entry that is missing.
+        "dentry-hash" => {
+            let addr = root_inode_block(&dev, &geo, &ck)?;
+            dev.read_block(u64::from(addr), &mut block).map_err(|e| format!("corrupt: {e}"))?;
+            let mut dir_block = vec![0u8; f2fs_core::BLK_SIZE];
+            let first = u32::from_le_bytes(
+                block[f2fs_core::I_ADDR_OFFSET..f2fs_core::I_ADDR_OFFSET + 4]
+                    .try_into()
+                    .expect("four bytes"),
+            );
+            if first == 0 || first == u32::MAX {
+                return Err("corrupt: the root has no dentry block (not a small directory?)".into());
+            }
+            dev.read_block(u64::from(first), &mut dir_block).map_err(|e| format!("corrupt: {e}"))?;
+            // Slots are ".", "..", then the real names: slot 2 is the first child.  Slot 1 is the root's own
+            // parent, a self-reference, and corrupting it changes nothing a checker can see.
+            let slot = f2fs_core::DENTRY_OFF + 2 * f2fs_core::F2FS_SLOT_LEN;
+            if slot + 8 > dir_block.len() {
+                return Err("corrupt: the dentry slot is outside the block".into());
+            }
+            dir_block[slot + 4] ^= 0xff;                                   // u32 hash at +4
+            dev.write_block(u64::from(first), &dir_block).map_err(|e| format!("corrupt: {e}"))?;
+        }
         // Half the image: the volume is shorter than the superblock's own segment count requires.
         "truncate" => {
             drop(block);
@@ -624,6 +650,17 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
                 ),
             );
         }
+    }
+
+    // **An inode the tree cannot reach.**  The checkpoint counts the inodes it believes are live; the walk
+    // counts the ones actually reachable from the root.  When they disagree, a node is held that no name points
+    // at -- which is what a corrupted dentry hash looks like from here: the file is present and unfindable.
+    let claimed = fs.checkpoint().raw.valid_inode_count;
+    if nodes as u64 != u64::from(claimed) {
+        report(
+            &mut problems,
+            format!("the tree reaches {nodes} inodes, the checkpoint claims {claimed}"),
+        );
     }
 
     writeln!(

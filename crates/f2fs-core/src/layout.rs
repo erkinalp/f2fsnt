@@ -1187,6 +1187,7 @@ mod tests {
         assert_eq!(iat("i_gid"), 8);
         assert_eq!(iat("i_links"), 12);
         assert_eq!(iat("i_size"), 16);
+        assert_eq!(iat("i_addr"), 360);
         assert_eq!(iat("i_generation"), 68);
         assert_eq!(iat("i_current_depth"), 72);
         assert_eq!(iat("i_xattr_nid"), 76);

@@ -99,6 +99,11 @@ pub use mutate::{max_inline_content, Writer};
 pub use nat::Nat;
 pub use layout::{NAT_ENTRY_PER_BLOCK};
 pub use layout::F2fsNatEntry;
+pub use layout::DENTRY_OFF;
+pub use layout::F2FS_SLOT_LEN;
+
+/// `i_addr`'s byte offset in an inode block, asserted in the layout test.
+pub const I_ADDR_OFFSET: usize = 360;
 /// `i_links`'s byte offset in an inode block, asserted in the layout test beside its measured neighbours.
 pub const I_LINKS_OFFSET: usize = 12;
 pub use dir::FileType;
