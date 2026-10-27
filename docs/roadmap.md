@@ -50,13 +50,26 @@ The six tests that hold this down, because a durability policy is exactly the th
 | `an_uncommitted_write_is_NOT_replayed_by_the_next_mount` | measured, not assumed: F2FS does **not** replay an uncommitted write on mount, which is what makes write-back safe-or-lost rather than self-healing |
 | `flushing_reaches_the_volume` | the flush ordering -- checkpoint first, then the device cache |
 
-**What is missing is not code, it is a selector and a measurement.**  `dispatch.rs:1250` builds the volume
-with `WriteMode::default()`, so `WriteBack` is unreachable in production: no registry value, no IOCTL,
-nothing that chooses it.  That is deliberate rather than an oversight -- the mode changes what "durable"
-means, and this project does not move a durability contract on host tests alone.  `vm-evidence.md` covers
-the driver loading and mounting a volume; it does **not** cover a write surviving a remount.  Until it does,
-write-through stays the default and write-back stays unreachable, and both facts are written here so that
-neither is mistaken for an accident.
+**Write-back is missing more than a selector, and this paragraph used to say otherwise.**  It said "what is
+missing is not code, it is a selector and a measurement".  The selector part is true -- `dispatch.rs`
+builds the volume with `WriteMode::default()`, so `WriteBack` is unreachable in production, and that is
+deliberate.  The "not code" part was wrong, and a guest paid for the correction: write-back keeps one
+writer for the mount's lifetime, which is only safe while **every** mutating path shares it, and the create
+path opens its own.  Two live writers each read the checkpoint at open, so whichever commits second
+publishes a state that omits the other's log entries -- and the commit succeeds, which is what made it
+silent.
+
+Write-through had the same bug in its cached writer and it cost a volume on ReactOS 2026-10-28: the file's
+bytes survived a reboot byte for byte while the checkpoint dropped the inodes the create path had made, and
+a second session took the root inode.  Write-through is fixed by not caching at all (`ffe1241`); write-back
+cannot be fixed that way, because there a request's entries are genuinely uncommitted when the next
+arrives.
+
+So write-back needs the single-writer refactor before it can be selected -- `perform::create`,
+`set_end_of_file`, `remove`, `set_attributes` and `set_security` taking the device state's writer instead of
+opening their own -- **and** then the measurement.  Until both exist, write-through is the default and
+write-back is unreachable, and the reason is now a prerequisite rather than a preference.  `context.rs` and
+the `IRP_MJ_CLEANUP` handler record the same constraint where the code is.
 
 ### How it got there: three attempts, and what each one found
 
