@@ -369,6 +369,27 @@ pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
 ///
 /// # Errors
 /// Whatever reading the volume reports, or an unknown class name.
+/// The block holding the root inode, found through the NAT **with the journal applied**.
+///
+/// Not the NAT *area*: the checkpoint's NAT journal overrides the area for the entries it names, so an
+/// "obvious" corruption of the area can be one that no reader ever looks at.  This returns what a reader
+/// would actually read.
+fn root_inode_block(
+    dev: &dyn BlockDevice,
+    geo: &f2fs_core::Geometry,
+    ck: &f2fs_core::Checkpoint,
+) -> CliResult<u32> {
+    let nat = f2fs_core::Nat::new(ck.nat_journal(dev).map_err(|e| format!("corrupt: {e}"))?);
+    let entry = nat
+        .entry(dev, geo, ck, 3)
+        .map_err(|e| format!("corrupt: no NAT entry for the root inode: {e}"))?;
+    let addr = entry.block_addr;
+    if addr == 0 || addr == u32::MAX {
+        return Err(format!("corrupt: the root inode has no block (addr {addr:#x})").into());
+    }
+    Ok(addr)
+}
+
 pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
     let dev = f2fs_host::FileDevice::open(path, true)?;
     let sb = f2fs_core::Superblock::read(&dev).map_err(|e| format!("corrupt: {e}"))?;
@@ -391,29 +412,27 @@ pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
         }
         // **The root inode's node block**, found the way a reader finds it: through the NAT *with the journal
         // applied*.  Corrupting the NAT area instead was a case that tested nothing -- the checkpoint's NAT
-        // journal overrides the area, exactly as the SIT journal overrides the SIT, so both tools were right to
-        // call it clean.  This corrupts what the journal actually points at.
+        // journal overrides the area, exactly as the SIT journal overrides the SIT.
+        //
+        // `i_mode` (offset 0) zeroed: the inode stops being a file, a directory or anything else.
         "root-inode-block" => {
-            let nat = f2fs_core::Nat::new(ck.nat_journal(&dev).map_err(|e| format!("corrupt: {e}"))?);
-            let entry = nat
-                .entry(&dev, &geo, &ck, 3)
-                .map_err(|e| format!("corrupt: no NAT entry for the root inode: {e}"))?;
-            let addr = entry.block_addr;
-            if addr == 0 || addr == u32::MAX {
-                return Err(format!("corrupt: the root inode has no block (addr {addr:#x})").into());
-            }
+            let addr = root_inode_block(&dev, &geo, &ck)?;
             dev.read_block(u64::from(addr), &mut block).map_err(|e| format!("corrupt: {e}"))?;
-            // `i_mode` is the first field of the inode; zeroing it makes the root a node with no type at all.
             block[0] = 0;
             block[1] = 0;
             dev.write_block(u64::from(addr), &block).map_err(|e| format!("corrupt: {e}"))?;
-            let _ = &mut block;
         }
-        // Half the image: the tail of the volume is simply not there, which is what an interrupted write to a
-        // device image looks like.
+        // `i_links` (offset 12, asserted in the layout test next to its measured neighbours) set to zero: an
+        // inode that nothing can reach by reference counting, while the tree still walks to it.
+        "root-inode-links" => {
+            let addr = root_inode_block(&dev, &geo, &ck)?;
+            dev.read_block(u64::from(addr), &mut block).map_err(|e| format!("corrupt: {e}"))?;
+            block[f2fs_core::I_LINKS_OFFSET..f2fs_core::I_LINKS_OFFSET + 4].copy_from_slice(&0u32.to_le_bytes());
+            dev.write_block(u64::from(addr), &block).map_err(|e| format!("corrupt: {e}"))?;
+        }
+        // Half the image: the volume is shorter than the superblock's own segment count requires.
         "truncate" => {
             drop(block);
-            drop(dev);
             let f = std::fs::OpenOptions::new().write(true).open(path)?;
             let len = f.metadata()?.len();
             f.set_len(len / 2)?;

@@ -99,6 +99,8 @@ pub use mutate::{max_inline_content, Writer};
 pub use nat::Nat;
 pub use layout::{NAT_ENTRY_PER_BLOCK};
 pub use layout::F2fsNatEntry;
+/// `i_links`'s byte offset in an inode block, asserted in the layout test beside its measured neighbours.
+pub const I_LINKS_OFFSET: usize = 12;
 pub use dir::FileType;
 pub use format::{format, FormatOptions, FormatReport};
 pub use fs::{BlockRef, DirEntry, F2fs, Inode};

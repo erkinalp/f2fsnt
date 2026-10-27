@@ -1181,6 +1181,11 @@ mod tests {
         let iat = |n: &str| ino.iter().find(|(k, _)| *k == n).unwrap().1;
         assert_eq!(iat("i_mode"), 0);
         assert_eq!(iat("i_uid"), 4);
+        // Between the measured `i_uid` (4, four bytes) and `i_size` (16): `i_gid` then `i_links`.  Asserted
+        // here rather than derived at the call site, so a corruption that aims at `i_links` fails loudly if
+        // this ever moves.
+        assert_eq!(iat("i_gid"), 8);
+        assert_eq!(iat("i_links"), 12);
         assert_eq!(iat("i_size"), 16);
         assert_eq!(iat("i_generation"), 68);
         assert_eq!(iat("i_current_depth"), 72);

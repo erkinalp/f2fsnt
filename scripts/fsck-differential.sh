@@ -93,14 +93,22 @@ declare -A EXPLAINED=(
     [truncate]="we validate that the device holds the main area its superblock describes; fsck.f2fs does not check the device size, so half an image still passes it"
 )
 
-CLASSES=(root-inode-block sit-valid-map checkpoint-body truncate)
+CLASSES=(root-inode-block root-inode-links sit-valid-map checkpoint-body truncate)
 [[ -n $ONLY ]] && CLASSES=("$ONLY")
 
 printf '%-20s %-8s %-8s %s\n' class ours theirs verdict
-disagree=0; total=0; explained=0
+disagree=0; total=0; explained=0; corrupt_failed=0
 for cls in "${CLASSES[@]}"; do
     a=$WORK/$cls.a.img; b=$WORK/$cls.b.img
-    cp "$BASE" "$a"; corrupt "$cls" "$a"; cp "$a" "$b"
+    cp "$BASE" "$a"
+    if ! corrupt "$cls" "$a"; then
+        # **A corruption that did not happen makes an image that is not corrupt**, and both tools will then
+        # agree it is clean -- which reads as a passing case.  That is how this harness once "passed" a class
+        # the CLI had stopped supporting, so a failed corruption is a failure of the run, not a result.
+        printf '%-20s %-8s %-8s %s\n' "$cls" "-" "-" "CORRUPT-FAILED"
+        corrupt_failed=$((corrupt_failed + 1)); total=$((total + 1)); continue
+    fi
+    cp "$a" "$b"
     ours=$(classify_ours "$a")
     theirs=$(classify_theirs "$b")
     total=$((total + 1))
@@ -114,10 +122,11 @@ for cls in "${CLASSES[@]}"; do
     printf '%-20s %-8s %-8s %s\n' "$cls" "$ours" "$theirs" "$verdict"
 done
 
-printf '\n%s case(s): %s explained divergence(s), %s disagreement(s)\n' "$total" "$explained" "$disagree"
+printf '\n%s case(s): %s explained divergence(s), %s disagreement(s), %s failed corruption(s)\n' \
+    "$total" "$explained" "$disagree" "$corrupt_failed"
 for cls in "${!EXPLAINED[@]}"; do
     printf '  %-20s %s\n' "$cls" "${EXPLAINED[$cls]}"
 done
 [[ $KEEP -eq 1 ]] || rm -rf "$WORK"
-((disagree == 0)) || { printf 'fsck-differential: FAIL\n'; exit 1; }
+((disagree == 0 && corrupt_failed == 0)) || { printf 'fsck-differential: FAIL\n'; exit 1; }
 printf 'fsck-differential: PASS\n'
