@@ -145,6 +145,18 @@ So: greyed out with a reason, `-s` offered honestly, geometry reported and valid
 actually conflict.  Note also that the *kernel* rediscovers the discard geometry at mount time, so
 none of this is a promise the on-disk format has to keep.
 
+### What of `uf2fs.dll` is verifiable here (measured 2026-10-27)
+
+A DLL **builds**: `i686-w64-mingw32-gcc -shared` produces a working 84 KB DLL from this tree, so the wrapper is
+not blocked on a toolchain.  It is blocked on a **runner**: there is no `wine`, no `wine64` and no `wine-stable`
+on this host, and installing one needs a package manager this session does not have.
+
+So the position is: the **logic** is verifiable and is verified -- `f2fsnt fsck`, `f2fsnt repair` and the
+differential harness all run natively -- and the **shim** that `fmifs.dll` would call is buildable but not
+exercisable.  Per the objective's own rule ("only as far as is verifiable here"), the shim is not written yet.
+When a runner exists, it is a thin export of two functions over the CLI's entry points, and the value of
+writing it before then would be the appearance of a capability rather than the capability.
+
 **`ChkdskEx`** is the piece that does not exist at all: `f2fs-core` refuses a corrupt volume on mount,
 but there is no repair path.  The specification is `fsck.f2fs` itself -- its source is in `recon/fsck.c`
 -- and the verification is **differential**: corrupt an image N ways, and require our verdict and
