@@ -157,6 +157,39 @@ e2e_freeldr_has_f2fs() {
     strings -a "$freeldr" | grep -qE 'F2FS:|f2fs: mounted'
 }
 
+# Whether a *supplied* FreeLoader build is older than the driver sources it is supposed to be testing.
+#
+# `e2e_freeldr_has_f2fs` above answers "does this build have the driver?", which is not the same question
+# and cannot be made into it: a build from an earlier day contains `F2FS:` too, so it passes, and the
+# journeys then judge code that is no longer in the tree.  Measured on 2026-10-27: journeys 10 and 12 went
+# red against a 2026-10-25 loader, because the relocation fix and the feature-word check both landed on
+# 10-27 — a run that looked exactly like a regression in the reader, and was not.
+#
+# The comparison is the loader's mtime against the **commit** that last touched contrib/freeldr-f2fs,
+# because a commit time survives a fresh clone and a file mtime does not (a checkout resets every mtime to
+# now, which would make every loader look stale and teach the next person to ignore this warning).
+E2E_STALE_BOOTFILES=""
+e2e_bootfiles_provenance_warn() {
+    local freeldr=$1 root src_epoch bin_epoch
+    [[ -n ${freeldr:-} && -f $freeldr ]] || return 0
+    root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+    src_epoch=$(git -C "$root" log -1 --format=%ct -- contrib/freeldr-f2fs 2>/dev/null) || return 0
+    [[ -n ${src_epoch:-} ]] || return 0
+    bin_epoch=$(stat -c %Y "$freeldr" 2>/dev/null) || return 0
+    (( bin_epoch >= src_epoch )) && return 0
+    E2E_STALE_BOOTFILES="$freeldr"
+    printf '[e2e] warning: %s\n' "the FreeLoader build is older than the driver sources" >&2
+    printf '[e2e] warning:   loader built %s, contrib/freeldr-f2fs last changed %s\n' \
+        "$(date -d "@$bin_epoch" '+%Y-%m-%d %H:%M')" \
+        "$(date -d "@$src_epoch" '+%Y-%m-%d %H:%M')" >&2
+    printf '[e2e] warning: %s\n' \
+        "so a red journey here may be old code, not a regression.  Rebuild: see" >&2
+    printf '[e2e] warning: %s\n' \
+        "contrib/freeldr-f2fs/glue/README.md, section \"Build\", then pass --boot-files to that output." >&2
+    return 0
+}
+
+
 e2e_build_f2fs_volume_via_installer() {
     local out=$1 src=$2 size_mib=$3 label=$4
     local root tool work disk
@@ -746,6 +779,12 @@ cmd_all() {
     printf '[e2e] passed : %s\n' "${passed[*]:-none}"
     printf '[e2e] pending: %s\n' "${pending[*]:-none}"
     printf '[e2e] failed : %s\n' "${failed[*]:-none}"
+    # Never let a stale loader hide behind a green line: the warning goes in the summary too, because the
+    # first version of this printed it once per journey and the count is what people actually read.
+    if [[ -n ${E2E_STALE_BOOTFILES:-} ]]; then
+        printf '[e2e] WARNING: judged a STALE FreeLoader build (%s); see the warning above\n' \
+            "$(basename "$E2E_STALE_BOOTFILES")"
+    fi
     (( ${#failed[@]} == 0 ))
 }
 
@@ -776,6 +815,14 @@ main() {
         esac
         shift
     done
+
+    # A stale loader is a property of the *run*, not of a journey, so the provenance check happens once
+    # here -- after the arguments are parsed, because `--boot-files` is one of them, and checking before
+    # parsing silently looked at the default cache instead of the build the caller named.
+    local _cmd_bf _cmd_sys
+    _cmd_bf=${BOOT_FILES_DIR:-${BOOT_FILES_ARG:-$E2E_CACHE/bootfiles}}
+    _cmd_sys=$(e2e_find_file "$_cmd_bf" FREELDR.SYS 2>/dev/null) || _cmd_sys=""
+    e2e_bootfiles_provenance_warn "$_cmd_sys"
 
     case "$cmd" in
         list) cmd_list ;;
