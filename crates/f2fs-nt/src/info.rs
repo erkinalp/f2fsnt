@@ -94,6 +94,34 @@ pub struct AccessInformation {
     pub access_flags: u32,
 }
 
+/// `FILE_ATTRIBUTE_TAG_INFORMATION`.
+///
+/// Eight bytes, and the class `DeleteFileW` asks for **before** it sets any disposition: it opens the
+/// file, queries this class, and tolerates only `STATUS_NOT_IMPLEMENTED` / `STATUS_BUFFER_OVERFLOW`
+/// (`0xC0000002` / `0xC000000D`) from it.  Refusing the class is what made every `DeleteFile` fail with
+/// `ERROR_INVALID_PARAMETER`, long before a disposition was ever sent -- measured in the guest by
+/// disassembling its own `kernel32.dll`, and by the fact that no `IRP_MJ_SET_INFORMATION` reached the
+/// driver for a `DeleteFile` at all.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AttributeTagInformation {
+    /// `FileAttributes` -- the same value `FileBasicInformation` and the volume facts use.
+    pub file_attributes: u32,
+    /// `ReparseTag`: zero, because this filesystem creates no reparse points.
+    pub reparse_tag: u32,
+}
+
+impl AttributeTagInformation {
+    /// Encodes the structure: eight bytes, attributes then tag.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&self.file_attributes.to_le_bytes());
+        out.extend_from_slice(&self.reparse_tag.to_le_bytes());
+        out
+    }
+}
+
 /// `FILE_MODE_INFORMATION`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

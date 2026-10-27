@@ -36,16 +36,24 @@ pub const FILE_ACCESS_INFORMATION: u32 = 8;
 pub const FILE_NAME_INFORMATION: u32 = 9;
 /// `FileDispositionInformation`.
 pub const FILE_DISPOSITION_INFORMATION: u32 = 13;
-/// `FileDispositionInformationEx` -- the class a modern `DeleteFile` sends.
+/// `FileDispositionInformationEx` -- the class a modern caller sends.
 ///
 /// Measured against the DDK headers with the same probe the rest of this module uses (the value is
-/// `0x40`, and the legacy `FileDispositionInformation` above is `0x0d`).  The dword it carries is a
-/// flag word, not a byte, which is why serving only class 13 refused every `DeleteFile` on ReactOS.
+/// `0x40`, and the legacy `FileDispositionInformation` above is `0x0d`), and the dword it carries is a
+/// flag word rather than a byte.
+///
+/// **It is not why `DeleteFile` failed on ReactOS**, though an earlier version of this comment said so:
+/// ReactOS's `DeleteFileW` never reached a disposition at all.  It opens the file, queries
+/// [`FILE_ATTRIBUTE_TAG_INFORMATION`] and tolerates only two statuses from that query, so refusing the
+/// *query* is what produced `ERROR_INVALID_PARAMETER` -- measured by disassembling the guest's own
+/// `kernel32.dll` and by the absence of any `IRP_MJ_SET_INFORMATION` for a `DeleteFile`.
 pub const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
 /// `FileNameInformation`'s sibling for positions; kept next to it for the same reason.
 ///
 /// `FilePositionInformation`.
 pub const FILE_POSITION_INFORMATION: u32 = 14;
+/// `FileAttributeTagInformation` -- what `DeleteFileW` asks before it deletes anything.
+pub const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
 /// `FileFullEaInformation`.
 pub const FILE_FULL_EA_INFORMATION: u32 = 15;
 /// `FileModeInformation`.
@@ -94,6 +102,7 @@ pub const fn query_for(class: u32) -> Option<Query> {
         FILE_END_OF_FILE_INFORMATION => Some(Query::EndOfFile),
         FILE_NAME_INFORMATION => Some(Query::Name),
         FILE_NETWORK_OPEN_INFORMATION => Some(Query::NetworkOpen),
+        FILE_ATTRIBUTE_TAG_INFORMATION => Some(Query::AttributeTag),
         _ => None,
     }
 }
@@ -185,6 +194,7 @@ mod tests {
         assert_eq!(FILE_ALIGNMENT_INFORMATION, 17);
         assert_eq!(FILE_END_OF_FILE_INFORMATION, 20);
         assert_eq!(FILE_NETWORK_OPEN_INFORMATION, 34);
+        assert_eq!(FILE_ATTRIBUTE_TAG_INFORMATION, 35);
         assert_eq!(FILE_ID_BOTH_DIRECTORY_INFORMATION, 37);
         // `FSINFOCLASS` at line 1380.
         assert_eq!(FILE_FS_VOLUME_INFORMATION, 1);

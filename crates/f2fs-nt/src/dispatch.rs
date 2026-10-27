@@ -523,10 +523,12 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 crate::perform::remove(volume, context.parent_ino, &context.name)
             }
         }
-        // The class a modern `DeleteFile` actually sends.  Serving only `FILE_DISPOSITION_INFORMATION`
-        // (13) is why every delete on ReactOS came back `STATUS_INVALID_INFO_CLASS`: the two classes
-        // carry different payloads -- a byte against a dword of flags -- so they are separate arms
-        // rather than one with a cast.
+        // The class a *modern* caller sends; the two carry different payloads -- a byte against a dword
+        // of flags -- so they are separate arms rather than one with a cast.  This arm is **not** what
+        // fixed `DeleteFile` on ReactOS, and this comment used to say it was: deleting there failed
+        // before any disposition was sent, because `DeleteFileW` first queries
+        // `FileAttributeTagInformation` (35) and this driver refused that class.  Measured by
+        // disassembling the guest's own `kernel32.dll`; see `classes::FILE_ATTRIBUTE_TAG_INFORMATION`.
         classes::FILE_DISPOSITION_INFORMATION_EX => {
             if length < 4 {
                 return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };

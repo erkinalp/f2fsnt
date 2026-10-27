@@ -63,6 +63,8 @@ pub enum Query {
     Ea,
     /// `FileNetworkOpenInformation`.
     NetworkOpen,
+    /// `FileAttributeTagInformation`, which `DeleteFileW` queries before it deletes.
+    AttributeTag,
     /// `FileAccessInformation`.
     Access,
     /// `FileModeInformation`.
@@ -119,7 +121,7 @@ pub const fn size_of_query(query: Query) -> usize {
         Query::Ea => 4,
         Query::NetworkOpen => 56,
         Query::Access | Query::Mode | Query::Alignment => 4,
-        Query::Position | Query::EndOfFile => 8,
+        Query::Position | Query::EndOfFile | Query::AttributeTag => 8,
         // The fixed part of the name class; the name itself is the variable part.
         Query::Name => 4,
         // Volume classes are served by `serve_volume`, and their fixed parts are here for a
@@ -227,6 +229,11 @@ pub fn serve(query: Query, facts: &FileFacts, buffer: &mut [u8]) -> Served {
             allocation_size: facts.standard.allocation_size,
             end_of_file: facts.standard.end_of_file,
             file_attributes: facts.basic.file_attributes,
+        }
+        .encode(),
+        Query::AttributeTag => crate::info::AttributeTagInformation {
+            file_attributes: facts.basic.file_attributes,
+            reparse_tag: 0,
         }
         .encode(),
         Query::Access => AccessInformation { access_flags: facts.access }.encode(),
@@ -503,4 +510,27 @@ mod tests {
         assert_eq!(serve_volume(Query::Basic, &facts, &mut device).information, 0);
     }
 
+
+    /// `FileAttributeTagInformation`: eight bytes, and the class `DeleteFileW` asks first.
+    ///
+    /// Measured in the guest: `DeleteFileW` opens the file, calls
+    /// `NtQueryInformationFile(handle, iosb, buf, 8, 0x23)` -- class 35 -- and tolerates only
+    /// `STATUS_NOT_IMPLEMENTED`/`STATUS_BUFFER_OVERFLOW` from it.  Refusing the class is why every
+    /// `DeleteFile` failed with `ERROR_INVALID_PARAMETER` before any disposition was sent; the
+    /// disposition path itself was always fine (class 13 deletes, and the file leaves the medium).
+    #[test]
+    fn the_attribute_tag_class_answers_eight_bytes() {
+        let facts = facts();
+        assert_eq!(
+            crate::classes::query_for(crate::classes::FILE_ATTRIBUTE_TAG_INFORMATION),
+            Some(Query::AttributeTag),
+            "the class DeleteFileW asks must be served, not refused"
+        );
+        let mut buffer = [0u8; 8];
+        let served = serve(Query::AttributeTag, &facts, &mut buffer);
+        assert_eq!(served.information, 8, "the structure is two ULONGs");
+        assert_eq!(&buffer[..4], &facts.basic.file_attributes.to_le_bytes(), "FileAttributes");
+        assert_eq!(&buffer[4..], &0u32.to_le_bytes(), "ReparseTag: this filesystem makes none");
+        assert_eq!(size_of_query(Query::AttributeTag), 8, "and a sizing caller is told 8");
+    }
 }
