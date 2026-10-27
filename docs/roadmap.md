@@ -52,15 +52,19 @@ by the volume:
 ### Write-back, attempts 2 and 3: each one found a prerequisite
 
 **Attempt 2** (after `Writer::view()` landed): wire the view into `perform::read` and let `write` keep the
-writer across IRPs.  It compiles, and four tests fail.  The view reads through the **checkpoint's** SIT, and
-`F2fs` does not own a SIT at all -- it reads that table from the device per lookup.  A writer's SIT changes
-live in memory (`Writer.sit`), so the log blocks a pending write created are not marked valid in the table the
-reader consults, and the read fails.
+writer across IRPs.  It compiles, and four tests fail -- `read_back` cannot find what was just written.
 
-So the third prerequisite is **a SIT in the read view**, and it is a core change of the same shape as the NAT
-one: `F2fs` has to be able to take a SIT instead of reading the device's.  Writing that down matters because
-the NAT view alone looks sufficient -- it is not, and the failure is a read that cannot find data the NAT
-entry points at.
+**The cause is not yet isolated, and my first guess was wrong in a useful way.**  I wrote here that the view
+reads through the checkpoint's SIT, so log blocks would not be marked valid.  That is false: `F2fs` never
+consults a SIT at all.  `Sit::load` appears only in `mutate.rs`, where the *writer* uses it; the read path walks
+`i_addr` and reads the block directly.  So the missing-SIT theory cannot explain the failure, and the next
+attempt should start from the actual behaviour rather than from it.
+
+What is known: `mount_with_nat` re-reads the checkpoint and takes the caller's NAT, the NAT has the entry (the
+`a_view_sees_a_write_that_a_fresh_mount_cannot` test proves `view()` works at the core level), and yet the
+driver-level read does not see the data.  The difference between those two paths is the next thing to measure
+-- the core test passes with the same writer and the same device, so the fault is in how `perform::read`
+obtains or uses the view, not in the view itself.
 
 What survives from the attempt: nothing in the driver (reverted to the last green commit), and the knowledge
 that this is three core features deep rather than one driver change.  What already survives from the earlier
