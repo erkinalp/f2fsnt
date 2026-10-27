@@ -1166,7 +1166,7 @@ unsafe extern "system" fn mount_body(
     let status = unsafe {
         ffi::IoCreateDevice(
             driver,
-            core::mem::size_of::<VolumeContext>() as u32,
+            core::mem::size_of::<crate::context::DeviceState>() as u32,
             core::ptr::null_mut(),
             crate::status::FILE_DEVICE_DISK,
             0,
@@ -1232,18 +1232,21 @@ unsafe extern "system" fn mount_body(
     unsafe {
         let extension = &mut *(*volume.cast::<crate::irp::DeviceObject>())
             .device_extension()
-            .cast::<VolumeContext>();
+            .cast::<crate::context::DeviceState>();
         // `core::ptr::write`, not assignment.  `*extension = ...` would *drop* the value already
         // there -- device-extension memory the allocator handed over uninitialised -- and
         // `VolumeContext` owns a `Box<dyn BlockDevice>`, so that drop reads a garbage data pointer
         // and a garbage vtable.  It panicked on the first real mount.
         core::ptr::write(
             extension,
-            VolumeContext {
-                facts,
-                total_blocks: block_count,
-                mount: Some(mount),
-                read_only,
+            crate::context::DeviceState {
+                volume: VolumeContext {
+                    facts,
+                    total_blocks: block_count,
+                    mount: Some(mount),
+                    read_only,
+                },
+                writer: None,
             },
         );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.
@@ -1345,8 +1348,8 @@ unsafe fn volume_context_of(device: Pvoid) -> Option<&'static VolumeContext> {
     if extension.is_null() {
         return None;
     }
-    // SAFETY: the driver stores a `VolumeContext` there, or nothing.
-    Some(unsafe { &*extension.cast::<VolumeContext>() })
+    // SAFETY: the driver stores a `DeviceState` there, or nothing.
+    Some(unsafe { &(*extension.cast::<crate::context::DeviceState>()).volume })
 }
 
 /// `DriverEntry`: the kernel's entry point into the driver.

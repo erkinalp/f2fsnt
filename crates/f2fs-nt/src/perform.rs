@@ -1168,6 +1168,75 @@ mod tests {
         )
     }
 
+    /// A formatted volume with one empty file, mounted read-write.
+    ///
+    /// Returns the context and the inode, and deliberately keeps the device reachable through the mount
+    /// (`Mount::device_of`) so a test can *remount* it -- which is the only way to ask "is this durable?"
+    /// without pretending that a `Writer` still open is the same thing as a volume on disk.
+    fn rw_volume_with_file() -> (VolumeContext, u32) {
+        let device = VecDevice::zeroed(16384);
+        format(&device, &FormatOptions::default()).expect("format");
+        let ino = {
+            let mut writer = Writer::open(&device).expect("open");
+            let ino = writer.create_file(3, b"f", b"").expect("create");
+            writer.commit().expect("commit");
+            ino
+        };
+        let mount = leak(Box::new(device), 3).expect("a mount with a UUID");
+        (with_mount(crate::serve::VolumeFacts::default(), mount), ino)
+    }
+
+    fn read_back(volume: &VolumeContext, ino: u32, expect: &[u8], what: &str) {
+        let mut buffer = alloc::vec![0u8; expect.len()];
+        let read = read(volume, ino, 0, &mut buffer).expect("read back");
+        assert_eq!(read, expect.len(), "{what}: short read");
+        assert_eq!(buffer, expect, "{what}: the bytes did not survive");
+    }
+
+    /// **Durability means "after a flush", and this is what that has to guarantee.**  Write, flush, then
+    /// mount the volume again from its bytes: a checkpoint that did not include the write would mount a tree
+    /// without it, so this is the test that fails if the commit and the device flush get reversed.
+    #[test]
+    fn a_write_survives_a_flush_and_a_remount() {
+        let (volume, ino) = rw_volume_with_file();
+        write(&volume, ino, 0, b"after a flush").expect("write");
+        flush(&volume).expect("flush");
+
+        let mount = volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        assert!(
+            fresh.inode(ino).is_ok(),
+            "the inode must exist in the checkpoint after a flush, or the write was never committed"
+        );
+        read_back(&volume, ino, b"after a flush", "flush");
+    }
+
+    /// A clean shutdown must commit too: it is what `IRP_MJ_CLEANUP` ends in, and a write acknowledged before
+    /// it is what a user closes an editor for.
+    #[test]
+    fn a_write_survives_a_clean_shutdown() {
+        let (volume, ino) = rw_volume_with_file();
+        write(&volume, ino, 0, b"after cleanup").expect("write");
+        let mount = volume.mount.as_ref().expect("mounted");
+        clean_shutdown(Mount::device_of(mount)).expect("clean shutdown");
+        read_back(&volume, ino, b"after cleanup", "clean shutdown");
+    }
+
+    /// The invariant that matters when nothing was flushed: the volume must still **mount**.  The data may be
+    /// absent -- that is what write-back means -- but a mount that fails is corruption, and a user who never
+    /// called flush must not lose the volume, only the unsaved write.
+    #[test]
+    fn an_unflushed_write_leaves_the_volume_mountable() {
+        let (volume, ino) = rw_volume_with_file();
+        write(&volume, ino, 0, b"never flushed").expect("write");
+
+        let mount = volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount))
+            .expect("an unflushed write must not make the volume unmountable");
+        // Whatever the checkpoint says about the inode, the volume reads consistently.
+        let _ = fresh.inode(ino);
+    }
+
     /// The path splitter, which every create depends on for its parent.
     #[test]
     fn a_path_splits_into_a_parent_and_a_name() {

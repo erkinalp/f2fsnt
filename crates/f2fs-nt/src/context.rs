@@ -37,6 +37,29 @@ pub struct VolumeContext {
     pub mount: Option<crate::perform::Mount>,
 }
 
+/// What the device extension actually holds: the volume's state, plus the write-back writer.
+///
+/// The writer lives here rather than in [`VolumeContext`] for two reasons: `VolumeContext` is plain data with
+/// `Clone`/`PartialEq` derives that tests use, and a `Writer` is neither; and its lifetime has to be the
+/// device's, not a request's.  `'static` is honest here because the driver's `BlockDevice` is a wrapper over
+/// `real_device: *mut c_void` with no borrow of its own.
+///
+/// When `writer` is `None` nothing has been written since the volume was mounted, so there is nothing to
+/// commit.  When it is `Some`, an acknowledged write may be in the log and must reach a checkpoint before the
+/// volume is dismounted or flushed -- that is the whole of the write-back contract.
+pub struct DeviceState {
+    /// Everything a volume query or a file operation reads.
+    pub volume: VolumeContext,
+    /// The open writer, once a write has happened on this mount.
+    pub writer: Option<f2fs_core::mutate::Writer<'static>>,
+}
+
+impl Default for DeviceState {
+    fn default() -> Self {
+        Self { volume: VolumeContext::default(), writer: None }
+    }
+}
+
 /// One open file's state, held in `FILE_OBJECT::FsContext`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileContext {
