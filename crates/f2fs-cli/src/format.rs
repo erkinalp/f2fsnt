@@ -40,6 +40,8 @@ pub struct FormatRequest {
     pub overprovision_segments: Option<u32>,
     /// Reserved (GC) segments, if the user overrode the derived value.
     pub reserved_segments: Option<u32>,
+    /// Segments per section (`mkfs.f2fs -s N`), the superblock's `segs_per_sec`.
+    pub segs_per_sec: u32,
 }
 
 impl Default for FormatRequest {
@@ -52,6 +54,7 @@ impl Default for FormatRequest {
             uuid: String::new(),
             overprovision_segments: None,
             reserved_segments: None,
+            segs_per_sec: 1,
         }
     }
 }
@@ -176,6 +179,15 @@ fn plan_text(geo: &f2fs_core::superblock::Geometry, req: &FormatRequest, uuid: &
         geo.segment_count_main,
         geo.blocks_per_seg
     );
+    // A section is `segs_per_sec` segments of 2 MiB: the layout knob `mkfs.f2fs -s` sets, shown
+    // with the section size it implies rather than as a bare number.
+    let _ = writeln!(
+        s,
+        "sections       : {} segments per section ({} MiB each), {} sections",
+        geo.segs_per_sec,
+        geo.segs_per_sec * 2,
+        geo.sections
+    );
     let _ = writeln!(
         s,
         "areas          : cp={} sit={} nat={} ssa={} main={}",
@@ -196,6 +208,16 @@ fn plan_text(geo: &f2fs_core::superblock::Geometry, req: &FormatRequest, uuid: &
 impl FormatRequest {
     fn options(&self, uuid: &[u8; 16]) -> Result<FormatOptions, String> {
         let features = parse_features(&self.features)?;
+        // `-s 0` is not representable: `segs_per_sec` is a divisor, the kernel and `fsck.f2fs`
+        // both reject a zero, and `mkfs.f2fs -s 0` dies of SIGFPE rather than reporting anything
+        // (measured, exit 136).  Refused here, before a byte is written.
+        if self.segs_per_sec == 0 {
+            return Err(String::from(
+                "--segs-per-sec must be at least 1: F2FS's segs_per_sec divides segments into \
+                 sections, the kernel and fsck.f2fs reject a zero in it, and there is no \
+                 zero-segment section to mean",
+            ));
+        }
         // The on-disk field is a fixed-size string, so an over-long label is refused
         // rather than silently truncated: a truncation would be invisible afterwards.
         let mut label = self.label.clone();
@@ -208,6 +230,7 @@ impl FormatRequest {
             version: String::from(env!("CARGO_PKG_VERSION")),
             reserved_segments: self.reserved_segments,
             overprovision_segments: self.overprovision_segments,
+            segs_per_sec: self.segs_per_sec,
             features,
         })
     }
@@ -253,7 +276,17 @@ pub fn run(dev: &dyn BlockDevice, req: &FormatRequest, out: &mut dyn Write) -> C
     }
 
     if req.dry_run {
-        let geo = plan(dev.block_count(), &opts)?;
+        let geo = match plan(dev.block_count(), &opts) {
+            Ok(geo) => geo,
+            // A layout the format cannot represent (`--segs-per-sec` too large for this device, or
+            // a device too small for one) is a refusal with the reason, exactly like a feature the
+            // writer cannot honour: nothing has been touched.
+            Err(Error::Unsupported { what }) => {
+                writeln!(out, "refusing to format: {what}")?;
+                return Ok(EXIT_REFUSED);
+            }
+            Err(e) => return Err(e.into()),
+        };
         write!(
             out,
             "would create (nothing written):\n{}",
@@ -266,6 +299,12 @@ pub fn run(dev: &dyn BlockDevice, req: &FormatRequest, out: &mut dyn Write) -> C
         Ok(report) => report,
         Err(Error::UnsupportedFeature { feature }) => {
             writeln!(out, "cannot write features: {}", feature_list(feature))?;
+            return Ok(EXIT_REFUSED);
+        }
+        // `format()` derives the geometry *before* it writes anything, so an unrepresentable
+        // `--segs-per-sec` is still a refusal rather than a half-formatted device.
+        Err(Error::Unsupported { what }) => {
+            writeln!(out, "refusing to format: {what}")?;
             return Ok(EXIT_REFUSED);
         }
         Err(e) => return Err(e.into()),
@@ -327,6 +366,41 @@ mod tests {
         // Not a feature at all: a different, honest complaint.
         let e = parse_features("nonsense").unwrap_err();
         assert!(e.contains("unknown feature"), "{e}");
+    }
+
+    /// **The flag, through the same path the binary uses.**  `run()` is what `f2format` calls after
+    /// parsing `-s`, so this covers the plumbing from the request to the on-disk field: the numbers
+    /// are the reference's for a 128 MiB image at `-s 4` (`dump.f2fs` on `mkfs.f2fs -s 4`, measured).
+    #[test]
+    fn segs_per_sec_reaches_the_superblock_and_impossible_values_are_refused() {
+        let dev = VecDevice::zeroed(32_768);
+        let req = FormatRequest { segs_per_sec: 4, ..Default::default() };
+        let mut out = Vec::new();
+        assert_eq!(run(&dev, &req, &mut out).unwrap(), 0);
+        let sb = Superblock::read(&dev).expect("read back what we formatted");
+        assert_eq!(sb.raw.segs_per_sec, 4, "the flag reached segs_per_sec");
+        assert_eq!(sb.raw.section_count, 13, "sections for 128 MiB at -s 4");
+        assert_eq!(sb.raw.segment_count_main, 52);
+        assert_eq!(sb.raw.segment0_blkaddr, 2_048, "the volume is zone-aligned");
+
+        // Zero: refused (exit 3) with the reason, and nothing written.
+        let dev = VecDevice::zeroed(32_768);
+        let mut out = Vec::new();
+        let req = FormatRequest { segs_per_sec: 0, ..Default::default() };
+        assert_eq!(run(&dev, &req, &mut out).unwrap(), EXIT_REFUSED);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("--segs-per-sec"), "{text}");
+        assert!(text.contains("at least 1"), "{text}");
+        assert!(!probe_volume(&dev).is_mountable(), "a refusal writes nothing");
+
+        // A value the device cannot hold: refused with the reason, also writing nothing.
+        let mut out = Vec::new();
+        let req = FormatRequest { segs_per_sec: 40, ..Default::default() };
+        assert_eq!(run(&dev, &req, &mut out).unwrap(), EXIT_REFUSED);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("refusing to format"), "{text}");
+        assert!(text.contains("larger than the volume's segment count"), "{text}");
+        assert!(!probe_volume(&dev).is_mountable());
     }
 
     #[test]

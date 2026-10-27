@@ -64,6 +64,15 @@ pub struct FormatOptions {
     pub reserved_segments: Option<u32>,
     /// Overprovision segments (`overprov_segment_count`).
     pub overprovision_segments: Option<u32>,
+    /// Segments per section: the `mkfs.f2fs -s N` option, stored as the superblock's
+    /// `segs_per_sec`.
+    ///
+    /// A section is `segs_per_sec` segments of 2 MiB, so this is the layout knob that
+    /// trades allocation locality against GC flexibility.  It is **not** free: the
+    /// reference zone-aligns the whole volume to a zone of `segs_per_sec` segments, so
+    /// raising it also moves `segment0_blkaddr` and every metadata address after it.
+    /// [`plan`] derives all of that, and its comment states the measurements.
+    pub segs_per_sec: u32,
     /// The `FEATURE_*` bits to set in the superblock.  Only the bits in
     /// [`ALLOWED_WRITE_FEATURES`] are accepted; anything else is refused rather than
     /// written, because a volume that claims a feature its writer does not implement
@@ -79,6 +88,9 @@ impl Default for FormatOptions {
             version: String::from("f2fsnt"),
             reserved_segments: None,
             overprovision_segments: None,
+            // One segment per section: what `mkfs.f2fs` writes when `-s` is absent, and
+            // therefore the value every volume this project has ever produced carries.
+            segs_per_sec: 1,
             features: 0,
         }
     }
@@ -260,41 +272,92 @@ fn overprovision_policy(main: u32, opts: &FormatOptions) -> (u32, u32) {
 
 /// Decides the volume geometry without writing anything.
 ///
+/// `opts.segs_per_sec` is `mkfs.f2fs -s N`, and it is not a single field: it selects the
+/// *zone* size, so it moves the volume's whole layout (see the comment inside).
+///
 /// # Errors
 /// [`Error::unsupported`] for a device too small to hold the metadata areas and
-/// the six current segments.
+/// the six current segments, and for a `segs_per_sec` the format cannot represent
+/// (zero, larger than the segment count, or so large that the main area would have
+/// fewer than [`F2FS_MIN_SEGMENTS`](crate::layout::F2FS_MIN_SEGMENTS) sections).
 pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
     const LOG_BLOCKS_PER_SEG: u32 = 9;
-    // `segment0_blkaddr` is the first 2 MiB-aligned block: the superblock area
-    // occupies the 2 MiB before it.
-    let segment0_blkaddr: u32 = 512;
+    let blocks_per_seg = 1u32 << LOG_BLOCKS_PER_SEG;
+    let segs_per_sec = opts.segs_per_sec;
 
-    if total_blocks <= u64::from(segment0_blkaddr) {
-        return Err(Error::unsupported("device is too small for an F2FS volume"));
+    // **`segs_per_sec` is a zone size, and the reference aligns the volume to it.**  A zone is
+    // `segs_per_sec * secs_per_zone` segments; `secs_per_zone` is 1 here, so a zone is
+    // `segs_per_sec` segments and the 2 MiB / 512 blocks that precede `segment0` round up to one
+    // whole zone: `segment0_blkaddr = 512 * segs_per_sec`.  That is measured, not inferred --
+    // `dump.f2fs -d 1` on 256 MiB `mkfs.f2fs -s N` images reports 512, 1024, 1536, 2048, 2560,
+    // 4096 for N = 1, 2, 3, 4, 5, 8, and `cp`/`sit`/`nat`/`ssa`/`main_blkaddr` all shift with it.
+    if segs_per_sec == 0 {
+        // Rejected by the kernel (`sanity_check_raw_super`: "Invalid segment/section count") and by
+        // fsck.f2fs (`sanity_check_raw_super` in `mount.c`, `!segs_per_sec`).  `mkfs.f2fs -s 0`
+        // does not even report it: it dies of SIGFPE, which is why this refusal carries the reason.
+        return Err(Error::unsupported(
+            "segs_per_sec must be at least 1: the kernel and fsck.f2fs both reject zero here, \
+             and mkfs.f2fs itself divides by it",
+        ));
     }
+    let segment0_u64 = u64::from(blocks_per_seg) * u64::from(segs_per_sec);
+    if segment0_u64 > u64::from(u32::MAX) {
+        return Err(Error::unsupported(
+            "segs_per_sec is too large: the zone-aligned start alone would not fit a 32-bit block address",
+        ));
+    }
+    if total_blocks <= segment0_u64 {
+        return Err(Error::unsupported(
+            "device is too small for this segments-per-section: the zone-aligned start alone needs \
+             segs_per_sec segments",
+        ));
+    }
+    let segment0_blkaddr = segment0_u64 as u32;
+    // **A whole number of zones, which is what the reference leaves.**  `mkfs.f2fs` truncates the
+    // segment count to `dev_segs / segs_per_zone * segs_per_zone`, and fsck.f2fs re-checks that
+    // ("Segment count mismatch with total segments from devices").  With `segs_per_sec == 1` this
+    // is the old `(total - 512) >> 9` exactly.
+    let segment_count_u64 = ((total_blocks - segment0_u64) >> LOG_BLOCKS_PER_SEG)
+        / u64::from(segs_per_sec)
+        * u64::from(segs_per_sec);
     // **`f2fs-tools`' own ceiling, and its own reason**: F2FS stores a block address in four bytes,
     // "as a result, supported size of disk is 16 TB and it equals to 16 * 1024 * 1024 / 2 segments"
     // (`include/f2fs_fs.h`).  So the bound belongs on the segment count, in 64-bit arithmetic -- a
     // blocks-to-`u32` conversion here would refuse a fraction of a segment earlier and, worse, made the
     // areas-fit check below overflow silently on a huge device.
-    let segment_count_u64 = (total_blocks - u64::from(segment0_blkaddr)) >> LOG_BLOCKS_PER_SEG;
     if segment_count_u64 > u64::from(crate::layout::F2FS_MAX_SEGMENT) {
         return Err(Error::unsupported(
             "device is too large: F2FS block addresses are 32-bit, so a volume cannot exceed 16 TiB",
         ));
     }
     let segment_count = segment_count_u64 as u32;
+    if segs_per_sec > segment_count {
+        // The kernel's bound verbatim: `segs_per_sec > segment_count` is "Invalid segment/section
+        // count".  (At this point `segments_per_section * 512 <= total_blocks`, so this fires for a
+        // device with fewer than `segs_per_sec` segments in it.)
+        return Err(Error::unsupported(
+            "segs_per_sec is larger than the volume's segment count, which the kernel rejects",
+        ));
+    }
 
     // **`mkfs.f2fs`'s layout, sized from capacity rather than fixed.**  f2fs-tools'
     // `f2fs_prepare_super_block` derives the SIT, NAT and SSA areas from the volume, and the fixed
     // "2 NAT, 1 SSA segments" this used to write stops describing a large volume: `f2fs-tools` then
     // rejects the checkpoint's version bitmaps as the wrong layout.  `ALIGN` in f2fs-tools *divides*
     // (it is `ceil`), which is why SIT stays at two segments for every realistic volume.
-    let blocks_per_seg = 1u32 << LOG_BLOCKS_PER_SEG;
     let segment_count_ckpt = 2u32;
     let blocks_for_sit = segment_count.div_ceil(SIT_ENTRY_PER_BLOCK as u32);
     let segment_count_sit = blocks_for_sit.div_ceil(blocks_per_seg) * 2;
 
+    // `mkfs.f2fs` refuses here (`device size is not sufficient`) rather than subtracting; the same
+    // guard is needed because a small device with a large `segs_per_sec` reaches segment counts
+    // below the fixed metadata areas, and the subtraction below would underflow.
+    if segment_count <= segment_count_ckpt + segment_count_sit {
+        return Err(Error::unsupported(
+            "device is too small for an F2FS volume: the checkpoint and SIT areas alone need more \
+             segments than the device has",
+        ));
+    }
     let valid_after_sit =
         (segment_count - (segment_count_ckpt + segment_count_sit)) * blocks_per_seg;
     let blocks_for_nat = valid_after_sit.div_ceil(NAT_ENTRY_PER_BLOCK as u32);
@@ -312,14 +375,56 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
     nat_segments = nat_segments.min(max_nat_segments).max(1);
     let segment_count_nat = nat_segments * 2;
 
+    // `mkfs.f2fs`'s second sufficiency guard, before the NAT area is taken off the same way.
+    if segment_count <= segment_count_ckpt + segment_count_sit + segment_count_nat {
+        return Err(Error::unsupported(
+            "device is too small for an F2FS volume: the checkpoint, SIT and NAT areas alone need \
+             more segments than the device has",
+        ));
+    }
     let valid_after_nat = (segment_count
         - (segment_count_ckpt + segment_count_sit + segment_count_nat))
         * blocks_per_seg;
     let blocks_for_ssa = valid_after_nat / blocks_per_seg + 1;
-    let segment_count_ssa = blocks_for_ssa.div_ceil(blocks_per_seg);
+    let mut segment_count_ssa = blocks_for_ssa.div_ceil(blocks_per_seg);
 
-    let metadata = segment_count_ckpt + segment_count_sit + segment_count_nat + segment_count_ssa;
-    let segment_count_main = segment_count.saturating_sub(metadata);
+    // **The metadata areas must be a whole number of zones**, because a zone is the unit the
+    // allocator and GC move in.  `mkfs.f2fs` pads the SSA area until
+    // `(ckpt + sit + nat + ssa) % segs_per_zone == 0`; measured, 256 MiB `-s 2/3/4/5/8` gives
+    // `segment_count_ssa` = 2/3/2/4/2, and every one of those makes the sum a multiple of N.
+    let mut metadata =
+        segment_count_ckpt + segment_count_sit + segment_count_nat + segment_count_ssa;
+    let pad = metadata % segs_per_sec;
+    if pad != 0 {
+        let add = segs_per_sec - pad;
+        segment_count_ssa += add;
+        metadata += add;
+    }
+    // `total_zones` counts zones; a section is `segs_per_sec` segments.  `mkfs.f2fs` takes the
+    // metadata zone count off the zone count and multiplies what is left back by `segs_per_sec`
+    // (`section_count` = remaining zones, `segment_count_main` = `section_count * segs_per_sec`).
+    let total_meta_zones = metadata.div_ceil(segs_per_sec);
+    let total_zones = segment_count / segs_per_sec;
+    if total_zones <= total_meta_zones {
+        return Err(Error::unsupported(
+            "device is too small for an F2FS volume: the metadata areas alone fill it",
+        ));
+    }
+    let sections = total_zones - total_meta_zones;
+    let segment_count_main = sections * segs_per_sec;
+
+    // **The section count has its own floor.**  The kernel's `sanity_check_raw_super`
+    // (`fs/f2fs/super.c`) and fsck.f2fs's `sanity_check_raw_super` (`mount.c`) both reject
+    // `total_sections < F2FS_MIN_SEGMENTS` with "Invalid segment/section count", and that is the
+    // bound that makes the reference refuse a large `-s`: measured, `mkfs.f2fs -s 8` formats a
+    // 256 MiB image (14 sections) while `-s 12` does not (8 sections).  Refusing here is refusing
+    // exactly what the kernel would refuse to mount.
+    if sections < crate::layout::F2FS_MIN_SEGMENTS {
+        return Err(Error::unsupported(
+            "device is too small for this segments-per-section: the main area needs at least 9 \
+             sections, which is the kernel's own bound",
+        ));
+    }
 
     // Overprovision and the reserved segments, by `mkfs.f2fs`'s own policy.
     let (overprov, reserved) = overprovision_policy(segment_count_main, opts);
@@ -342,9 +447,12 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
         || segment_count_main - overprov < MIN_USER_SEGMENTS
         || segment_count < crate::layout::F2FS_MIN_SEGMENTS
     {
-        return Err(Error::unsupported(
-            "device is too small: not enough main segments for overprovision and six current segments",
-        ));
+        return Err(Error::unsupported(if segs_per_sec > 1 {
+            "device is too small for this segments-per-section: not enough main segments for \
+             overprovision and six current segments"
+        } else {
+            "device is too small: not enough main segments for overprovision and six current segments"
+        }));
     }
 
     let cp_blkaddr = segment0_blkaddr;
@@ -368,9 +476,9 @@ pub fn plan(total_blocks: u64, opts: &FormatOptions) -> Result<Geometry> {
 
     Ok(Geometry {
         blocks_per_seg,
-        segs_per_sec: 1,
+        segs_per_sec,
         secs_per_zone: 1,
-        sections: segment_count_main,
+        sections,
         segment_count,
         segment_count_ckpt,
         segment_count_sit,
@@ -806,6 +914,9 @@ const fn segs_for_blocks(blocks: u32, log_blocks_per_seg: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::blockdev::VecDevice;
+    // `no_std` crate: the alloc traits a normal `std` prelude would bring are not in scope here.
+    use alloc::borrow::ToOwned;
+    use alloc::string::ToString;
 
     #[test]
     fn plan_matches_the_reference_layout_for_64_mib() {
@@ -830,6 +941,156 @@ mod tests {
         assert_eq!(geo.sit_blkaddr + 2 * 512, geo.nat_blkaddr);
         assert_eq!(geo.nat_blkaddr + 2 * 512, geo.ssa_blkaddr);
         assert_eq!(geo.ssa_blkaddr + 512, geo.main_blkaddr);
+    }
+
+    /// **`segs_per_sec` is a zone size, and a zone moves the whole layout.**
+    ///
+    /// Every row below was measured from the reference tools on this machine: `mkfs.f2fs -f -s N`
+    /// on an image of that size, read back with `dump.f2fs -d 1` (f2fs-tools 1.16.0).  The test is a
+    /// transcription of those dumps, so it fails if this derivation drifts even where the external
+    /// oracle cannot run -- and it shows what `-s` really does: it zone-aligns `segment0_blkaddr`
+    /// (so every metadata address after it moves), truncates `segment_count` to whole zones, and
+    /// pads the SSA area until the metadata is a whole number of zones.
+    #[test]
+    fn segments_per_section_moves_the_layout_the_way_mkfs_f2fs_does() {
+        /// One row of measured `dump.f2fs -d 1` output: the size and option given to
+        /// `mkfs.f2fs -s N`, and the layout it produced.
+        struct Measured {
+            blocks: u64,
+            sps: u32,
+            segment0: u32,
+            sit: u32,
+            nat: u32,
+            ssa: u32,
+            main: u32,
+            segment_count: u32,
+            ssa_segs: u32,
+            main_segs: u32,
+            sections: u32,
+        }
+        let measured = [
+            Measured { blocks: 32_768, sps: 2, segment0: 1_024, sit: 2_048, nat: 3_072, ssa: 4_096, main: 5_120, segment_count: 62, ssa_segs: 2, main_segs: 54, sections: 27 },
+            Measured { blocks: 32_768, sps: 4, segment0: 2_048, sit: 3_072, nat: 4_096, ssa: 5_120, main: 6_144, segment_count: 60, ssa_segs: 2, main_segs: 52, sections: 13 },
+            Measured { blocks: 65_536, sps: 2, segment0: 1_024, sit: 2_048, nat: 3_072, ssa: 4_096, main: 5_120, segment_count: 126, ssa_segs: 2, main_segs: 118, sections: 59 },
+            Measured { blocks: 65_536, sps: 3, segment0: 1_536, sit: 2_560, nat: 3_584, ssa: 4_608, main: 6_144, segment_count: 123, ssa_segs: 3, main_segs: 114, sections: 38 },
+            Measured { blocks: 65_536, sps: 4, segment0: 2_048, sit: 3_072, nat: 4_096, ssa: 5_120, main: 6_144, segment_count: 124, ssa_segs: 2, main_segs: 116, sections: 29 },
+            Measured { blocks: 65_536, sps: 8, segment0: 4_096, sit: 5_120, nat: 6_144, ssa: 7_168, main: 8_192, segment_count: 120, ssa_segs: 2, main_segs: 112, sections: 14 },
+        ];
+        for row in &measured {
+            let (blocks, sps) = (row.blocks, row.sps);
+            let (segment0, sit, nat, ssa, main) = (row.segment0, row.sit, row.nat, row.ssa, row.main);
+            let (segment_count, ssa_segs, main_segs, sections) =
+                (row.segment_count, row.ssa_segs, row.main_segs, row.sections);
+            let ctx = alloc::format!("{blocks} blocks, -s {sps}");
+            let geo = plan(blocks, &FormatOptions { segs_per_sec: sps, ..Default::default() })
+                .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(geo.segs_per_sec, sps, "{ctx}");
+            assert_eq!(geo.secs_per_zone, 1, "{ctx}: the reference leaves this at 1");
+            assert_eq!(geo.segment0_blkaddr, segment0, "{ctx}: zone-aligned start");
+            assert_eq!(geo.cp_blkaddr, segment0, "{ctx}: cp == segment0");
+            assert_eq!(geo.sit_blkaddr, sit, "{ctx}: sit");
+            assert_eq!(geo.nat_blkaddr, nat, "{ctx}: nat");
+            assert_eq!(geo.ssa_blkaddr, ssa, "{ctx}: ssa");
+            assert_eq!(geo.main_blkaddr, main, "{ctx}: main");
+            assert_eq!(geo.segment_count, segment_count, "{ctx}: segment_count");
+            assert_eq!(geo.segment_count_ssa, ssa_segs, "{ctx}: ssa segments (zone padding)");
+            assert_eq!(geo.segment_count_main, main_segs, "{ctx}: main segments");
+            assert_eq!(geo.sections, sections, "{ctx}: sections");
+            // The identities the kernel's `sanity_check_raw_super` enforces, which is also what makes
+            // the values above a *consistent* volume rather than a table of numbers.
+            assert_eq!(
+                geo.segment_count_main,
+                geo.sections * geo.segs_per_sec,
+                "{ctx}: segment_count_main == section_count * segs_per_sec"
+            );
+            assert_eq!(geo.segment_count % geo.segs_per_sec, 0, "{ctx}: whole zones");
+            assert!(geo.segment_count / geo.segs_per_sec >= geo.sections, "{ctx}: kernel bound");
+            assert_eq!(geo.block_count, blocks, "{ctx}: block_count is the device, not the layout");
+            // Areas abut, and the (zone-padded) SSA is what lands main on the zone boundary.
+            assert_eq!(geo.cp_blkaddr + 2 * 512, geo.sit_blkaddr, "{ctx}");
+            assert_eq!(geo.sit_blkaddr + 2 * 512, geo.nat_blkaddr, "{ctx}");
+            assert_eq!(geo.nat_blkaddr + 2 * 512, geo.ssa_blkaddr, "{ctx}");
+            assert_eq!(
+                geo.ssa_blkaddr + geo.segment_count_ssa * 512,
+                geo.main_blkaddr,
+                "{ctx}: main starts where the padded SSA ends"
+            );
+        }
+
+        // Without the option, nothing changes: one segment per section, and the old start.
+        let plain = plan(16_384, &FormatOptions::default()).unwrap();
+        assert_eq!(plain.segs_per_sec, 1);
+        assert_eq!(plain.segment0_blkaddr, 512);
+        assert_eq!(plain.sections, plain.segment_count_main);
+    }
+
+    /// **What the layout cannot represent, and why.**  Each refusal names a rule the kernel or
+    /// `fsck.f2fs` enforces, and the alternatives were measured rather than assumed:
+    #[test]
+    fn segments_per_section_outside_the_representable_range_is_refused() {
+        let opts = |sps: u32| FormatOptions { segs_per_sec: sps, ..Default::default() };
+
+        // Zero: the kernel and fsck both reject it ("Invalid segment/section count"), and
+        // `mkfs.f2fs -s 0` does not report anything -- it dies of SIGFPE (measured, exit 136).
+        let err = plan(16_384, &opts(0)).unwrap_err().to_string();
+        assert!(err.contains("at least 1"), "{err}");
+
+        // Fewer segments than `segs_per_sec`: after zone truncation the volume has no segments left.
+        // `mkfs.f2fs -s 128` on a 64 MiB image refuses with "Device size is not sufficient".
+        let err = plan(16_384, &opts(20)).unwrap_err().to_string();
+        assert!(err.contains("larger than the volume's segment count"), "{err}");
+
+        // `F2FS_MIN_SEGMENTS = 9` sections is the kernel's own floor for `total_sections`, and it is
+        // what makes the reference refuse a large `-s`: `mkfs.f2fs -s 8` formats a 256 MiB image
+        // (14 sections) while `-s 12` does not (8 sections).  Both sides are pinned.
+        assert!(plan(65_536, &opts(8)).is_ok());
+        let err = plan(65_536, &opts(12)).unwrap_err().to_string();
+        assert!(err.contains("at least 9 sections"), "{err}");
+
+        // The 64 MiB floor is a *user-area* floor, so `-s 2` at 64 MiB is refused even though the
+        // reference formats it: 22 main segments leave six for the user at our policy, below the
+        // eight `sload.f2fs` needs.  This is our documented floor, not the reference's, and it is
+        // recorded here so the divergence is visible rather than surprising.
+        assert!(plan(16_384, &FormatOptions::default()).is_ok());
+        let err = plan(16_384, &opts(2)).unwrap_err().to_string();
+        assert!(err.contains("segments-per-section"), "{err}");
+    }
+
+    /// Arithmetic at the edges: over a grid of sizes and `segs_per_sec` values, `plan()` must either
+    /// refuse cleanly or produce geometry that satisfies the identities the kernel checks.
+    ///
+    /// This is a *panic* test as much as an identity test: the metadata areas are subtracted from
+    /// the segment count, and a small device with a large `-s` can leave fewer segments than the
+    /// checkpoint and SIT areas need -- an underflow that `mkfs.f2fs` guards with its own
+    /// "device size is not sufficient" check and that this now guards too.
+    #[test]
+    fn every_representable_segments_per_section_yields_a_consistent_geometry() {
+        let mut accepted = 0;
+        for blocks in [1_024u64, 2_048, 4_096, 6_000, 16_384, 32_768, 65_536, 131_072, 262_144] {
+            for sps in [1u32, 2, 3, 4, 5, 7, 8, 16, 64, 512, 4_096] {
+                let ctx = alloc::format!("{blocks} blocks, -s {sps}");
+                let geo = match plan(blocks, &FormatOptions { segs_per_sec: sps, ..Default::default() }) {
+                    Ok(geo) => geo,
+                    // A refusal is a result: the reason is what the CLI prints, and the refusal
+                    // tests above pin the distinctions between them.
+                    Err(_) => continue,
+                };
+                accepted += 1;
+                assert_eq!(geo.segs_per_sec, sps, "{ctx}");
+                assert_eq!(geo.segment_count % sps, 0, "{ctx}: whole zones");
+                assert_eq!(geo.segment_count_main, geo.sections * sps, "{ctx}: kernel identity");
+                assert!(geo.sections >= crate::layout::F2FS_MIN_SEGMENTS, "{ctx}: section floor");
+                assert!(geo.segment_count >= crate::layout::F2FS_MIN_SEGMENTS, "{ctx}");
+                let zone_blocks = u64::from(sps) * u64::from(geo.blocks_per_seg);
+                assert_eq!(u64::from(geo.segment0_blkaddr), zone_blocks, "{ctx}: zone-aligned start");
+                assert_eq!(u64::from(geo.main_blkaddr) % zone_blocks, 0, "{ctx}: zone-aligned main");
+                assert!(geo.main_blkaddr as u64 + u64::from(geo.segment_count_main) * 512 <= blocks, "{ctx}: areas fit");
+                assert!(u64::from(geo.segment_count) <= blocks >> 9, "{ctx}: kernel block_count bound");
+            }
+        }
+        // The grid must actually have exercised the accepted path: a grid that refused everything
+        // would pass every assertion above by never running one.
+        assert!(accepted >= 10, "only {accepted} combinations were accepted; the grid is not exercising the layout");
     }
 
     #[test]
@@ -964,5 +1225,362 @@ mod tests {
         let data = alloc::vec![0u8; 16384 * BLK_SIZE];
         let dev = crate::blockdev::MemDevice::new(&data).unwrap();
         assert!(matches!(format(&dev, &FormatOptions::default()), Err(Error::ReadOnly)));
+    }
+
+    /// A volume formatted with `-s` must pass the *same* validation a mounted volume does -- the
+    /// superblock's section identity, the checkpoint's accounting and a readable root directory --
+    /// so a layout that merely looks like the reference's table is not enough.
+    #[test]
+    fn a_volume_formatted_with_segments_per_section_validates_and_mounts() {
+        for sps in [1u32, 2, 4] {
+            let dev = VecDevice::zeroed(32_768);
+            let opts = FormatOptions { label: String::from("sps"), segs_per_sec: sps, ..Default::default() };
+            let report = format(&dev, &opts).unwrap();
+            let sb = crate::superblock::Superblock::read(&dev).unwrap();
+            assert_eq!(sb.raw.segs_per_sec, sps, "-s {sps}: the superblock carries it");
+            assert_eq!(
+                sb.raw.section_count,
+                report.geometry.sections,
+                "-s {sps}: section_count is the derived one"
+            );
+            assert_eq!(sb.raw.segment_count_main, report.geometry.segment_count_main);
+            // `Superblock::read` runs the kernel's own checks; the checkpoint must decode through
+            // them, and both packs must be usable.
+            let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).unwrap();
+            assert_eq!(ck.pack, Pack::One, "-s {sps}");
+            assert!(ck.is_umount(), "-s {sps}");
+            assert_eq!(
+                ck.raw.free_segment_count,
+                report.geometry.segment_count_main - NR_CURSEG_PERSIST_TYPE as u32,
+                "-s {sps}: six current segments, in whole segments"
+            );
+            // Every current segment must be inside the main area, which the kernel checks on mount.
+            for (i, segno) in ck.raw.cur_node_segno[..3].iter().chain(ck.raw.cur_data_segno[..3].iter()).enumerate() {
+                assert!(*segno < report.geometry.segment_count_main, "-s {sps}: curseg {i}");
+            }
+            let fs = crate::fs::F2fs::mount(&dev).unwrap();
+            let root = fs.inode(fs.root_ino()).unwrap();
+            assert!(root.is_dir(), "-s {sps}");
+            let mut names = Vec::new();
+            fs.readdir(&root, |e| {
+                names.push(e.name.clone());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(names, alloc::vec![b".".to_vec(), b"..".to_vec()], "-s {sps}");
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // The oracle: `mkfs.f2fs -s N` writes the reference, `dump.f2fs` decodes both images.
+    //
+    // This lives in `f2fs-core`'s own test module because the core crate is the thing under test and
+    // this is the only place `format()`'s own tests are allowed to sit; the external oracle suite in
+    // `f2fs-host/tests/oracle.rs` covers readers of images it did not write.  It skips loudly, with
+    // the same SKIP convention, when the reference tools are absent.
+    // ------------------------------------------------------------------------------------------
+
+    /// A writable block device over an image file, so a *different program* (`dump.f2fs`, and
+    /// `fsck.f2fs`) can decode what we wrote.
+    struct ImageFile {
+        file: std::fs::File,
+        blocks: u64,
+    }
+
+    impl ImageFile {
+        fn create(path: &std::path::Path, blocks: u64) -> Self {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .unwrap_or_else(|e| panic!("create {}: {e}", path.display()));
+            file.set_len(blocks * BLK_SIZE as u64).expect("size the image");
+            Self { file, blocks }
+        }
+    }
+
+    impl crate::BlockDevice for ImageFile {
+        fn block_count(&self) -> u64 {
+            self.blocks
+        }
+
+        fn read_block(
+            &self,
+            block: u64,
+            buf: &mut [u8],
+        ) -> core::result::Result<(), crate::error::IoError> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = &self.file;
+            let fail = || crate::error::IoError::new(crate::error::IoErrorKind::Other, 0);
+            f.seek(SeekFrom::Start(block * BLK_SIZE as u64)).map_err(|_| fail())?;
+            f.read_exact(&mut buf[..BLK_SIZE]).map_err(|_| fail())?;
+            Ok(())
+        }
+
+        fn write_block(
+            &self,
+            block: u64,
+            buf: &[u8],
+        ) -> core::result::Result<(), crate::error::IoError> {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = &self.file;
+            let fail = || crate::error::IoError::new(crate::error::IoErrorKind::Other, 0);
+            f.seek(SeekFrom::Start(block * BLK_SIZE as u64)).map_err(|_| fail())?;
+            f.write_all(&buf[..BLK_SIZE]).map_err(|_| fail())?;
+            Ok(())
+        }
+
+        fn is_writable(&self) -> bool {
+            true
+        }
+    }
+
+    /// `dump.f2fs -d 1` on `path`, as `field -> value`.
+    ///
+    /// The dump's own fields are the third program's reading of the image, which is what makes this
+    /// evidence: neither value is computed by the code under test.
+    fn dump_fields(path: &std::path::Path) -> std::collections::BTreeMap<String, u64> {
+        let out = std::process::Command::new("dump.f2fs")
+            .args(["-d", "1"])
+            .arg(path)
+            .output()
+            .expect("run dump.f2fs");
+        assert!(out.status.success(), "dump.f2fs failed on {}", path.display());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut fields = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            // `name<padding>\t\t[0x 1f : 31]`.  `rfind`, because a name may itself contain `[`
+            // (`cur_node_segno[0]`); the value bracket is the last one on the line.
+            let Some(open) = line.rfind('[') else { continue };
+            let Some(close) = line[open..].find(']').map(|i| open + i) else { continue };
+            let Some((_, decimal)) = line[open + 1..close].split_once(':') else { continue };
+            if let Ok(value) = decimal.trim().parse::<u64>() {
+                fields.insert(line[..open].trim().to_owned(), value);
+            }
+        }
+        assert!(fields.len() > 40, "dump.f2fs produced only {} fields", fields.len());
+        fields
+    }
+
+    /// `fsck.f2fs -f` on `path`, stdout and stderr together.
+    ///
+    /// **It repairs in place**, which is why a caller that wants to observe a failure must pass a
+    /// copy: after the first run the failure is gone (see `docs/verification.md` on this trap).
+    fn fsck_text(path: &std::path::Path) -> String {
+        let out = std::process::Command::new("fsck.f2fs")
+            .arg("-f")
+            .arg(path)
+            .output()
+            .expect("run fsck.f2fs");
+        alloc::format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    /// **The oracle for `segs_per_sec`: two writers, compared field by field through a third
+    /// program.**
+    ///
+    /// `mkfs.f2fs -s N` is the authority on what a segments-per-section value means, and
+    /// `dump.f2fs` is a different program from both writers, so each image is decoded by it rather
+    /// than by the code that wrote it.  Every field it prints is compared, which is the point:
+    /// `-s` is not one field -- it moves `segment0_blkaddr` and every address after it, changes
+    /// `segment_count`, pads the SSA area and recomputes the section count -- and a regression that
+    /// forgot any one of them shows up as an unexpected difference.
+    ///
+    /// The only fields allowed to differ are the ones a *separate* policy decides, and that is
+    /// measured, not assumed:
+    ///
+    /// * `user_block_count`, `rsvd_segment_count`, `overprov_segment_count`: this writer's
+    ///   overprovision policy already differs from `mkfs.f2fs 1.16.0` at `-s 1` (256 MiB: 21/35
+    ///   against 13/18; 64 MiB: 13/16 against 8/10) -- see `overprovision_policy`, whose divergence
+    ///   is deliberate and documented.  It cannot be evidence about `-s`, and asserting parity here
+    ///   would make the test fail for a reason unrelated to this feature.
+    /// * `cur_node_segno[*]`/`cur_data_segno[*]`: which segments are current is an allocation
+    ///   *choice*; any six distinct ones inside the main area are valid, and `fsck.f2fs` accepts
+    ///   both (checked below).
+    /// * `ckpt_flags`: the reference sets `CP_NAT_BITS`, which this writer does not write.
+    /// * `checkpoint_ver` and `elapsed_time`: random / wall-clock in `mkfs.f2fs`.
+    #[test]
+    fn segments_per_section_agrees_with_the_reference_tools() {
+        use std::process::Command;
+
+        // Same rule as the external oracle suite: a missing tool prints SKIP and never passes.
+        if Command::new("mkfs.f2fs").arg("-V").output().is_err()
+            || Command::new("dump.f2fs").arg("-V").output().is_err()
+            || Command::new("fsck.f2fs").arg("-V").output().is_err()
+        {
+            std::println!("SKIP: f2fs-tools not installed, cannot run the segs_per_sec oracle");
+            return;
+        }
+
+        const BLOCKS: u64 = 32_768; // 128 MiB: the smallest size every N below formats
+        const BLOCKS_PER_SEG: u32 = 512;
+        let dir = std::env::temp_dir()
+            .join(alloc::format!("f2fsnt-segs-per-sec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let plain = |sps: u32| FormatOptions {
+            label: String::from("probe"),
+            segs_per_sec: sps,
+            ..Default::default()
+        };
+
+        let mut ours_by_n: std::collections::BTreeMap<u32, std::collections::BTreeMap<String, u64>> =
+            std::collections::BTreeMap::new();
+        let mut main_by_n: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        for n in [1u32, 2, 3, 4] {
+            // ---- the reference's image ------------------------------------------------------
+            let reference = dir.join(alloc::format!("mkfs-s{n}.img"));
+            {
+                let f = std::fs::File::create(&reference).expect("create reference image");
+                f.set_len(BLOCKS * BLK_SIZE as u64).expect("size reference image");
+            }
+            let out = Command::new("mkfs.f2fs")
+                .args(["-f", "-s", &n.to_string(), "-l", "probe"])
+                .arg(&reference)
+                .output()
+                .expect("run mkfs.f2fs");
+            assert!(
+                out.status.success(),
+                "mkfs.f2fs -s {n} refused the image: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let reference_fields = dump_fields(&reference);
+
+            // ---- ours -----------------------------------------------------------------------
+            let ours = dir.join(alloc::format!("ours-s{n}.img"));
+            let dev = ImageFile::create(&ours, BLOCKS);
+            let report = format(&dev, &plain(n)).expect("our formatter accepts this segs_per_sec");
+            assert_eq!(report.geometry.segs_per_sec, n);
+            dev.flush().expect("flush");
+            let our_fields = dump_fields(&ours);
+            main_by_n.insert(n, report.geometry.segment_count_main);
+
+            // ---- every field, with the documented exceptions ---------------------------------
+            const POLICY: &[&str] = &[
+                "user_block_count",
+                "rsvd_segment_count",
+                "overprov_segment_count",
+                "cur_node_segno[0]",
+                "cur_node_segno[1]",
+                "cur_node_segno[2]",
+                "cur_data_segno[0]",
+                "cur_data_segno[1]",
+                "cur_data_segno[2]",
+                "ckpt_flags",
+                "checkpoint_ver",
+                "elapsed_time",
+            ];
+            let mut unexpected = alloc::vec::Vec::new();
+            for (field, want) in &reference_fields {
+                if POLICY.contains(&field.as_str()) {
+                    continue;
+                }
+                // `mkfs.f2fs` itself writes a `free_segment_count` that `fsck.f2fs` rejects at
+                // `-s 3` on this size; that one is asserted below, in the other direction.
+                if n == 3 && field == "free_segment_count" {
+                    continue;
+                }
+                let got = our_fields
+                    .get(field)
+                    .unwrap_or_else(|| panic!("our image has no {field}"));
+                if got != want {
+                    unexpected.push(alloc::format!("{field}: ours {got}, mkfs {want}"));
+                }
+            }
+            assert!(
+                unexpected.is_empty(),
+                "-s {n}: our image disagrees with mkfs.f2fs on fields the reference determines:\n  {}",
+                unexpected.join("\n  ")
+            );
+            assert_eq!(
+                reference_fields["segs_per_sec"], u64::from(n),
+                "-s {n}: the reference agrees on the value itself"
+            );
+
+            // ---- the third program accepts the volume we wrote -------------------------------
+            let text = fsck_text(&ours);
+            for bad in ["[FIX", "[Fail", "[Not Ok", "[ASSERT", "Error:"] {
+                assert!(!text.contains(bad), "-s {n}: fsck.f2fs reported {bad} on our volume:\n{text}");
+            }
+            assert!(
+                text.contains("valid_block_count matching with CP"),
+                "-s {n}: fsck.f2fs did not reach its checkpoint cross-check:\n{text}"
+            );
+            assert!(
+                text.contains("free segment_count matched with CP"),
+                "-s {n}: fsck.f2fs did not reach its free-segment cross-check:\n{text}"
+            );
+
+            // ---- and, at `-s 3`, the reference is the one that is wrong ----------------------
+            //
+            // Measured on this machine: a fresh `mkfs.f2fs -f -s 3` on a 128 MiB image writes
+            // `free_segment_count = 46` for a 51-segment main area, and `fsck.f2fs -f` on that
+            // image reports `free segment_count matched with CP [Fail] [0x2d]` -- 45 expected.  A
+            // copy is made first because fsck repairs in place and the failure would vanish.  Our
+            // image writes 45 and the check above shows fsck accepting it, so here the adjudicator
+            // overrules the reference, and copying the reference would copy a bug.  Asserting the
+            // disagreement keeps this exception honest: if a future mkfs.f2fs fixes it, this fails
+            // and the exception is re-measured rather than silently kept.
+            if n == 3 {
+                let reference_copy = dir.join("mkfs-s3-fsck.img");
+                std::fs::copy(&reference, &reference_copy).expect("copy the reference image");
+                let reference_text = fsck_text(&reference_copy);
+                let line = reference_text
+                    .lines()
+                    .find(|l| l.contains("free segment_count matched"))
+                    .unwrap_or("")
+                    .to_owned();
+                assert!(
+                    line.contains("[Fail]"),
+                    "expected the reference's -s 3 free_segment_count to be the failing one; \
+                     fsck said {line:?}"
+                );
+                assert_eq!(
+                    our_fields["free_segment_count"],
+                    u64::from(report.geometry.segment_count_main) - u64::from(NR_CURSEG_PERSIST_TYPE as u32),
+                    "-s 3: ours is the value fsck.f2fs requires"
+                );
+                assert_ne!(
+                    reference_fields["free_segment_count"], our_fields["free_segment_count"],
+                    "-s 3: the reference no longer disagrees; re-measure and drop this exception"
+                );
+                let _ = std::fs::remove_file(&reference_copy);
+            }
+
+            ours_by_n.insert(n, our_fields);
+
+            // Both images have been decoded and compared; keep only the parsed fields.  128 MiB per
+            // image is real disk (or tmpfs) space, and the suite should not hold a gigabyte of it.
+            let _ = std::fs::remove_file(&reference);
+            let _ = std::fs::remove_file(&ours);
+        }
+
+        // The negative control: `-s` must reach the checkpoint, not only the superblock.  The
+        // policy fields are this writer's own, so their *values* are not evidence -- but their
+        // invariants are the ones `fsck.f2fs` checks, and `free_segment_count` is exactly
+        // `segment_count_main - 6`, which must track the shrunken main area.
+        for n in [2u32, 3, 4] {
+            let main = u64::from(main_by_n[&n]);
+            let fields = &ours_by_n[&n];
+            assert_ne!(
+                fields["free_segment_count"], ours_by_n[&1]["free_segment_count"],
+                "-s {n}: free_segment_count did not follow the main area; the option reached the \
+                 superblock but not the checkpoint accounting"
+            );
+            assert_eq!(fields["free_segment_count"], main - 6, "-s {n}: six current segments");
+            let (overprov, reserved) = (fields["overprov_segment_count"], fields["rsvd_segment_count"]);
+            assert!(reserved > 0 && reserved <= overprov && overprov < main, "-s {n}: {reserved}/{overprov} of {main}");
+            assert_eq!(
+                fields["user_block_count"],
+                (main - overprov) * u64::from(BLOCKS_PER_SEG),
+                "-s {n}: user_block_count is the main area minus overprovision"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

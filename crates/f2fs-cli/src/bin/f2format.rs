@@ -55,6 +55,9 @@ fn dispatch(argv: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
             "-r" | "--reserved" => {
                 req.reserved_segments = Some(value("--reserved")?.parse()?);
             }
+            "-s" | "--segs-per-sec" => {
+                req.segs_per_sec = value("--segs-per-sec")?.parse()?;
+            }
             "-O" | "--list-features" => {
                 for (name, bit, writable) in feature_table() {
                     println!(
@@ -101,6 +104,12 @@ fn usage() {
          \x20 -U, --uuid UUID        volume uuid, canonical 8-4-4-4-12 form\n\
          \x20 -o, --overprovision N  overprovision segments\n\
          \x20 -r, --reserved N       reserved (GC) segments\n\
+         \x20 -s, --segs-per-sec N   segments per section (mkfs.f2fs -s; a section is N x 2 MiB).\n\
+         \x20                        This is a layout knob, not a single field: it zone-aligns the\n\
+         \x20                        volume, so the whole layout moves.  The value must be at least\n\
+         \x20                        1 and leave the main area at least 9 sections (the kernel's\n\
+         \x20                        own floor); a value the device cannot hold is refused, not\n\
+         \x20                        clamped.\n\
          \x20 -O, --list-features    list the feature names and which can be written\n\
          \x20 -V, --version"
     );
