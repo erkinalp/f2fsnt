@@ -63,6 +63,17 @@ if ! build_out=$(cargo build -j "$JOBS" -p f2fs-cli 2>&1); then
 fi
 
 host_out=$(cargo test -j "$JOBS" -p f2fs-host 2>&1)
+# The differential checker.  A checker has no oracle of its own -- ours could be wrong in the same direction as
+# its own bugs -- so the reference implementation is the verdict, and disagreement is the finding.  Needs
+# `f2fs-tools`, which the oracle cross-check above already requires.
+if ! diff_out=$(./scripts/fsck-differential.sh 2>&1); then
+    echo "GATE FAIL: the differential fsck harness reports a disagreement with fsck.f2fs"
+    printf '%s\n' "$diff_out" | tail -12
+    fail=1
+else
+    echo "FSCK DIFFERENTIAL: $(printf '%s\n' "$diff_out" | grep -E 'case\(s\)' | head -1)"
+fi
+
 # The relocation model: the copy loop must never be overwritten while it runs.  It is a model of the asm,
 # not the asm itself, but it is the part that is hard to get right (direction choice and overlap), it has a
 # negative control that fails when the property breaks, and it runs in milliseconds.
