@@ -7,74 +7,64 @@ and a piece without a reference oracle is a piece that will be wrong in a way no
 
 ## 1. The driver: what is actually left
 
-*Corrected 2026-10-27 (twice: the i386 codegen was ungated until then).  This table previously listed four things as **missing** that had been implemented for
-some time -- `Writer::write_at`, and the write, set-information, cleanup, flush and security handlers.  The
-plan was the last thing anyone read and the first thing to go out of date, which is the worst possible order.*
+*Rewritten 2026-10-27 (evening).  The previous version described `perform::write` as committing per call and
+called write-back a dead end; commit `97b185f` had already shipped both modes with six ordering tests.  It
+also cited `Writer::write_at` at `mutate.rs:1548`, which is sixteen lines off.  A "what is left" list that
+is behind the code is worse than no list, because readers take it as truth -- and this is the second time
+this section has been corrected for the same reason, which is the lesson: the plan is the first thing to go
+out of date.*
 
 | | state | verified by |
 | --- | --- | --- |
-| `Writer::write_at` | **present** (`mutate.rs:1548`) | the installer's populate writes real files, and `--verify` compares the whole tree against the source |
-| `IRP_MJ_WRITE` (`dispatch.rs:558`), `SET_INFORMATION` (`:497`) | **implemented**; moving to write-back (below) | the ops-layer tests in `majors.rs` (5) |
-| `IRP_MJ_CLEANUP` (`:416`), `FLUSH_BUFFERS` (`:465`) | **implemented** | ops-layer tests |
-| `IRP_MJ_QUERY/SET_SECURITY` (`:709`, `:648`) | **implemented** | `acl.rs`/`ntsec.rs` round-trip tests |
-| i386 vs x86-64 codegen | **both checked** | `scripts/gate.sh` compiles `f2fs-nt` for `i686-pc-windows-gnu` (the ReactOS i386 configuration) and `x86_64-pc-windows-msvc` |
+| `Writer::write_at` (`mutate.rs:1564`) | **present** | the installer's populate writes real files, and `--verify` compares the whole tree against the source |
+| `IRP_MJ_WRITE` (`dispatch.rs:546`), `SET_INFORMATION` (`:482`) | **implemented** | ops-layer tests in `majors.rs`, and the ordering tests in `perform.rs` |
+| write-back (`WriteMode::WriteBack`) | **implemented and tested; not selectable** (below) | six ordering tests in `perform.rs` |
+| `IRP_MJ_CLEANUP` (`:405`), `FLUSH_BUFFERS` (`:425`) | **implemented** | ops-layer and ordering tests |
+| `IRP_MJ_QUERY/SET_SECURITY` (`:701`, `:640`) | **mapping implemented; `SeAccessCheck` missing** | `acl.rs`/`ntsec.rs` round-trip tests |
+| i386 vs x86-64 codegen | **both checked** | `scripts/gate.sh` compiles `f2fs-nt` both ways |
 
-One thing worth knowing about the flush: **`write` commits per call** (`perform.rs:476`), so a write is
-durable without waiting for a flush, and `IRP_MJ_FLUSH_BUFFERS` only pushes the device's own write cache out
-(`perform.rs:566`).  That satisfies the durability requirement, but it is a different design from the one this
-document originally asked for ("a flush must be a `Writer::commit`"), and the cost is a checkpoint per write
--- correct and slow, where a write-back design would be fast and complicated.  Recording it as a choice
-rather than letting the next reader assume a bug.
+### Write-back: implemented, tested, and not reachable
 
-### Write-back: the decision, and why it is a refactor rather than a flag
+There are two durability policies in `context.rs`, and the driver always takes the first:
 
-Chosen over commit-per-write (2026-10-27).  `perform::write` today opens a `Writer`, writes, and commits
-(`perform.rs:474-476`), so every `IRP_MJ_WRITE` costs a checkpoint.  Correct, and slow in a way that will
-show up the moment anything copies a tree through the driver.
+* `WriteMode::WriteThrough` -- **the default**.  Every `IRP_MJ_WRITE` ends in `Writer::commit`, so a write
+  is durable when it returns, at the cost of a checkpoint per write.
+* `WriteMode::WriteBack` -- the write stays in the log until `IRP_MJ_FLUSH_BUFFERS` (or cleanup, or
+  unmount) commits it.  This is what NT's `FlushFileBuffers` contract actually asks for.
 
-It cannot be fixed by deleting the `commit()`.  A `Writer` reads the checkpoint when it opens, and F2FS
-appends to log segments: a second `Writer` opened later has no idea the first one's log entries exist, and
-would checkpoint a state that silently omits them.  So the writer has to **outlive a single IRP** and be owned
-by the volume:
+Both work.  The thing that made write-back possible is not in the write path at all: `perform::read` mounts
+a **fresh** `F2fs` from the checkpoint, so a write that is not yet checkpointed is invisible to it.  That is
+why the first attempt failed three tests and was reverted, and why the fix is `Writer::view()`
+(`mutate.rs:1556`): reads go through the live writer when one is open, replaying its uncommitted NAT
+entries (`Nat::extended`, `nat.rs:82`, which replays *both* journals).  `perform.rs:446` is the call site,
+and it is the whole reason the two modes can coexist.
 
-* `VolumeContext` (in `context.rs`) holds `Writer<'static>` alongside the mount.  `'static` is legitimate here
-  because the driver's `BlockDevice` is a wrapper over `real_device: *mut c_void` (`mount.rs:64`) with no
-  borrow of its own -- the lifetime is the `&'d dyn BlockDevice` parameter, not the data.
-* `perform::write` takes `&mut` on it under the existing `gate::enter()`, which already serialises every
-  request on the volume.  No new locking.
-* `perform::flush` commits, then pushes the device cache out (`perform.rs:566`) -- the order matters: the
-  checkpoint has to be durable before the cache is flushed, or the flush acknowledges blocks the checkpoint
-  does not reference.
-* `IRP_MJ_CLEANUP` commits when the last handle closes, and unmount commits as it already does.
-* Everything still opens the volume read-only on a dirty volume, so the write-back state never outlives a
-  mount.
+The six tests that hold this down, because a durability policy is exactly the thing that fails silently:
 
-### Write-back, attempts 2 and 3: each one found a prerequisite
+| test | what it pins |
+| --- | --- |
+| `a_write_back_write_is_visible_before_it_is_durable` | read-your-own-writes, before any commit |
+| `a_write_back_write_survives_cleanup_and_a_remount` | cleanup commits, so close-then-remount sees it |
+| `a_write_through_write_survives_without_a_flush` | the default needs no flush to be durable |
+| `an_unflushed_write_back_write_is_absent_but_the_volume_mounts` | a lost write must not leave a volume that will not mount |
+| `an_uncommitted_write_is_NOT_replayed_by_the_next_mount` | measured, not assumed: F2FS does **not** replay an uncommitted write on mount, which is what makes write-back safe-or-lost rather than self-healing |
+| `flushing_reaches_the_volume` | the flush ordering -- checkpoint first, then the device cache |
 
-**Attempt 2** (after `Writer::view()` landed): wire the view into `perform::read` and let `write` keep the
-writer across IRPs.  It compiles, and four tests fail -- `read_back` cannot find what was just written.
+**What is missing is not code, it is a selector and a measurement.**  `dispatch.rs:1250` builds the volume
+with `WriteMode::default()`, so `WriteBack` is unreachable in production: no registry value, no IOCTL,
+nothing that chooses it.  That is deliberate rather than an oversight -- the mode changes what "durable"
+means, and this project does not move a durability contract on host tests alone.  `vm-evidence.md` covers
+the driver loading and mounting a volume; it does **not** cover a write surviving a remount.  Until it does,
+write-through stays the default and write-back stays unreachable, and both facts are written here so that
+neither is mistaken for an accident.
 
-**The cause is not yet isolated, and my first guess was wrong in a useful way.**  I wrote here that the view
-reads through the checkpoint's SIT, so log blocks would not be marked valid.  That is false: `F2fs` never
-consults a SIT at all.  `Sit::load` appears only in `mutate.rs`, where the *writer* uses it; the read path walks
-`i_addr` and reads the block directly.  So the missing-SIT theory cannot explain the failure, and the next
-attempt should start from the actual behaviour rather than from it.
+### How it got there: three attempts, and what each one found
 
-What is known: `mount_with_nat` re-reads the checkpoint and takes the caller's NAT, the NAT has the entry (the
-`a_view_sees_a_write_that_a_fresh_mount_cannot` test proves `view()` works at the core level), and yet the
-driver-level read does not see the data.  The difference between those two paths is the next thing to measure
--- the core test passes with the same writer and the same device, so the fault is in how `perform::read`
-obtains or uses the view, not in the view itself.
+Kept because the record is the point: each failure located a prerequisite that was not visible in the
+design, and the design alone would have shipped the first one.
 
-What survives from the attempt: nothing in the driver (reverted to the last green commit), and the knowledge
-that this is three core features deep rather than one driver change.  What already survives from the earlier
-work: `Writer::view()` and `F2fs::mount_with_nat`, which attempt 4 will need unchanged.
-
-### Write-back, attempt 1: the write path is the easy half
-
-The first attempt did exactly what the design says -- one writer in the device extension, `write` stopping at
-`write_at`, `flush` committing then flushing the device -- and **three tests failed immediately**, which is
-what they were for:
+**Attempt 1** -- one writer in the device extension, `write` stopping at `write_at`, `flush` committing then
+flushing the device.  Three tests failed immediately:
 
 ```
 perform::tests::writing_a_file_round_trips_and_extends          FAILED
@@ -82,26 +72,48 @@ perform::tests::setting_the_end_of_file_shrinks_and_extends     FAILED
 perform::tests::a_write_survives_a_clean_shutdown               FAILED
 ```
 
-The reason is not a bug in the change but a consequence of it: `perform::read` mounts a **fresh** `F2fs` from
-the checkpoint on every call (`Mount::open`), so once writes stop being checkpointed, a read cannot see them.
-Write-back is therefore not "stop committing" -- it is **read-your-own-writes**, and that means the read path
-has to consult the same writer: `read` takes the state, not the context, and asks the live `F2fs` when one is
-open.
+The cause was not a bug in the change but a consequence of it: a read mounts fresh from the checkpoint, so
+stopping the commit made reads stale.  Write-back is therefore **read-your-own-writes**, not "stop
+committing".  Reverted, and the three tests made permanent.
 
-That is the next step, and it is a bigger one than the write path alone: every read site (the query handlers,
-the directory enumeration, the `read` the tests use) has to go through the state.  The change was reverted to
-the last green commit rather than left half-applied, which is the rule this project follows for rewrites --
-and the three ordering tests that caught it are now permanent.
+**Attempt 2** -- after `Writer::view()` landed, wire the view into `perform::read` and let `write` keep the
+writer across IRPs.  It compiled, and four tests failed: `read_back` could not find what had just been
+written.
 
-Durability policy (the part left to me): NT's semantics are that a write is durable when
-`FlushFileBuffers` returns, not when `WriteFile` does, so write-back is what the platform actually asks for.
-The tests to write first, because they are the ones that fail loudly if the ordering is wrong: write, flush,
-**remount**, read back; write, cleanup, remount, read back; and write, crash without a flush, remount, and
-require the volume to be *consistent* (not necessarily to have the data).
+**The cause was `pending_nat`, and my recorded explanation was wrong.**  This section used to say the view
+read through the checkpoint's SIT, so log blocks would not look valid.  That is false: `F2fs` never consults
+a SIT at all -- `Sit::load` appears only in `mutate.rs`, where the *writer* uses it, and the read path walks
+`i_addr` straight to the block.  The real cause was that `view()` built its NAT from the committed state
+instead of `Nat::extended`.  The wrong theory stays recorded because it cost a cycle and would otherwise be
+believed again.
 
-What is genuinely unverified on the NT side is a **write recorded in the VM**: `vm-evidence.md` covers the
-driver loading, registering and mounting a volume, not a write surviving a remount.  That is the next piece of
-evidence to collect, and it needs no new code.
+**Attempt 3 (landed, `97b185f`)** -- `Nat::extended` inside `view()`, the writer owned by `DeviceState`
+beside the volume context, `read` preferring the view, and the six tests above.  Two deviations are
+deliberate and worth knowing: the writer cannot live in `VolumeContext` because that type is `Clone` +
+`PartialEq` + `Eq` and a `Writer` is neither; and `IRP_MJ_CLEANUP` commits on **every** handle close rather
+than only the last, which is more conservative than the design asked for.
+
+### Which tree the driver is aimed at
+
+**LiberNT first, ReactOS buildability kept.**  Decided 2026-10-27.  The boot-stage reader went to
+`LiberNT/LiberNT` (PR #103) because that is where the FreeLoader work is reviewed, and the driver follows the
+same tree rather than splitting effort across two import surfaces.
+
+The thing that must not rot is the other target, and it does not rot by intention alone: `scripts/gate.sh`
+compiles `f2fs-nt` for **`i686-pc-windows-gnu`**, which is the ReactOS configuration, so a change that only
+builds under LiberNT fails the gate immediately instead of months later.  That is the whole reason the gate
+carries a cross-target `cargo check` at all.
+
+Where the two trees could diverge is the import surface, so it was measured rather than assumed: both export
+`SeAccessCheck` with the same ten arguments --
+
+```
+LiberNT  ntoskrnl/ntoskrnl.spec:1481  @ stdcall SeAccessCheck(ptr ptr ptr long long ptr ptr long ptr ptr)
+ReactOS  ntoskrnl/ntoskrnl.spec:1360  @ stdcall SeAccessCheck(ptr ptr ptr long long ptr ptr long ptr ptr)
+```
+
+-- which means the `SeAccessCheck@40` i386 decoration is the same for both and the ACL work below has one
+calling convention to satisfy, not two.  Any future import gets the same treatment before it is used.
 
 ## 2. `uf2fs.dll`: the formatter *and* the checker
 
@@ -157,10 +169,33 @@ does not link yet: `undefined reference to atexit` out of `std`'s thread-local g
 providing that symbol, so it is a link-resolution problem rather than a missing one.  That is the next step, and
 it is a toolchain issue with a known shape rather than an open question of design.
 
-**`ChkdskEx`** is the piece that does not exist at all: `f2fs-core` refuses a corrupt volume on mount,
-but there is no repair path.  The specification is `fsck.f2fs` itself -- its source is in `recon/fsck.c`
--- and the verification is **differential**: corrupt an image N ways, and require our verdict and
-`fsck.f2fs`'s to agree on each.  That harness is the deliverable as much as the code is.
+**`ChkdskEx`** was, until recently, described here as "the piece that does not exist at all: no repair
+path".  That is no longer true, and the correction matters because it inverted what is left:
+
+* **The checker exists.**  `f2fsnt check` reports, so far: a file type of `Unknown`, a link count of 0,
+  whether the tree is reachable at all ("the tree reaches N inodes, the checkpoint claims M"), an inode that
+  claims more inline bytes than its inline area can hold, and a data block address outside the main area.
+  The last two are recent, and the second one was a **gap rather than a feature**: `Sit::is_block_valid`
+  *errors* on a non-main address instead of returning `false`, and the caller matched `if let Ok(false)`,
+  which swallowed exactly that error -- so a pointer past the end of the volume audited as "no problems
+  found".  A checker's failure mode is not a wrong answer, it is a clean answer.
+* **The differential harness is the evidence.**  `scripts/fsck-differential.sh` corrupts an image eight ways
+  and requires our verdict and `fsck.f2fs`'s to agree on each, with a table for the divergences that are
+  deliberate.  It owns no on-disk offsets (the CLI's `corrupt` subcommand does), it fails a case whose
+  corruption turns out to be a no-op (compared byte-for-byte against the pristine base, with a negative
+  control), it fails a class that silently stops being corrupt, and it fails when an `EXPLAINED` divergence
+  starts agreeing -- a stale explanation is how a real disagreement gets waved through later.
+* **The repairer exists but is deliberately narrow.**  `f2fsnt repair` rebuilds *derived* state -- journal,
+  counters, a clean checkpoint -- and **refuses** any volume whose *structure* the check cannot vouch for.
+  It was changed to refuse on (`aeb8650`) because the earlier version did something worse than fail: it wrote
+  a fresh checkpoint over structural damage, making it permanent and consistent-looking.
+* **What is actually missing is the DLL wrapper and the `fmifs` contract**, not a checker.  `ChkdskEx` takes
+  a `PFMIFSCALLBACK` and reports progress through it; nothing in this tree implements that protocol, and
+  `nt-shim/` exports its own names on purpose so `fmifs.dll` cannot believe a contract that is not honoured.
+
+The specification remains `fsck.f2fs` itself (`recon/fsck.c`), and the differential harness is what makes
+our verdicts mean anything -- an agreed verdict on a hand-corrupted image is the only evidence available
+without a second independent implementation.
 
 ## 3. Partition manager integration
 
@@ -217,6 +252,22 @@ it is only safe under a driver that understands it -- which is exactly the disci
 `ALLOWED_WRITE_FEATURES` already enforces, refusing to write a feature bit whose code does not exist.
 An alternative that avoids the new bit is to hold the pinning outside the volume, but it has to be
 durable across a crash, which puts it back on disk.
+
+**Decision (2026-10-27): inventing the bit is acceptable, under two conditions.**  It is a divergence from
+upstream F2FS, and the project's whole verification story is that a volume we write stays readable and safe
+under stock tools, so the divergence is only allowed if
+
+1. the bit is gated by `ALLOWED_WRITE_FEATURES` -- the volume cannot be formatted with it unless the code
+   that honours it exists in the build, and
+2. **a stock tool provably refuses the volume.**  "Provably" is the load-bearing word: `mkfs.f2fs`,
+   `fsck.f2fs`, `dump.f2fs` and the Linux kernel must each be run against a fixture carrying the bit, and
+   the refusal has to be observed and recorded, not inferred from the feature-bit table.  If any of them
+   *accepts* the volume and frees a pinned segment, condition 2 fails and the design needs the out-of-volume
+   route instead.
+
+Neither condition is met yet, because nothing is implemented: **shadow copy stays a written design.**  The
+conditions are recorded now so that the first person to write the bit cannot mistake "we decided it was
+acceptable" for "we checked that it was safe".
 
 Verified the same way as everything else: mount the snapshot, and require `fsck.f2fs` and `dump.f2fs`
 to agree with it -- for a shadow-copied volume, that is the difference between a snapshot and a

@@ -99,7 +99,7 @@ Pending is a **tracked gap, not a skip**: each pending journey file names the ex
 `JOURNEY_PENDING_REASON`, `list` prints it, `all` prints it and counts it, and the run exits 77.
 None of them is silently green.
 
-### The two f2fs journeys, and the loader limit between them
+### The two f2fs journeys, and the loader limit that used to be between them
 
 Both use the same shape: FAT16 boot partition with a two-stage FreeLoader, `BootType=Linux` with
 `Kernel=\PAYLOAD.BIN` and `BootPath=multi(0)disk(0)rdisk(0)partition(2)`, and partition 2 is a
@@ -116,18 +116,23 @@ different sizes is not performance:
   plain sum is blind to blocks trading places, which is exactly the reader bug this must catch.
   Passing this journey means FreeLoader resolved `\PAYLOAD.BIN` on the f2fs volume, read the whole
   file in 128 KiB chunks, entered it, and the bytes were correct.
-* **journey 10 -- 13 MiB (>12 120 064, the first size that walks `i_nid[2]`), red today.** The
-  reader is fine at this size: the red run's serial log contains all 104 `F2FS: read 131072 bytes`
-  lines.  The *loader* is what breaks: `MmAllocateMemoryAtAddress(13 MiB, 0x100000)` fails, the
-  fallback places the image at **0x245000**, and relocating it down to 0x100000 copies through
-  **rosload.exe at 0x200000** (and the loader's heap), so the code doing the copy is destroyed --
-  exception 0D with `EIP` inside rosload, captured in `screen.ppm`.  Bisected at 128 KiB: an image
-  ending at 0x200000 is entered, one ending at 0x220000 is not.  Until rosload's image is reserved
-  in the loader's memory map (or the image is placed elsewhere), no boot type that relocates to
-  0x100000 can carry more than 1 MiB.
+* **journey 10 -- 13 MiB (>12 120 064, the first size that walks `i_nid[2]`), green.** The reader was
+  never the problem here, and the way that was established is worth keeping: the **red** run's serial log
+  contained all 104 `F2FS: read 131072 bytes` lines, so the whole image had already been read before
+  anything failed.  What failed was the loader.  `MmAllocateMemoryAtAddress(13 MiB, 0x100000)` fails, the
+  fallback places the image at **0x245000**, and relocating it down to 0x100000 copied *through*
+  **rosload.exe at 0x200000** and through the loader's own heap, so the code doing the copy destroyed
+  itself -- exception 0D with `EIP` inside rosload, captured in `screen.ppm`, and bisected at 128 KiB (an
+  image ending at 0x200000 is entered, one ending at 0x220000 is not).  The fix moves the copy loop into a
+  page above `max(src,dst)+size` before relocating, so the loop can never be inside the range it writes; it
+  travels in the same PR as the reader, and this journey is the proof of it.  Also verified at 13.6 MiB and
+  24 MiB, i.e. well past the 12 MiB boundary that makes the point.
 
-Neither journey is a skip: with no `--boot-files` both report `PENDING` (77) with the reason, and
-with a f2fs-capable build journey 09 goes green and journey 10 goes red with the diagnostics above.
+Neither journey is a skip: with no `--boot-files` both report `PENDING` (77) with the reason.  With a build
+that carries the driver **and** the relocation fix, both go green -- re-verified 2026-10-27 by rebuilding
+`freeldr.sys`/`rosload.exe` from the PR branch and running the whole suite: **10 passed, 0 pending,
+0 failed**.  Trap 16 below is what a *stale* build does to that count, and it is not obvious enough to
+leave to memory.
 
 Building the volume has one non-obvious constraint, measured: **64 MiB is too small for a
 >11.56 MiB payload.** `mkfs.f2fs` reserves segments for overprovision and `sload.f2fs` then fails
@@ -296,20 +301,45 @@ failure or with `--keep`), `boot.fat`, `payload.img`, `freeldr.ini.used`, `qemu.
 15. **`pkill -f qemu` is not used anywhere.** The runbook records that a `-f` pattern matching the
     launcher's own command line kills the job; the harness kills by exact pid and, as a fallback,
     by the run-specific `file=<image>` string only.
+16. **A `--boot-files` build can be older than the driver, and nothing else can tell.** `e2e_freeldr_has_f2fs`
+    answers "does this loader contain the driver" — a build from two days earlier also contains `F2FS:`, so
+    it passes, and the journeys then judge code that is no longer in the tree.  Measured 2026-10-27: against
+    a **2026-10-25** loader, journeys **10 and 12 went red** (10 got as far as `calling BootLinuxKernel` and
+    died in the old relocation; 12 *mounted* the volume and booted the payload that is supposed to be
+    refused, because the build predates the feature-word check — `strings` confirms it contains **0**
+    occurrences of `unsupported feature`, where the current source has one).  Both passed on a rebuild from
+    the PR branch, so the run was a false failure, not a regression — but it read exactly like one.  The
+    harness now compares the loader's mtime against the **commit** that last touched `contrib/freeldr-f2fs`
+    (commit time survives a clone; a file mtime does not) and prints a warning, once per run and again in
+    the summary, that a red journey there may be old code.  The general form of the lesson: *a test fixture
+    that can be stale is a test fixture that will be stale*, and the harness has to say so rather than
+    report a colour.
 
 ## What is *not* verified by this harness
 
-* **Nothing about f2fs yet.** No Phase 2 journey is implemented; the f2fs reader
-  (`contrib/freeldr-f2fs/`) and the FreeLoader build that carries it do not exist as a bootable
-  artifact at the time of writing. Journeys 10–15 are declared pending with their blockers.
-* **The payload is synthetic.** It is a real 512-byte real-mode program, but it is not a kernel:
-  no `ntoskrnl.exe`, no `hal.dll`, no SYSTEM hive. "A real kernel reaches its first output" is
-  journey 10's job and needs one of the whole-file boot types.
+* **The payloads are synthetic.** Eight journeys exercise the f2fs reader (09, 10, 11, 12, 13, 14, 15, 17),
+  and what they establish is narrow and real: FreeLoader resolves a path on an f2fs volume, reads the whole
+  file through the real ARC/`DEVVTBL` path, and enters it with the bytes intact — journey 10 at 13 MiB,
+  which is past `i_addr`, past both direct node blocks and into the indirect level.  They do **not**
+  establish that a real kernel boots from f2fs: every payload is a real-mode probe that prints and
+  checksums itself (folded with its own load address, so two blocks trading places cannot pass), and none
+  of them is `ntoskrnl.exe`, so "a kernel reaches its first output" remains unproven.
+* **The volumes are made on the host, and never written.** Every fixture comes from `mkfs.f2fs` +
+  `sload.f2fs` — journey 15 additionally from our own installer, which is that journey's point — so no
+  journey reaches a volume that a Linux kernel has mounted and written, and, because the reader is read-only
+  by construction, none of them writes anything.  A *dirty* volume **is** covered (journey 14 clears
+  `CP_UMOUNT_FLAG` on both packs and recomputes their checksums, and the payload still boots), but a volume
+  dirtied **by the loader itself** is not, because the loader cannot dirty one.
 * **No real hardware.** Everything here is QEMU/SeaBIOS with KVM. The specific BIOS behaviour
   that shaped this harness (DL at VBR entry, `int 13h` LBA support) is SeaBIOS's, not a claim
   about a physical machine.
-* **The reference FreeLoader is a debug build.** Its TRACE output is what the soft markers read;
-  a release build will silently drop them (the hard markers do not depend on TRACE).
+* **Which loader build is under test decides what can be asserted at all.** The suite runs against both a
+  debug and a release FreeLoader, and the difference is a result rather than a detail: in release, `TRACE`,
+  `ERR`, `WARN` and their level bits are compiled out (`debug.h` is one `#if DBG` block spanning its own
+  lines), so a journey whose markers are TRACE lines cannot pass there however correct the driver is.  That
+  is why journeys 12 and 13 were converted to the screen channel.  Counts for both builds are in "The
+  release loader was silent" below; every count in this document is the last recorded run rather than a
+  promise, and the harness prints its own.
 * **gcc 14+ assembles `fat.S`/`fat32.S`/`dosmbr.S` without the ROS `native-obj2bin` step.**
   Byte-compatibility with what ROS's own build would produce is checked only where a reference
   exists: `dosmbr.bin` matches the reference MBR up to a redundant `ds:` prefix, and `fat32.bin`'s
@@ -423,14 +453,19 @@ holds only because its `ERR` marker lets QEMU stop before the box appears -- in 
 keypress.  That is the right behaviour for a user and a change to what the journey's name claims, so it is
 recorded rather than papered over.
 
-### Release-built loaders: measured, and the answer is worse than "unverified"
+### The release loader was silent, and that is why the mount line exists
+
+*Written in the past tense on purpose: this is the measurement that produced the `printf` mount line and the
+refusal message box, and its numbers are the oldest in this document.  Reading it as a description of today
+is exactly the mistake it exists to prevent.  Three different release measurements appear in this file; the
+one that stands is quoted at the end of this section.*
 
 A `CMAKE_BUILD_TYPE=Release` FreeLoader **does** build here.  The earlier failure
 (`sdk/include/ndk/rtltypes.h:1412`, `expected specifier-qualifier-list before '('`) was build state, not
 source: the exact command line re-run verbatim compiles cleanly, and resuming the build with `ninja` completes
 it.  A syntax error cannot depend on `-O2`, which is what gave it away.
 
-With a release binary in hand the marker question is answerable, and the answer is that **the loader is
+With a release binary in hand the marker question is answerable, and the answer was that **the loader is
 silent**:
 
 | | debug | release |
@@ -441,24 +476,36 @@ silent**:
 | `case-folded` | yes | yes |
 
 The reader's message *text* survives -- it is built by plain `snprintf` into `vol.diag`, not by a log
-macro -- but nothing prints it.  `debug.h` is one `#if DBG ... #else ... #endif` spanning lines 41-132, so
+macro -- but nothing printed it.  `debug.h` is one `#if DBG ... #else ... #endif` spanning lines 41-132, so
 `DbgPrint`, `ERR`, `WARN`, `TRACE` **and their level bits** are all compiled out.  The only channel outside
 that block is `printf`, which `freeldr.h` maps to `TuiPrintf` -- the screen.
 
-So in a release build a volume that f2fs **refuses** produces no output at all, on any channel.  That is the
+So in a release build a volume that f2fs **refused** produced no output at all, on any channel.  That is the
 contract's "must never break silently" violated in the strongest available way, and it is the real content
-of the mount-line question: not "add a friendly line", but "there is currently no way for this driver to tell
-a user anything in a release loader".
+of the mount-line question: not "add a friendly line", but "there is no way for this driver to tell a user
+anything in a release loader".
 
-What that does to the suite, measured: against the release build, journey **01 passes** (no f2fs involved) and
-the eight f2fs journeys report **pending**, because their prerequisite check greps `F2FS:` -- a TRACE string --
-and honestly concludes the driver is absent.  Journey **02 fails**, because the negative control's markers are
-TRACE lines too.  So the suite correctly refuses to pretend it tested f2fs there.
+What that did to the suite at the time, measured: journey **01 passed** (no f2fs involved) and the eight f2fs
+journeys reported **pending**, because their prerequisite check grepped `F2FS:` -- a TRACE string -- and
+honestly concluded the driver was absent.  Journey **02 failed**, because the negative control's markers were
+TRACE lines too.  The suite correctly refused to pretend it had tested f2fs there.
 
-The fix, when someone decides the channel: one `UiDrawStatusText` (or `printf`) at mount, and one on the
-refusal path, so a release loader can say *mounted* and -- far more important -- *refused, because of these
-feature bits*.  `linuxboot.c` already uses `UiDrawStatusText("Loading %s", ...)` for exactly this purpose, so
-there is a precedent rather than a new mechanism.  Asserting on it needs the harness to read the screen, which
-it can already capture (the screendump-on-failure path).
+**What was done about it.** Two changes, both in the glue and in the PR:
+
+* `printf("f2fs: mounted device %lu, root ino %lu\n", ...)` at mount (`glue/f2fs.c:470`).  `printf` is
+  `TuiPrintf`, so it lives outside the `#if DBG` block and works in release.
+* `UiMessageBox("%s", diag)` on the refusal path (`glue/f2fs.c:457`).  A refusal is the one message a user
+  cannot recover from without seeing it, and FreeLoader's own "Linux kernel not found" box stays legible
+  when nothing else does.
+
+The journeys' *prerequisite* had to change with it: grepping `F2FS:` was honest but answered the wrong
+question, so `e2e_freeldr_has_f2fs` now also accepts the mount line.
+
+Where that leaves the counts, quoted from "The screen is now an assertion channel" above: **debug 10 passed /
+0 pending / 0 failed**, **release 9 passed / 1 pending / 0 failed**, journey 02 pending in release on purpose
+(it asserts that the harness goes *red*, and making the negative control depend on the channel it is testing
+would be circular).  Release went from **1 passed** here to **9**, and the intermediate **7 passed / 3 failed**
+recorded in "What changed once the driver spoke on the screen" predates the screen-level oracle, which is what
+converted journeys 12 and 13.
 
 

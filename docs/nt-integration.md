@@ -600,10 +600,14 @@ choice and the recogniser is recorded here as a ReactOS refinement.
 
 Two consequences worth stating plainly. Our own driver must answer
 `IRP_MN_VERIFY_VOLUME` for re-identification — the mount identity lives in the VPB, for
-which the superblock uuid plus the live checkpoint version are the natural pair — and
-none of this is functional yet, because the IRP-based `BlockDevice` does not exist:
-`VolumeDevice` deliberately does not implement `BlockDevice`, so today the probe is
-architecturally the recogniser and compile-verified, but cannot read a volume.
+which the superblock uuid plus the live checkpoint version are the natural pair — and that part is still
+unrouted.
+
+The read path underneath it, however, is not: `IrpBlockDevice` (`io.rs:176`) implements `BlockDevice` over
+synchronous IRPs, which is what lets the probe read a volume — and it does.  `vm-evidence.md` records the
+mount succeeding and `dir D:\` listing it, so "cannot read a volume" has been wrong since `io.rs` landed.
+(`VolumeDevice`, `mount.rs:60`, still does not implement `BlockDevice`; that half of the sentence was about a
+type and remains true.  The conclusion drawn from it does not.)
 
 ## The IRP structures, measured rather than remembered
 
@@ -964,8 +968,12 @@ Services)` in the boot menu sets `/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200`): `sc
 "Error 182, The operating system cannot run %1", and `NtLoadDriver` only `STATUS_DRIVER_UNABLE_TO_LOAD`
 (0xC000026C).  Neither names the missing API; the log does.
 
-What is *not* proved yet: the driver registers but has not been given a volume, so `IRP_MN_MOUNT_VOLUME`
-has not run and no file has been read through it. That is the next step.
+What is *not* proved in this transcript: a **write**.  The mount and the reads are proved — `IopMountVolume`
+is delivered (the next section measures it), a volume is claimed, `dir D:\` lists it, and a file opens with
+the right inode (`vm-evidence.md`).  This paragraph used to say the driver had not been given a volume; that
+was true when it was written, stopped being true when the mount path landed, and then sat immediately above
+the section that contradicts it — the most expensive kind of stale sentence, because a reader believes
+whichever one they hit first.
 
 ### The mount path, on a real kernel: three bugs it found
 
