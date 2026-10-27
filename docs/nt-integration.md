@@ -1793,7 +1793,6 @@ entry major=3 irql=0      # READ -- arrives
 ```
 
 The read had never been issued because the create's completion had corrupted the request chain.  Fifteen
-ordinary completions are gone; **one** remains, in `mount_body`, because `IRP_MN_MOUNT_VOLUME` genuinely is
-the driver's to complete -- which is why the mount worked from the first round and nothing else did.
-
-`file_system_control`'s verify path and the security handlers lost theirs too; only the mount keeps one.
+ordinary completions were removed at the time, leaving **one**, in `mount_body` -- and that was the state
+until the deferred-completion contract was measured.  There is now one completion point for every major,
+`through_big_stack`, conditioned on the flag and on the handler saying pending, as described above.
