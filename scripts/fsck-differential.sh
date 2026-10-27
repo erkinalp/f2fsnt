@@ -76,7 +76,10 @@ elif cls == "checkpoint-body":
 # happily.  So it is not a corruption either of them treats as one, and a case where both agree is a case that
 # tests nothing.
 elif cls == "nat-block-address":
-    # A NAT entry pointing past the end of the volume.
+    # A NAT entry pointing past the end of the volume.  Entry 0 is the *first slot of the first NAT block*,
+    # which is nid 0 -- a reserved entry nothing reads, so both tools are right to call this clean and the case
+    # tests nothing yet.  Aiming it at a live nid needs the per-block slot arithmetic; recorded as an open item
+    # rather than left looking like coverage.
     poke(nat * blk, b"\xff\xff\xff\xf0")
 elif cls == "first-main-block":
     # The first main-area block, which holds the data summary for a freshly made volume.
