@@ -498,9 +498,31 @@ pub fn write(
             return Err(status::STATUS_INVALID_DEVICE_REQUEST);
         }
     }
-    // **One writer for the volume's lifetime.**  A writer opened per request reads the checkpoint and knows
-    // nothing of an earlier request's entries, so dropping it there would leave data in log blocks no
-    // checkpoint references -- unrecoverable, because an uncommitted write is not replayed on the next mount.
+    // **Write-through: a writer per request, never cached.**  Each write commits, so a cached writer saves
+    // nothing -- and it costs correctness.  Every other mutating path here (`create`, `set_end_of_file`,
+    // `remove`, `set_attributes`, `set_security`) opens its *own* writer, and a writer reads the checkpoint
+    // when it opens: with two live at once, whichever commits second publishes a checkpoint that omits the
+    // other's log entries.  Measured on ReactOS 2026-10-28, and it is the worst kind of bug because the
+    // corrupting commit *succeeds*: the file's bytes survived a clean shutdown and reboot, while the
+    // checkpoint dropped the inodes the create path had just made, and a second session took the root inode
+    // with it so the volume would not open.  `docs/vm-evidence.md` has the trace; the rule is one writer
+    // at a time, which a per-request writer gives for free.
+    if state.volume.write_mode == crate::context::WriteMode::WriteThrough {
+        let device = {
+            let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+            // SAFETY: the writer is dropped before this call returns, and the mount is the device's state.
+            unsafe { Mount::device_static(mount) }
+        };
+        let mut writer = open_writer(device).map_err(map_error)?;
+        let written = writer.write_at(ino, offset, buffer).map_err(map_error)?;
+        writer.commit().map_err(map_error)?;
+        return Ok(written);
+    }
+    // **Write-back: one writer for the mount's lifetime**, because here a request's entries are still
+    // uncommitted when the next request arrives, and a second writer would checkpoint a state that omits
+    // them -- `flush` commits this one, which is the NT contract.  That is also exactly why write-back
+    // cannot be selected yet: it is safe only while *every* mutating path shares this writer, and the
+    // create path still opens its own.  See `context::WriteMode`.
     if state.writer.is_none() {
         let device = {
             let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
@@ -509,15 +531,8 @@ pub fn write(
         };
         state.writer = Some(open_writer(device).map_err(map_error)?);
     }
-    let write_mode = state.volume.write_mode;
     let writer = state.writer.as_mut().expect("installed above");
-    let written = writer.write_at(ino, offset, buffer).map_err(map_error)?;
-    // Write-through publishes now so the next read sees it without the live view; write-back leaves it in the
-    // log and `flush` commits, which is the NT contract.
-    if write_mode == crate::context::WriteMode::WriteThrough {
-        writer.commit().map_err(map_error)?;
-    }
-    Ok(written)
+    writer.write_at(ino, offset, buffer).map_err(map_error)
 }
 
 /// Sets a file's end of file, extending it with zeros or shrinking it.
@@ -1368,6 +1383,38 @@ mod tests {
             "the inode must exist in the checkpoint after a flush, or the write was never committed"
         );
         read_back(&state, ino, b"after a flush", "flush");
+    }
+
+    /// A later write must not publish a checkpoint that predates another path's commit.
+    ///
+    /// Measured on ReactOS 2026-10-28: `perform::write` cached one writer on the state while every
+    /// other mutating path (`create`, `remove`, `set_end_of_file`, `set_attributes`, `set_security`)
+    /// opened its own.  A writer reads the checkpoint when it opens, so the cached one's next commit
+    /// published a state that omitted everything those other paths had done -- and it **succeeded**,
+    /// which is what made it silent.  The file's bytes stayed on disk in log blocks the checkpoint no
+    /// longer referenced, so the content survived while the inode did not; the volume audit failed, and
+    /// a second session took the root inode with it.
+    ///
+    /// This is the guest's own order with the driver stripped off: write, create, write again.
+    #[test]
+    fn a_later_write_does_not_publish_a_checkpoint_that_omits_an_earlier_create() {
+        let (mut state, ino) = rw_volume_with_file();
+        write(&mut state, ino, 0, b"A").expect("first write");
+
+        let (action, step) =
+            create::decide(FILE_OPEN_IF, 0, resolve(&state, "/later.txt").expect("resolve").0)
+                .expect("a decision");
+        create(&state, "/later.txt", action, step, 0).expect("create");
+
+        write(&mut state, ino, 1, b"B").expect("second write");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        assert!(
+            fresh.lookup_path("later.txt").is_ok(),
+            "the file created between the two writes must still be in the checkpoint; a cached \
+             writer commits a state that predates it"
+        );
     }
 
     /// A clean shutdown must commit too: it is what `IRP_MJ_CLEANUP` ends in, and a write acknowledged before

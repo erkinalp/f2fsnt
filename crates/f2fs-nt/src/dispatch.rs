@@ -396,6 +396,12 @@ match crate::perform::read(state, context.ino, offset, buffer) {
 /// Both are recorded in `docs/nt-integration.md` as the things a share-aware create would change; when
 /// either exists, this is the handler that would grow.
 ///
+/// A third reason is `WriteMode::WriteBack`: it keeps one writer for the mount's lifetime and commits at
+/// flush and shutdown, so a close would have to commit it here (`perform::cleanup` is that call).  It is
+/// not called because write-back is not selectable, and it is not selectable because it is only safe once
+/// every mutating path shares that one writer -- which the create path does not.  When both are true, this
+/// handler grows a commit.
+///
 /// # Safety
 /// Called by the I/O manager with a live `IRP`.
 unsafe extern "system" fn cleanup(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {

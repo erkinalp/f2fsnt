@@ -27,6 +27,14 @@ use crate::serve::VolumeFacts;
 /// * [`WriteBack`](WriteMode::WriteBack) leaves the write in the log and commits on flush and shutdown -- what
 ///   NT's `FlushFileBuffers` contract asks for.  Reads go through `Writer::view()`, which replays the writer's
 ///   uncommitted NAT entries, so they see it too.
+///
+/// **`WriteBack` is implemented and tested but not selectable, and one reason is a measured bug.**  It needs
+/// one writer for the mount's lifetime, and that is only safe when *every* mutating path shares it: a writer
+/// reads the checkpoint when it opens, so two live writers each publish a state that omits the other's log
+/// entries.  Every path but `perform::write` opens its own, and on ReactOS that cost a volume -- the file's
+/// bytes survived a reboot while the checkpoint dropped the inodes the create path had made.  Until the
+/// create path shares the writer, write-through (a writer per request, never cached) is the correct mode, and
+/// it is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WriteMode {
     /// Commit per write.
