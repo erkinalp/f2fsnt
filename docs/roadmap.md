@@ -238,14 +238,31 @@ makes F2FS appear as a formatable filesystem there.  On the Linux side it is a *
 plugin** (`PedFileSystemOps`: probe, create, check, label), which is a small C shim over the same
 `f2fs-core` entry points -- and it must present the same parameter set, for the same reason.
 
+**Status: not started, deliberately design-only for now.**  The NT half is the `fmifs` provider in
+`nt-shim/`; the libparted shim is a small piece of C that nothing here can test against a real parted or
+Disk Management, so writing it would produce code with no oracle.  Recorded as a plan rather than a
+promise.
+
 ## 4. Security and group policy
 
 The mapping exists and is oracle-tested: `acl.rs`/`ntsec.rs` round-trip **NT security descriptors and
 POSIX ACLs both ways**, which is the substance of "group policy" for a filesystem -- who may read,
-write and delete, and inheritance of that.  What is missing is the *driver* half:
-`IRP_MJ_QUERY_SECURITY`/`SET_SECURITY` using the kernel's `SeAccessCheck`, and only then can the volume
-advertise `FILE_PERSISTENT_ACLS`.  It is deliberately *not* advertised today, because the attribute is
-how an application discovers the capability.
+write and delete, and inheritance of that.
+
+**The driver half now exists too, and the flag is still not advertised.**  `IRP_MJ_QUERY_SECURITY` and
+`SET_SECURITY` call `SeCaptureSubjectContext` + `SeAccessCheck` with the mask the request names
+(`READ_CONTROL`, `WRITE_DAC`, `WRITE_OWNER`, `ACCESS_SYSTEM_SECURITY`), fail closed when the descriptor
+cannot be read, and pass a kernel-mode request through rather than short-circuiting it, because
+`SeAccessCheck` already grants kernel mode everything.  The descriptor that is checked is the descriptor
+that is reported, from the same function.
+
+`FILE_PERSISTENT_ACLS` is **not** claimed, and `majors.rs` asserts it is absent.  The attribute is how an
+application discovers the capability, and the capability it names is that a file system *preserves and
+enforces* security on files.  Enforcement here covers the two security majors only: `IRP_MJ_CREATE`,
+`READ`, `WRITE` and the query majors consult no descriptor, so a flag that says otherwise would be false
+for every open that is not itself a security request.  What would have to change first is the create
+path -- deriving a required mask from `Parameters.Create.SecurityContext` and asking the kernel for it --
+and that is a bigger change than adding the attribute.
 
 **Remote** splits, and the split is worth naming: remote *policy*, management and auditing are ours;
 remote *file access* is an RDBSS redirector, which is a different driver model and out of scope here.
@@ -314,6 +331,12 @@ it, which is the whole point of writing an FSD.  What is worth adding is a **pro
 (`IShellPropSheetExt`) showing what is F2FS-specific -- segment and checkpoint state, atime mode,
 feature flags -- and a `dumpe2fs`-style **viewer** built on `f2fs-core`, which is small because
 `f2fs-host` can already open an image read-only.
+
+**Status: not started; the viewer half already exists in a different shape.**  `f2fsnt info`, `ls`,
+`stat`, `cat` and `xattr` are the `dumpe2fs`-style viewer, with `corrupt`/`repair`/`check` beside them, so
+what is actually missing is the *shell* surface -- a property page, which needs a COM in-proc server and
+therefore a Windows host to test on.  Nothing here can verify an Explorer property page, which is why it
+stays a plan.
 
 ## What is not planned
 
