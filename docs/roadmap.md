@@ -235,10 +235,28 @@ A DLL **builds and runs**: a mingw `toy.dll` exporting `F2fsProbe()` was loaded 
 it checked `wine` in `PATH` and missed the Proton runtimes.
 
 So the wrapper is verifiable, and `nt-shim/` holds the crate -- in its own workspace, because the main one
-carries the driver's kernel link flags for this target and a user-mode DLL inherits every one of them.  It
-does not link yet: `undefined reference to atexit` out of `std`'s thread-local guard, with `libmsvcrt.a`
-providing that symbol, so it is a link-resolution problem rather than a missing one.  That is the next step, and
-it is a toolchain issue with a known shape rather than an open question of design.
+carries the driver's kernel link flags for this target and a user-mode DLL inherits every one of them.
+
+**It links now, and the reason it did not is the interesting part.**  The failure was
+`undefined reference to atexit` from `std`'s thread-local guard, and this section used to call it a
+link-resolution problem because `libmsvcrt.a` looked like it provided the symbol.  It does not, and the note
+was wrong in every part it named: `nm --defined-only libmsvcrt.a` has no `atexit` at all, `libstd` does
+reference `_atexit`, removing `--as-needed` changes nothing, and no library defines it -- it lives in a
+**startfile** (`dllcrt2.o`).  The startfile was missing because the link inherited `-nostdlib`, and it
+inherited that because **cargo reads `.cargo/config.toml` from the current directory and every ancestor**: a
+build started in `nt-shim/` also read the main workspace's file and took the *driver's* flags.  A separate
+workspace does not shield you, and cargo *joins* `target.<triple>.rustflags` across config files rather than
+letting the nearer one replace the further one.  The fix is `nt-shim/link-user-mode.sh`, a linker wrapper
+that drops exactly the seven driver flags and says so on stderr; the durable alternative -- moving the kernel
+flags into `crates/f2fs-nt/build.rs` as per-package `cargo::rustc-link-arg` -- is noted in that crate's README
+as the thing to do instead, and was left undone because it would also feed those flags to `cargo test` on the
+host unless every one is gated on the target OS.
+
+What that bought, measured under Wine 9.0: the DLL loads, its entry point is `DllMainCRTStartup`, it imports
+no `ntoskrnl`, and a host exe gets four *different* correct verdicts across five images -- clean 0,
+`root-inode-links` 2, `symlink-target` 1, `checkpoint-body` 2 (an error, not a count), random bytes 2 -- with
+the counts equal to the Linux CLI's on the same images.  It also exports `Format` and `Chkdsk` in the provider
+ABI; see the section below for what that does and does not mean.
 
 **`ChkdskEx`** was, until recently, described here as "the piece that does not exist at all: no repair
 path".  That is no longer true, and the correction matters because it inverted what is left:
