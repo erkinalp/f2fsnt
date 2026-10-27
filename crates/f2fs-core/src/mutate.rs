@@ -1544,6 +1544,19 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// [`Error::Unsupported`] for a directory, for growing an inline file past its inline capacity
     /// (conversion to block-backed storage is a separate step), and for a write past the inode's own
+    /// A read-only view of the volume **as this writer sees it**, including uncommitted work.
+    ///
+    /// The writer holds the node table it has been editing in memory; the point of this is to hand that table
+    /// to a reader, so a read can see writes that are still in the log.  [`crate::F2fs::mount`] cannot: it
+    /// loads the table from the checkpoint, and an uncommitted write is not replayed there.
+    ///
+    /// # Errors
+    /// Whatever re-reading the superblock and checkpoint reports -- the device is shared, not copied, so the
+    /// usual I/O failures are possible.
+    pub fn view(&self) -> crate::Result<crate::F2fs<'_>> {
+        crate::F2fs::mount_with_nat(self.dev, self.nat.clone())
+    }
+
     /// addresses (the direct-node path, likewise); plus I/O and corruption errors.
     pub fn write_at(&mut self, ino: u32, offset: u64, data: &[u8]) -> Result<usize> {
         let mut inode = self.read_inode(ino)?;

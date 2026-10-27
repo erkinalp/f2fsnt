@@ -281,6 +281,26 @@ impl<'d> F2fs<'d> {
         Ok(Self { dev, sb, ck, nat: Nat::new(journal) })
     }
 
+    /// Mounts the volume **over a NAT the caller already has**, instead of loading one.
+    ///
+    /// This is what lets a read see writes that have not been checkpointed.  A [`Writer`](crate::mutate::Writer)
+    /// keeps the node table it has been changing in memory; a fresh [`mount`](Self::mount) would load the
+    /// table from the checkpoint and know nothing of them, which is why an uncommitted write is invisible to
+    /// the next mount (measured, see `f2fs-nt`'s `an_uncommitted_write_is_NOT_replayed_by_the_next_mount`).
+    /// Handing the live table in is the whole difference between the two views.
+    ///
+    /// # Errors
+    /// As [`mount`](Self::mount): unsupported features, or a bad superblock or checkpoint.
+    pub fn mount_with_nat(dev: &'d dyn BlockDevice, nat: Nat) -> Result<Self> {
+        let sb = Superblock::read(dev)?;
+        let unsupported = sb.unsupported_features();
+        if unsupported != 0 {
+            return Err(Error::UnsupportedFeature { feature: unsupported });
+        }
+        let ck = Checkpoint::read(dev, &sb)?;
+        Ok(Self { dev, sb, ck, nat })
+    }
+
     /// The validated superblock.
     #[must_use]
     pub const fn superblock(&self) -> &Superblock {

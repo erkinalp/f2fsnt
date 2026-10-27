@@ -53,6 +53,7 @@ const CACHE_BLOCKS: usize = 8;
 /// the cache cannot tell.  A caller must therefore construct a fresh `Nat` (or call
 /// [`Nat::invalidate`]) whenever the checkpoint or its version bitmap changes.
 /// Mounting does this naturally; reusing one `Nat` across a write is the mistake.
+#[derive(Clone)]
 #[derive(Debug)]
 pub struct Nat {
     cache: RefCell<Vec<(u32, Vec<u8>)>>,
