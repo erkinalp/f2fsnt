@@ -2173,6 +2173,675 @@ volume came out clean -- and `=== done ===` was followed by a prompt, with the p
 shutdown list that named fourteen other processes and, in a control boot, named `cmd.exe` with the console
 open.  Four earlier rounds had recorded `VMPROBE4.EXE is still RUNNING` on the same binary.
 
+## 2026-10-28, the fifth round: the position advances, `dir` is safe, and the filter does not hold
+
+Six changes had landed and none of them had been on a guest, so this round is six checks: four answer
+**yes**, one answers **half**, and one could not be measured at all.  The half is the interesting one.
+`dir D:\` now lists the volume without killing the console and `dir D:\*.txt` -- the very next thing
+anyone types -- returns **every** entry, `big.txt` twice and `.` not at all.  The listing was made safe
+and its filter does not hold.
+
+The image is `f037976`, which is `d80f8aa` plus two commits that landed between the brief and the
+build and that both touch the same contract; the round therefore measures all three.  Nothing was
+changed in the repository, no git command that writes was run, and every artefact is indexed with a
+`sha256` in `/var/tmp/vm-work6/README.md`.
+
+### The image, and the three commits it contains
+
+`crates/` was clean at build time (`git status --porcelain -- crates/` empty) and the documented
+command printed what the check is for:
+
+```
+$ cd /home/erkinalp/f2fsnt && OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686
+built 1007035 bytes -> target/i686-pc-windows-gnu/release/f2fs.sys
+  machine=0x14c PE32+=False subsystem=1 entry=0x1060
+  ntoskrnl.exe imports: 17 -> DbgPrint ExAllocatePoolWithTag ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest IoCallDriver IoCompleteRequest IoCreateDevice IoFreeIrp
+    IoGetFileObjectGenericMapping IoRegisterFileSystem IoRegisterShutdownNotification
+    KeInitializeEvent KeSetEvent KeWaitForSingleObject SeAccessCheck SeCaptureSubjectContext
+    SeReleaseSubjectContext
+DRIVER IMAGE OK
+```
+
+`sha256 c0af76ea7bc51585e99c80ec6fb4b0faacee199242883e0f867d057c51d8d870`, **1,007,035 bytes**, commit
+**`f037976`**.  The image went to the guest by copying it off a data CD over
+`C:\ReactOS\system32\drivers\f2fs.sys`, and the console's own `dir` reports the same byte count, so
+the image that ran is the image that was built:
+
+```
+ Directory of C:\ReactOS\system32\drivers
+
+10/27/2026  04:34 PM             1,007,035 f2fs.sys
+    1 File(s)        1,007,035 bytes
+```
+
+It loaded and registered as before (`f2fs.sys: registered as a filesystem; majors=17 handlers=15`)
+and `sc start f2fs` answered `STATE : 4 RUNNING` in both boots.  `objdump` still finds exactly one
+`IoCompleteRequest` call (`1001ad57`, inside `dispatch17through_big_stack`), so the completion shape the last
+round confirmed is the shape this round measured, with `7c84db7`'s condition compiled in.
+
+**The tree moved inside the round, and this time it moved in the same direction.**  `d80f8aa` advanced
+the position on a transfer; `a162973` made `FilePositionInformation` report the live position; and
+`f037976` serves *setting* it, which is `SetFilePointer`'s class.  All three are in this image, and
+section (1) measures all three separately rather than treating the image as only `d80f8aa`.
+
+### The volume, and the control
+
+One fresh volume: `truncate -s 267386880`, `mkfs.f2fs -f -l VMVOL`, then a seed tree through
+`sload.f2fs -f seed -t /` -- `hello.txt` (17 bytes, the same file every round has used), `big.txt`
+(6400 bytes, `payload.py`'s payload), `seq.txt` (6050 bytes, `bytes((i*37+11) & 0xFF)` so a misplaced
+chunk cannot hide behind a periodic pattern), `notes.md` (10 bytes, deliberately **not** `.txt`) and
+`sub/{one,two}.txt`.  Placed at LBA 2048 of a 256 MB MBR disk (type 0x83).
+
+The pristine control, before any boot:
+
+```
+$ f2fsnt check fs.img
+checked 8 inodes, 20696 bytes, 14 live blocks in 119 segments
+no problems found
+
+$ fsck.f2fs -f fsck-pristine.img
+Info: Checked valid nat_bits in checkpoint
+Info: checkpoint state = 181 :  trimmed nat_bits unmount
+... every [FSCK] line [Ok..] ...
+Done: 0.014088 secs                                    # exit 0
+```
+
+`181` is the state `mkfs` + `sload` leaves behind, which is the comparison this round needs: the
+driver's mount is supposed to take it to `105` and drop the `nat_bits` claim.
+
+Two boots, one volume, both shut down with `system_powerdown` on the monitor:
+
+| boot | what it did | log |
+| --- | --- | --- |
+| 1 | `type D:\hello.txt`, `VP6` (chunked reads and a seek), `VP7` (`FindFirstFile` chain), `VP8` (23 directory queries), `dir D:\`, `dir D:\*.txt`, `VP9` | `serial-boot1.log` |
+| 2 | `VMPROBE4.EXE` (create-with-content, in-place overwrite, mkdir, create+delete), `type D:\big.txt`, `dir D:\` | `serial-boot2.log` |
+
+Neither log contains `*** Assertion failed`, `kdb:>` or `PANIC --` (`grep -ci` is 0 for all three in
+both).  This round did not provoke either of the two guest-killing defects recorded below:
+`GetFileAttributes` was not called anywhere, and the one risky command (`dir D:\`) was placed after
+everything it could take down.
+
+### (1) `type D:\hello.txt` prints the file once and returns -- works
+
+The command, typed at the prompt:
+
+```
+C:\Documents and Settings\Administrator>type D:\hello.txt
+F2FS-ON-NT hello
+C:\Documents and Settings\Administrator>
+```
+
+Once, and the prompt is back on the next line.  The driver's trace for that command is **one** read:
+
+```
+f2fs.sys: read length=512 offset=0
+```
+
+Against the previous round's 679 reads, every one at `offset=0`.  One read is where `F2FS-ON-NT hello`
+comes from: `CurrentByteOffset` advanced by the 17 bytes transferred, and `type` stopped there rather
+than asking again.  A caller that *does* ask again is section A's probe, and the trace below shows it
+arriving at `offset=17` and being told zero bytes -- so "stopped early" and "stopped at EOF" are both
+consistent with the position having moved, and only the probe separates them.
+
+The stronger probe is `VP6`, which reads a file in fixed-size chunks to the end and prints the
+**returned lengths** run-length encoded, the assembled bytes' sum, and the head and tail:
+
+```
+=== f2fs vp6 (sequential reads) ===
+A:seq.txt(100): reads=62 lens=100*60,50*1,0*1
+A:seq.txt(100): total=6050 sum=771147
+A:seq.txt(100): head=0b30557a9fc4e90e33587da2c7ec1136 tail=254a6f94b9de03284d7297bce1062b50
+B:big.txt(4096): reads=3 lens=4096*1,2304*1,0*1
+B:big.txt(4096): total=6400 sum=627105
+C:hello.txt(512): reads=2 lens=17*1,0*1
+C:hello.txt(512): total=17 sum=1256
+C:hello.txt(512): head=463246532d4f4e2d4e542068656c6c6f0a tail=463246532d4f4e2d4e542068656c6c6f0a
+D: SetFilePointer(BEGIN,1000) -> 1000 err=0
+D: read at 1000 n=50 sum=6083 (want 6083)
+D: head=93b8dd02274c7196bbe0052a4f7499be (want 93b8dd02274c7196bbe0052a4f7499be)
+D: SetFilePointer(CURRENT,0) -> 1050 err=0 (want 1050)
+D: SetFilePointer(BEGIN,0) -> 0 err=0
+D: read at 0 n=17 sum=1891 (want 1891)
+D: head=0b30557a9fc4e90e33587da2c7ec1136 (want 0b30557a9fc4e90e33587da2c7ec1136)
+=== done ===
+```
+
+Everything the check asks for is in that block, and every number is the host's own for the seed file:
+
+* **the position advances by the transferred count**: 60 reads of 100, then **one read of 50**, then
+  **one read of 0**.  62 reads, 6050 bytes, and the sum `771147` is the sum of the file's 6050 bytes;
+* the assembled content is the file *in order* -- head `0b30557a...` is byte 0 and tail
+  `254a6f94...` is bytes 6034..6049, both recomputed from the seed on the host;
+* `hello.txt` is 17 then 0; `big.txt` is 4096, 2304, 0 -- the last full read is short and the read past
+  the end returns zero, which is what "then EOF" means;
+* `big.txt`'s sum `627105` is the payload's sum, the same one every previous round measured for the
+  same 6400 bytes;
+* **the seek half of the contract works too** (`f037976`, in this image and untested before):
+  `SetFilePointer` to 1000 returns 1000, the 50 bytes read there sum to `6083` against an expected
+  `6083`, `FILE_CURRENT` then reports **1050** -- the position after a 50-byte read -- and seeking back
+  to 0 reads the first 17 bytes again.
+
+The read trace is the same story from the driver's side, one line per request:
+
+```
+f2fs.sys: read length=100 offset=0
+f2fs.sys: read length=100 offset=100
+...
+f2fs.sys: read length=100 offset=6000
+f2fs.sys: read length=100 offset=6050      <- the short read's follower: the end
+f2fs.sys: read length=4096 offset=0
+f2fs.sys: read length=4096 offset=4096
+f2fs.sys: read length=4096 offset=6400
+f2fs.sys: read length=512 offset=0
+f2fs.sys: read length=512 offset=17
+f2fs.sys: read length=50 offset=1000       <- after SetFilePointer(1000)
+f2fs.sys: read length=17 offset=0          <- after SetFilePointer(0)
+```
+
+and a second, independent confirmation on the guest's own `type`, this time of a file with data blocks
+rather than an inline one: `type D:\big.txt` (6400 bytes) arrives as thirteen reads at `offset=0, 512,
+1024 ... 6144`, prints the payload once and returns to the prompt.
+
+**What this proves.**  `d80f8aa` is right on the target: a synchronous handle's position moves by the
+bytes transferred, so `type` terminates, a chunked reader sees a short read and then EOF, and the
+content at each offset is the file's content at that offset.  `a162973` and `f037976` are right too:
+the query reports the live position and the set places it.
+
+**What it does not prove.**  Anything about position handling for **asynchronous** or paging I/O --
+`advance_position` deliberately does nothing for either, and every handle in this round was
+synchronous, so the two `return`s in that function are unexercised.  Nothing about more than one
+handle on the same file, or about a seek past the end followed by a read.
+
+### (2) `dir D:\` lists and does not assert; `dir D:\*.txt` does not filter
+
+The first half is the check that had to be run carefully, because until `16c8425` it killed the
+console.  It does not:
+
+```
+C:\Documents and Settings\Administrator>dir D:\
+
+ Directory of D:\
+
+10/27/2026  04:32 PM        <DIR>          .
+10/27/2026  04:32 PM        <DIR>          ..
+10/27/2026  04:32 PM             6,400 big.txt
+10/27/2026  04:32 PM                17 hello.txt
+10/27/2026  04:32 PM                10 notes.md
+10/27/2026  04:32 PM             6,050 seq.txt
+10/27/2026  04:32 PM        <DIR>          sub
+               4 File(s)         12,477 bytes
+               3 Dir(s)     239,075,320 bytes free
+```
+
+The names, their sizes, the directory entries, and the prompt afterwards.  It also ran a second time,
+after the write session of boot 2 (`big.txt` 6,400, `vmprobe.txt` 6,400, `vmprobe-dir`), so this is
+not one lucky ordering.  The free-space line is worth a sentence of its own: `239,075,320` bytes is
+the volume's real free space, where the third round read `~1.4e19` from a query the driver refused and
+the fourth served as class 7 (`90b3f76`) without a guest to prove it.
+
+The driver's side of `dir D:\` is eight queries -- seven records and one empty one that ends the
+enumeration:
+
+```
+cursor from=0 bytes=96  next=1 single=true      # "."
+cursor from=1 bytes=104 next=2 single=true      # ".."
+cursor from=2 bytes=112 next=3 single=true      # "big.txt"
+cursor from=3 bytes=112 next=4 single=true      # "hello.txt"
+cursor from=4 bytes=112 next=5 single=true      # "notes.md"
+cursor from=5 bytes=112 next=6 single=true      # "seq.txt"
+cursor from=6 bytes=104 next=7 single=true      # "sub"
+cursor from=7 bytes=0   next=7 single=true      # no more files
+```
+
+**The legacy codes are translated, measured directly.**  `VP8` asked with them rather than hoping a
+`dir` would supply one, and each form ReactOS's `find.c` rewrites a pattern into behaves:
+
+```
+q[2] D:\ "*.txt"  single=0 st=00000000 info=112 <big.txt nx=0> recs=1
+q[4] D:\ "<"      single=0 st=00000000 info=96  <.       nx=0> recs=1
+q[5] D:\ "<.txt"  single=0 st=00000000 info=112 <big.txt nx=0> recs=1
+q[6] D:\ ">"      single=0 st=00000000 info=96  <.       nx=0> recs=1
+q[7] D:\ ""txt"   single=0 st=80000006 info=0   recs=0
+```
+
+`<` is `*` and `>` is `?`, `<.txt` is `*.txt` and finds `big.txt` where the third round found nothing,
+and `"txt` (the dot code followed by `txt`) is `STATUS_NO_SUCH_FILE` with no records, which is the
+right answer because nothing here is named `.txt`.  That is the whole translation, measured rather
+than inferred from a listing.
+
+**The second half fails.**  `dir D:\*.txt` should return three names and returns seven: the three
+matches, `big.txt` a second time, `..`, and the two entries that do not match at all (`notes.md` and
+`sub`).  `.` is missing entirely:
+
+```
+C:\Documents and Settings\Administrator>dir D:\*.txt
+
+ Directory of D:\
+
+10/27/2026  04:32 PM             6,400 big.txt
+10/27/2026  04:32 PM        <DIR>          ..
+10/27/2026  04:32 PM             6,400 big.txt
+10/27/2026  04:32 PM                17 hello.txt
+10/27/2026  04:32 PM                10 notes.md
+10/27/2026  04:32 PM             6,050 seq.txt
+10/27/2026  04:32 PM        <DIR>          sub
+               5 File(s)         18,877 bytes
+               2 Dir(s)     239,075,320 bytes free
+```
+
+`notes.md` is not a `.txt` file, `sub` is not a file at all, and `18,877` is `12,477 + 6,400` -- the
+whole directory plus a second copy of `big.txt`.  `FindFirstFileA("D:\*.txt")` walks the same seven
+records (`VP7` below), so this is the driver and not `dir`.
+
+The trace says what happened in one line and then in the line after it:
+
+```
+f2fs.sys: rd: entries=7
+f2fs.sys: cursor from=0 bytes=112 next=1 single=true     # big.txt: the first match
+f2fs.sys: cursor from=1 bytes=104 next=2 single=true     # ..:  index 1 of the *unfiltered* list
+f2fs.sys: cursor from=2 bytes=112 next=3 single=true     # big.txt again
+f2fs.sys: cursor from=3 bytes=112 next=4 single=true     # hello.txt
+f2fs.sys: cursor from=4 bytes=112 next=5 single=true     # notes.md
+f2fs.sys: cursor from=5 bytes=112 next=6 single=true     # seq.txt
+f2fs.sys: cursor from=6 bytes=104 next=7 single=true     # sub
+```
+
+Two defects, both in `perform::read_directory` and both visible in that quote:
+
+* **the cursor is advanced by records written while it is compared against entries iterated.**  `from`
+  is measured against `seen`, which counts *every* entry the walk passes, but the returned
+  `next_cursor` is `from + placed.records` -- the number of records *emitted*.  When the filter skips
+  entries the two differ by the number skipped: `big.txt` is entry 2, two entries were skipped, so the
+  call returned it and reported `next=1`.  The next call therefore resumed at entry 1, `..` -- before
+  the record it had just returned;
+* **the filter is dropped as soon as the cursor moves.**  `75eaccc`'s rule -- "the pattern is the
+  *initial* filter, so it applies only when the enumeration starts" -- is right about the *continuation
+  name* being a resume marker and wrong as written, because the cursor it resumes from is an index into
+  the **unfiltered** list.  From `cursor from=1` on there is no pattern, so every remaining entry is
+  delivered.
+
+Both halves are consequences of the same missing idea: the handle has to remember the *initial
+pattern* for the life of the enumeration, and the cursor has to be an index into the list the pattern
+was applied to.  Neither is a guess -- the numbers above are the two off-by-two.
+
+**What this proves.**  `16c8425`'s two changes are both right and both necessary on the target: the
+single-entry reply is what stops ReactOS's `assert(DirInfo.FullDirInfo->NextEntryOffset == 0)` (the
+trace shows `single=true` and one record per call), and the legacy-code translation works, because
+and it translates the codes ReactOS sends, measured four ways rather than argued from one listing.
+`dir` is now safe to run, which it was not -- and `dir D:\` lists seven records where the third round
+listed none.
+
+**What it does not prove.**  That a *filtered* enumeration works -- it does not, above.  Nothing about
+a pattern whose matches are not the first two entries of the directory (the arithmetic is off by the
+number of skipped entries, so a match further down is off by more), and nothing about `restart=TRUE`
+on an existing handle.
+
+### (3) a `FindFirstFile`/`FindNextFile` loop walks every entry -- works
+
+`75eaccc` is about the continuation's `FileName` being the *last entry's name* rather than a pattern.
+The decisive measurement is a loop that runs to `ERROR_NO_MORE_FILES`:
+
+```
+=== f2fs vp7 (FindFirst/FindNext) ===
+  [0] .            a=00000010 sz=4096
+  [1] ..           a=00000010 sz=4096
+  [2] big.txt      a=00000020 sz=6400
+  [3] hello.txt    a=00000020 sz=17
+  [4] notes.md     a=00000020 sz=10
+  [5] seq.txt      a=00000020 sz=6050
+  [6] sub          a=00000010 sz=4096
+D:\*: n=7 last_err=18 (18=ERROR_NO_MORE_FILES)
+...
+D:\*.txt: n=7 last_err=18 (18=ERROR_NO_MORE_FILES)
+...
+D:\sub\*: n=4 last_err=18 (18=ERROR_NO_MORE_FILES)
+=== done ===
+```
+
+Seven names in order for `D:\*`, four for `D:\sub\*`, and the loop ends where it should rather than at
+the first entry -- which is what the rule is for.  The driver's side is eight queries for seven records
+(seven `single=true` replies with `bytes=96, 104, 112, 112, 112, 112, 104` and their `next=` rising
+1..7, then one `bytes=0 next=7`), and `D:\sub\*` is five queries for four records.  So the
+continuation *is* recognised as a continuation: the handle's cursor is what advances it, the marker
+name is not used as a filter, and the enumeration reaches the end.
+
+The `D:\*.txt` line in that transcript is the same defect as section (2) seen from `kernel32`: seven
+records where three should be returned, `..` and `big.txt` in it, and `notes.md` and `sub` too.
+
+**What this proves.**  `75eaccc`'s core rule is right: a continuation carrying the last entry's name
+walks the rest of the directory instead of stopping at the first entry.  Before it, an enumeration
+would have ended after one name once `ReturnSingleEntry` was honoured.
+
+**What it does not prove.**  That the enumeration is *filtered* -- the filter is gone from the second
+record on, as above.  Nothing about a caller that passes `RestartScan=FALSE` on a *new* handle, or
+about two enumerations open on the same directory at once.
+
+### (4) an odd directory query: could not be measured
+
+This one asked for the opposite of the rest: provoke the call that used to kill the guest, and watch
+it be an error instead.  **It was not provoked, so this check is not measured -- only bounded.**
+
+Boot 1 issued **66** directory queries that reached the handler (23 from `VP8` with fresh handles on
+`D:\` and `D:\sub`, six from `VP9`, and the rest from `FindFirstFile`/`dir`).  Every one of them
+printed the pattern branch it chose, and none of them panicked:
+
+| pattern branch | queries | of which first call (`cursor from=0`) |
+| --- | --- | --- |
+| `pattern: indirect` | 34 | 34 |
+| `pattern: embedded` | 32 | **0** |
+
+```
+assertions: 0   kdb: 0   panic: 0        # both logs, whole round
+```
+
+The call that panicked in the third round took the **embedded** branch with a plausible `Length` and a
+junk `Buffer`.  The fix's `plausible()` now includes the pointer, so an embedded read is only chosen
+when its `Buffer` really is non-null and two-byte aligned -- and here it was chosen 32 times, every one
+of them on a *continuation*, where the pattern is ignored (section 2) and the read therefore harms
+nothing. **No first call ever chose it**, so the call that used to panic was not reproduced.
+
+The deterministic route failed too, and for a reason worth recording.  `VP8`'s last query passed a
+`UNICODE_STRING` whose `Buffer` was deliberately one byte off a two-byte boundary
+(`Length=4 MaximumLength=6 Buffer=0022fef9 (mod 2 = 1)`) and expected
+`STATUS_OBJECT_NAME_INVALID` from the new guard.  It got a correct one-record reply instead:
+
+```
+odd: Length=4 MaximumLength=6 Buffer=0022fef9 (mod 2 = 1)
+q[22] D:\ "h*" single=0 st=00000000 info=112 <hello.txt nx=0> recs=1
+```
+
+The pattern's *text* survived -- `h*` matched `hello.txt` -- so ReactOS copied the string's contents
+somewhere aligned before the driver saw it and the unaligned pointer never reached `units_checked`.
+Neither the address-dependent misread nor this deterministic one can therefore be reached from a
+user-mode caller on this build.
+
+**What this proves.**  That no directory query in this round killed the guest, over 66 of them,
+including 32 that took the branch the panic came from.  That is a bound, not the check.
+
+**What it does not prove -- and this is a residual risk, not a formality.**  `plausible()` establishes
+that the misread `Buffer` is non-null and aligned; it does not establish that it is *mapped*.  All 32
+embedded reads here landed on memory that was readable -- none faulted -- and an aligned-but-unmapped
+junk pointer would still fault in kernel mode, which is a bugcheck.  A `ProbeForRead` or an SEH frame is the complete answer, the same
+one `STATUS.md` already records as owed for `SET_SECURITY`.  `dir D:\sub` was the call that panicked in
+the third round and it is in this round's 66 (`q[8]`..`q[19]`, twelve calls, one record each).
+
+### (5) the completion change holds, with its new condition -- works
+
+The last round confirmed the *unconditional* form.  This image has `7c84db7`'s condition (skip
+completion when the caller set `IRP_DEFER_IO_COMPLETION`) and the same two signals were watched: does
+the driver still work, and does the probe that used to hang exit.
+
+It works: no bugcheck, no assertion, no KDB entry in either boot, every operation of the write session
+in boot 2 behaving, and 87 read IRPs completing across the two boots (70 in boot 1, 17 in boot 2)
+alongside three writes and four flushes.  The probe exits, twice, from two different
+programs -- `=== done ===` is followed by the prompt in `VP9` (boot 1) and in `VMPROBE4` (boot 2):
+
+```
+=== done ===
+C:\Documents and Settings\Administrator>
+```
+
+and the shutdown report of each boot names fifteen processes and **none of them is a probe**, while
+naming the console:
+
+```
+(ntoskrnl/po/poshtdwn.c:247)     kbswitch.exe is still RUNNING (000002C8)
+(ntoskrnl/po/poshtdwn.c:247)         cmd.exe is still RUNNING (000002E4)
+f2fs.sys: clean shutdown; volume marked clean
+(drivers/bus/acpi/osl.c:937) Entering sleep state S5.
+```
+
+`cmd.exe` is the control that the list is live and not filtered, and `grep -ci "VMPROBE4.EXE is still"`
+is `0` in both logs -- against four earlier rounds that recorded `VMPROBE4.EXE is still RUNNING` in
+exactly this place.
+
+The write session that used to be the stickiest case -- a create with content, an in-place overwrite,
+a directory create, a create and a delete -- ran to the end:
+
+```
+[R1] hello.txt (inline): n=17 sum=1256
+[R2] big.txt (data blocks): n=6400 sum=627105
+[A] CreateFile CREATE_ALWAYS: handle=0000078c
+[A2] WriteFile: ok 6400 bytes
+[A3] FlushFileBuffers: ok
+[B] CreateFile GENERIC_WRITE big.txt: handle=00000788
+[B2] WriteFile: ok 24 bytes
+[B3] FlushFileBuffers: ok
+[C] CreateDirectory: ok
+[D2] DeleteFile: ok
+[R3] read back vmprobe.txt: n=6400 sum=627105
+[R4] read back big.txt: n=6400 sum=626366
+=== done ===
+```
+
+`626366` is the host's own sum for the payload with its first 24 bytes replaced by
+`OVERWRITE-OK-2026-10-28\n`, so the in-place overwrite is not only accepted but visible in the
+read-back.  The driver's trace is the whole sequence, and the delete reaches it for the third round
+running: `/vmprobe-tmp.txt` is created, written, queried (`IRP_MJ_QUERY_INFORMATION`, where
+`FileAttributeTagInformation`'s class 35 arrives and which `DeleteFile` needs), disposed with a
+`SET_INFORMATION` (major 6) and closed.
+
+**What this proves.**  `7c84db7` did not cost the driver anything measurable on ReactOS: the reads,
+writes, flush, mkdir, create, delete and read-backs all behave, and the process that four rounds could
+not make exit does exit, with the shutdown report agreeing.
+
+**What it does not prove.**  *Which branch any individual request took* -- the driver does not trace
+`should_complete`, and every handler here returns a status rather than `STATUS_PENDING`, so this round
+cannot separate "we completed it" from "ReactOS completed it for us".  That a completion never happens
+twice: no bugcheck appeared over those 87 reads, but nothing here inspects the I/O manager's reference
+count, so double completion is unevidenced rather than excluded.  And nothing about
+asynchronous I/O, which no probe in this project has been able to discriminate yet.
+
+### (6) the volume comes out clean -- works
+
+After the read-only boot and again after the write session, the partition was extracted with the
+documented `dd` and checked on the host.  `f2fsnt check` first:
+
+```
+$ f2fsnt check vol-after-read.img
+checked 8 inodes, 20696 bytes, 14 live blocks in 119 segments
+no problems found
+
+$ f2fsnt check vol-after-write.img
+checked 10 inodes, 31192 bytes, 19 live blocks in 119 segments
+no problems found
+```
+
+then `fsck.f2fs -f` on a copy of the post-session partition, with the pristine control above:
+
+```
+$ fsck.f2fs -f fsck-after-write.img
+Info: CKPT version = 46b1b88c
+Info: checkpoint state = 105 :  trimmed compacted_summary unmount
+
+[FSCK] Max image size: 20 MB, Free space: 234 MB
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+[FSCK] SIT valid block bitmap checking                [Ok..]
+[FSCK] Hard link checking for regular file            [Ok..] [0x0]
+[FSCK] valid_block_count matching with CP             [Ok..] [0x13]
+[FSCK] valid_node_count matching with CP (de lookup)  [Ok..] [0xa]
+[FSCK] valid_node_count matching with CP (nat lookup) [Ok..] [0xa]
+[FSCK] valid_inode_count matched with CP              [Ok..] [0xa]
+[FSCK] free segment_count matched with CP             [Ok..] [0x70]
+[FSCK] next block offset is free                      [Ok..]
+[FSCK] fixing SIT types
+[FSCK] other corrupted bugs                           [Ok..]
+Done: 0.014086 secs                                    # exit 0
+```
+
+Every line is `[Ok..]`, the state is **105**, there is **no `nat_bits` line**, there is no `[ASSERT]`
+of any kind and no `has wrong ext`; the checkpoint version moved `46b1b881` -> `46b1b88c`, so the
+volume checked is the one the session produced.  The read-only boot produced the same shape --
+`state = 105`, all `[Ok..]`, no assertion -- which is the mount's `nat_bits` change and nothing else.
+
+The bytes are on the medium as the guest reported them, read out of the extracted partition on the
+host: `/vmprobe.txt` is the payload byte for byte (`475121a5...`), `/big.txt` is the payload with its
+first 24 bytes replaced (`0d1dcf45...`, sum `626366`), and `/hello.txt` and `/seq.txt` are still
+`335f880f...` and `cb8d4971...` -- the files the writes were *not* aimed at are untouched.
+
+**What this proves.**  A session with create-with-content, an in-place overwrite and a delete leaves a
+volume both checkers accept, with `state 105`, no `nat_bits` claim, every `[FSCK]` line `[Ok..]`, and
+the written bytes exactly where the host expects them.  Nothing regressed in the write path.
+
+**What it does not prove.**  A second write session on the same volume (the round had one, deliberately:
+the previous round's worst case was the *second* session, and re-running it would have cost a boot
+without answering any of the six checks); nothing about `WriteMode::WriteBack`, which still does not
+exist in a selectable form; and nothing about a write larger than 6400 bytes.
+
+### The `ReturnSingleEntry` byte is not the caller's flag
+
+An observation that fell out of section (4)'s census and that matters more than the census itself.
+
+Every one of the 66 directory queries printed `single=true`, including the six `VP9` issued with
+`ReturnSingleEntry = 0`:
+
+```
+cls=3 len=150   single=1 -> st=00000000 info=96  recs=1
+cls=3 len=150   single=0 -> st=00000000 info=96  recs=1
+cls=3 len=65536 single=0 -> st=00000000 info=96  recs=1
+cls=3 len=65536 single=1 -> st=00000000 info=96  recs=1
+cls=3 len=65536 single=0 -> st=00000000 info=112 recs=1     # "*.txt": big.txt
+cls=3 len=65536 single=0 -> st=00000000 info=96  recs=1     # D:\sub
+cls=1 len=65536 single=0 -> st=c0000003 info=0   recs=0     # class 1: STATUS_INVALID_INFO_CLASS
+```
+
+`single=` is printed from the same variable the decision uses, so that column is the read itself, not
+an interpretation.  The reason it never varies is in the `params` line beside it: `QD_SINGLE` is 20 on
+i386 -- `Parameters` starts at 4 and `ReturnSingleEntry` follows `Length`, `FileName`,
+`FileInformationClass` and `FileIndex` -- and the dword at 20 is an **address**, the same one for
+every request in a boot:
+
+```
+boot 1: 66/66  @20=0xb18dec88        # and the round-3 log: @20=0xb18e4c88
+boot 2: 10/10  @20=0xb18e4858
+```
+
+The same value appears for a `FindFirstFile` that sets the flag and for a probe call that clears it,
+so it is not tracking the argument; its low byte (0x88, 0x58) is what makes `single` true.  On this
+guest ReactOS evidently does not put a `BOOLEAN` there -- either its `Parameters.QueryDirectory`
+carries something else at that offset or nothing at all, and the header the offsets were measured
+against is mingw's WDK, not ReactOS's headers.
+
+Three consequences, in order of how much they matter:
+
+1. **Every directory query returns exactly one record.**  Not a wrong listing, and not illegal --
+   a short page is a legal page, and `status_of` answers `STATUS_SUCCESS` whenever one record was
+   placed, so a caller that wanted the whole listing simply loops.  `dir` and `FindFirstFile` want one
+   record and get one, which is why everything in sections (2) and (3) works.
+2. **The cursor arithmetic is therefore exercised one record at a time**, which is why section (2)'s
+   off-by-two is small on this volume and would be larger on a directory whose matches sit further
+   down.
+3. **It is luck that it is nonzero.**  The value is unrelated memory that happened to be readable and
+   nonzero in all three boots where it was recorded.  If a boot left `0x00` at that byte, the driver
+   would go back to returning whole pages to a caller that asked for one, and ReactOS's
+   `NextEntryOffset == 0` assertion -- and the console that died with it for three rounds -- would come
+   back.  `dir` working today is not the same as `ReturnSingleEntry` being served.
+
+The fix is a measurement, not a guess: compare ReactOS 0.4.16's own `Parameters.QueryDirectory` (or
+its `NtQueryDirectoryFile`) against `tools/nt-offsets`, or read the flags where ReactOS actually
+stores them.  Until one of those is done, the honest description of the current state is "the driver
+returns one record per query, for a reason it does not know".
+
+### What this round proves
+
+* **`d80f8aa` works on the target.**  `type D:\hello.txt` prints the file once and returns with one
+  read at `offset=0` instead of 679; a 100-byte read loop over a 6050-byte file returns
+  60 x 100 + 50 + 0 and its bytes sum to the seed's sum, with the head and tail at the right offsets;
+  `type D:\big.txt` (6400 bytes) is thirteen reads ending at `offset=6144` and the prompt.  `a162973`
+  and `f037976` work as well: `FILE_CURRENT` reports 1050 after a 50-byte read at 1000, and seeking
+  back to 0 reads the first 17 bytes again.
+* **`16c8425` makes `dir` safe.**  `dir D:\` lists all seven rows (the five real entries plus `.` and
+  `..`) with the right sizes and returns to the prompt -- twice, before and after a write session -- where the same command killed the console in
+  the previous round, and the trace shows the protocol it now keeps (`single=true`, one record,
+  `bytes=96/104/112`).  The legacy-code translation works too, measured with the codes themselves:
+  `<` -> 1 record (`.`), `<.txt` -> `big.txt`, `>` -> 1 record, `"txt` -> `STATUS_NO_SUCH_FILE`.
+* **`75eaccc` fixes the continuation.**  `FindFirstFile`/`FindNextFile` walks all seven entries of
+  `D:\*` and all four of `D:\sub\*` and stops at `ERROR_NO_MORE_FILES` (18), and the driver's trace
+  shows the cursor advancing 0..7 with a final empty call, so the resume marker is not being used as
+  a filter.
+* **`7c84db7` did not cost the driver anything measurable.**  No bugcheck and no assertion in two
+  boots, the write session behaves end to end, `=== done ===` is followed by a prompt in two different
+  programs, and each shutdown report names fifteen processes -- including `cmd.exe` -- and no probe.
+* **The volume is clean.**  `f2fsnt check` reports no problems after a read-only boot and after a write
+  session; `fsck.f2fs -f` exits 0 with `checkpoint state = 105`, no `nat_bits` line, every `[FSCK]`
+  line `[Ok..]` and no `[ASSERT]`, and the written bytes are in the extracted partition exactly as the
+  host regenerates them.
+* **`dir D:\*.txt` does not filter.**  It returns seven records -- the first match, then the rest of
+  the directory from entry 1, `big.txt` and `..` twice, `notes.md` and `sub` included -- and the
+  trace names both causes in two lines: the cursor advances by records written while it is compared
+  against entries iterated, and the filter is dropped once the cursor moves.
+* **The `ReturnSingleEntry` byte is not the caller's argument.**  All 66 queries report
+  `single=true`; the dword at offset 20 is a per-boot address (`0xb18dec88`, `0xb18e4858`) and is the
+  same for a caller that sets the flag and one that clears it.
+
+### What it does not prove
+
+* **That the third round's panic is fixed** -- only that it was not provoked: 66 queries, 32 of them
+  on the branch that panicked, none killed the guest, and the deterministic route through an unaligned
+  caller `Buffer` is normalised away by ReactOS before the driver sees it;
+* that an aligned-but-unmapped misread `Buffer` cannot fault: `plausible()` checks nullness and
+  alignment, not validity, and no probe or SEH frame protects the read;
+* **that a filtered enumeration works**, in either direction -- `dir D:\*.txt` and
+  `FindFirstFileA("D:\*.txt")` both return everything plus a duplicate;
+* which branch of `should_complete` any request took, or that no request was completed twice;
+* anything about asynchronous or paging I/O, about two handles on one file, about a second write
+  session on the same volume, or about `WriteMode::WriteBack`;
+* anything about the security handlers, `SET_SECURITY` included, which remain untested on the target.
+
+### Where the next person should start
+
+**The filter, in one place.**  `perform::read_directory` needs the pattern for the life of the
+enumeration and a cursor measured in the same sequence: either the cursor becomes an index into the
+filtered list (compute `next_cursor` from the position of the last emitted entry in `names`, not from
+`from + placed.records`), or the handle remembers the initial pattern in its `FsContext` and the
+continuation applies it.  Both are small; the first is smaller and makes the second unnecessary --
+`75eaccc`'s rule is about not treating the *continuation name* as a pattern, and it stays true either
+way.  The measurement that will say it worked is the one that failed here: `dir D:\*.txt` returns
+three names, `FindFirstFileA("D:\*.txt")` walks three, and `dir D:\` still lists seven.
+
+**Then the flag.**  Find out where ReactOS 0.4.16 stores `ReturnSingleEntry`, and read it there.
+`tools/nt-offsets` measured against mingw's WDK and the number is right for that header; ReactOS's own
+headers, or `NtQueryDirectoryFile`, are the authority for the guest.  Until this is answered `dir`
+works for a reason, and the reason is a byte of unrelated memory that happens to be nonzero.
+
+**Then the guard.**  The `as_units`/`units_checked` refusal is real and has unit tests, but it is
+unreachable from a user-mode caller on this build and it does not check that the memory is mapped.
+A probe or an SEH frame around the pattern read is the same work `STATUS.md` records for
+`SET_SECURITY`, and it is the difference between "refuses what it can see" and "cannot fault".
+
+### Artifacts
+
+All under `/var/tmp/vm-work6/`, this round's own directory; `/var/tmp/vm-work3/`, `vm-work4/` and
+`vm-work5/` were read and not written, and that directory's `README.md` indexes everything with a
+`sha256`.  `disk6.img` is the 256 MB MBR disk, and each `vol-*.img` is its partition extracted with
+`dd bs=512 skip=2048 count=522240` (`conv=sparse`, which changes only the host representation -- the
+filesystem is at 100 %).
+
+* the image: `F2FS.SYS` (`c0af76ea7bc51585e99c80ec6fb4b0faacee199242883e0f867d057c51d8d870`,
+  `f037976`), with `build-driver.log`, `build-commit.txt`, `objdump-image.txt` (the one call site);
+* the volume states: `fs.img` (`ae79fa42...`, pristine), `vol-after-read.img`
+  (`3a9333bb...`, after boot 1) and `vol-after-write.img` (`ba44d6dd...`, after boot 2), plus
+  `disk6.img` (`37b84b01...`) as it stood at the end;
+* what the host read out of it: `cat-vmprobe.txt` (`475121a5...`), `cat-big.txt` (`0d1dcf45...`),
+  `cat-hello.txt` (`335f880f...`), `cat-seq.txt` (`cb8d4971...`);
+* every verdict: `host-check-pristine.txt`, `host-check-after-read.txt`, `host-check-after-write.txt`,
+  `host-ls-*.txt`, `fsck-pristine.txt`, `fsck-after-read.txt`, `fsck-after-write.txt`;
+* the guest traces, one per boot: `serial-boot1.log` (`0b059c48...`), `serial-boot2.log`
+  (`f31fafcf...`);
+* the probes, all scratch and none of it repo code: `VMPROBE4.EXE` (`42bacca9...`, the previous
+  rounds' write probe, unchanged), `VP6.EXE`/`vp6.c` (sequential reads and a seek), `VP7.EXE`/`vp7.c`
+  (the `FindFirstFile` chain), `VP8.EXE`/`vp8.c` (23 queries and the odd-`Buffer` query),
+  `VP9.EXE`/`vp9.c` (the `ReturnSingleEntry` census), `drive6.py` (`3cbd6a6c...`, the monitor driver,
+  keyboard only), `seed/` and `fs.img`'s construction in the section above;
+* the data CD: `drv.iso` (`0480862a...`, image + three probes), `drv2.iso` (`e88f2027...`, + `VP9`);
+* the screenshots quoted: `boot1-copy.png` (the guest's 1,007,035), `boot1-scstart.png`,
+  `boot1-type.png`, `boot1-vp6.png`, `boot1-vp7.png`, `boot1-vp8.png`, `boot1-dir.png`,
+  `boot1-dirtxt.png`, `boot1-vp9.png`/`boot1-vp9b.png`, `boot2-scstart.png`, `boot2-write.png`,
+  `boot2-type.png`, `boot2-dir.png`, and the enlarged crops the quotes were read from
+  (`crop-vp7.png`, `crop-dirtxt.png`, `crop-vp9b.png`, `crop-boot2-top.png`, `crop-boot2-dir.png`).
+
+
 ## What this evidence does *not* cover
 
 * File **contents**: no longer a gap -- a read IRP completes and delivers the image's bytes (17 bytes
@@ -2260,3 +2929,35 @@ now skips `IRP_DEFER_IO_COMPLETION`), so this is evidence for `89c1d5b` and **no
 older defects it did not fix: `type D:\hello.txt` never terminates because every read IRP carries
 `offset=0` (the previous image loops identically, so it is not this change's), and `FindFirstFile` still
 asserts at `89c1d5b` with 7 records and 776 bytes -- the "before" of `16c8425`.
+
+**The three items this list called owed have now had their guest round, and the fifth `2026-10-28`
+section is it.**  `ReturnSingleEntry` and the legacy codes are confirmed: `dir D:\` lists seven records
+where the third round listed none, and `<`, `<.txt`, `>` and `"txt` each answer as `*`, `*.txt`, `?` and
+a literal dot.  The `UnicodeString` panic **could not be provoked** -- 66 queries, 32 of them on the
+branch that panicked, none killed the guest, and the unaligned caller `Buffer` that should have hit the
+guard is normalised by ReactOS before the driver sees it -- so the guard is bounded, not confirmed.  And
+`should_complete`'s deferred branch has now run: the driver behaves and the probe exits -- though this
+run still cannot say which branch any individual request took.  `type D:\hello.txt` terminates.
+
+What that round leaves open is sharper than what it closed.  `dir D:\*.txt` returns seven records where
+three match, because the enumeration's cursor is advanced by records written while it is compared
+against entries iterated, and the filter is dropped once the cursor moves.  And the byte the driver reads
+as `ReturnSingleEntry` is not the caller's argument -- it is a per-boot address whose low byte happens to
+be nonzero -- so **a whole-directory query is impossible today** and `dir` works for a reason nobody
+chose.  Both are measured in that section with the trace lines that show them.
+
+**Both are fixed (`e709304`), and the flag one is worth reading in the code rather than here.**  The
+byte was not `ReturnSingleEntry` at all: the directory-scan flags live in `IO_STACK_LOCATION.Flags`
+(offset 2, measured), written there by `IopQueryDirectoryFile` (`iofunc.c:2239-2240`) and read from
+there by ReactOS's own fastfat (`dirctrl.c:328-329`), so the fix is to read the byte the reference
+reads and to delete the constants and the probe that measured the wrong field.  The filter fix makes
+`from` a position in the *filtered* sequence and keeps the pattern on the handle, so a continuation --
+which passes the last entry's name, not the pattern -- keeps filtering.  Reverted, the unit test
+reproduces this round's symptom exactly: `["alpha.log", "alpha.log", "alpha.log"]` where the answer
+is `["alpha.log", "beta.log"]`.
+
+The round's own residual risk stands and should not be lost in that: `plausible()` checks that the
+pattern's `Buffer` is non-null and aligned, not that it is *valid*, so an aligned-but-unmapped misread
+would still fault in kernel mode.  It could not be provoked here, which is what "bounded, not
+confirmed" means; the complete answer is a probe with an exception frame, the same class as
+`SET_SECURITY`'s missing one in `STATUS.md`.
