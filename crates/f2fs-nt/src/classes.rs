@@ -36,6 +36,14 @@ pub const FILE_ACCESS_INFORMATION: u32 = 8;
 pub const FILE_NAME_INFORMATION: u32 = 9;
 /// `FileDispositionInformation`.
 pub const FILE_DISPOSITION_INFORMATION: u32 = 13;
+/// `FileDispositionInformationEx` -- the class a modern `DeleteFile` sends.
+///
+/// Measured against the DDK headers with the same probe the rest of this module uses (the value is
+/// `0x40`, and the legacy `FileDispositionInformation` above is `0x0d`).  The dword it carries is a
+/// flag word, not a byte, which is why serving only class 13 refused every `DeleteFile` on ReactOS.
+pub const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
+/// `FileNameInformation`'s sibling for positions; kept next to it for the same reason.
+///
 /// `FilePositionInformation`.
 pub const FILE_POSITION_INFORMATION: u32 = 14;
 /// `FileFullEaInformation`.
@@ -112,6 +120,38 @@ pub const fn serves_directory(class: u32) -> bool {
     class == FILE_BOTH_DIRECTORY_INFORMATION
 }
 
+/// The flags of `FILE_DISPOSITION_INFORMATION_EX` (`winbase.h:3227-3233`, measured).
+pub const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+/// Mark the delete but act when the handle closes.
+pub const FILE_DISPOSITION_FLAG_ON_CLOSE: u32 = 0x0000_0008;
+/// Delete immediately, whatever other handles are open -- which is what this driver already does.
+pub const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+
+/// Decodes `FileDispositionInformationEx`'s flag word into "delete this name now", or a refusal.
+///
+/// Kept as a pure function because it is the whole semantic content of the class and an IRP is not
+/// needed to test it.
+///
+/// * `FILE_DISPOSITION_FLAG_DELETE` is the answer: set means delete, clear means "do not delete", and
+///   clearing it on a name that was not marked is a no-op rather than an error.
+/// * **`ON_CLOSE` is refused**, not honoured.  This driver deletes immediately -- the open handle holds
+///   the inode, not the dentry -- so "delete when the handle closes" would become "delete now, while the
+///   caller is still using it".  A named refusal is better than a deletion that happens too early, and
+///   `IRP_MJ_CLEANUP` is where it would be honoured if it ever is.
+/// * `POSIX_SEMANTICS` needs no work: immediate deletion is what it asks for.
+/// * `FORCE_IMAGE_SECTION_CHECK` and `IGNORE_READONLY_ATTRIBUTE` change nothing here: this driver has no
+///   image sections, and `remove` does not consult the read-only attribute.  They are accepted rather
+///   than refused for that reason, stated so the next reader does not read the silence as an oversight.
+///
+/// # Errors
+/// `STATUS_NOT_SUPPORTED` for `ON_CLOSE`.
+pub fn disposition_ex(flags: u32) -> core::result::Result<bool, i32> {
+    if flags & FILE_DISPOSITION_FLAG_ON_CLOSE != 0 {
+        return Err(crate::status::STATUS_NOT_SUPPORTED);
+    }
+    Ok(flags & FILE_DISPOSITION_FLAG_DELETE != 0)
+}
+
 /// The status for a class with no mapping: `STATUS_INVALID_INFO_CLASS`, from the header.
 #[must_use]
 pub const fn unserved_class() -> i32 {
@@ -137,6 +177,9 @@ mod tests {
         assert_eq!(FILE_ACCESS_INFORMATION, 8);
         assert_eq!(FILE_NAME_INFORMATION, 9);
         assert_eq!(FILE_DISPOSITION_INFORMATION, 13);
+        assert_eq!(FILE_DISPOSITION_INFORMATION_EX, 64);
+        assert_eq!(FILE_DISPOSITION_FLAG_DELETE, 0x1);
+        assert_eq!(FILE_DISPOSITION_FLAG_ON_CLOSE, 0x8);
         assert_eq!(FILE_POSITION_INFORMATION, 14);
         assert_eq!(FILE_MODE_INFORMATION, 16);
         assert_eq!(FILE_ALIGNMENT_INFORMATION, 17);
@@ -182,5 +225,26 @@ mod tests {
         }
         assert_eq!(volume_query_for(FILE_FS_FULL_SIZE_INFORMATION), None);
         assert_eq!(unserved_class() as u32, 0xC000_0003, "STATUS_INVALID_INFO_CLASS");
+    }
+
+    /// The Ex class's flag word, decoded.
+    ///
+    /// Class 13 carries one byte ("delete?"); class 64 carries a dword of flags, and `DeleteFile` on
+    /// ReactOS uses class 64 -- which is why serving only 13 refused every delete with
+    /// `STATUS_INVALID_INFO_CLASS`.
+    #[test]
+    fn the_disposition_flags_decode_to_delete_or_a_named_refusal() {
+        assert_eq!(disposition_ex(FILE_DISPOSITION_FLAG_DELETE), Ok(true));
+        assert_eq!(disposition_ex(0), Ok(false), "clear means do not delete");
+        assert_eq!(
+            disposition_ex(FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS),
+            Ok(true),
+            "POSIX semantics asks for immediate deletion, which is what this driver does"
+        );
+        assert_eq!(
+            disposition_ex(FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_ON_CLOSE),
+            Err(crate::status::STATUS_NOT_SUPPORTED),
+            "delete-on-close is refused rather than done early, and the refusal is named"
+        );
     }
 }

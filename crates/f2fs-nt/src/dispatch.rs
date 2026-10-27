@@ -523,6 +523,24 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 crate::perform::remove(volume, context.parent_ino, &context.name)
             }
         }
+        // The class a modern `DeleteFile` actually sends.  Serving only `FILE_DISPOSITION_INFORMATION`
+        // (13) is why every delete on ReactOS came back `STATUS_INVALID_INFO_CLASS`: the two classes
+        // carry different payloads -- a byte against a dword of flags -- so they are separate arms
+        // rather than one with a cast.
+        classes::FILE_DISPOSITION_INFORMATION_EX => {
+            if length < 4 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            let flags = u32::from_le_bytes(buffer[..4].try_into().expect("four bytes"));
+            match classes::disposition_ex(flags) {
+                Ok(true) => crate::perform::remove(volume, context.parent_ino, &context.name),
+                Ok(false) => Ok(()),
+                Err(status) => return unsafe { fail(irp, status) },
+            }
+        }
         _ => return unsafe { fail(irp, classes::unserved_class()) },
     };
     match outcome {
