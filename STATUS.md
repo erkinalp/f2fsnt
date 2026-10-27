@@ -68,8 +68,10 @@ it is a claim.
   tested function (`7c84db7`).  A guest round confirmed the **unconditional** form (`89c1d5b`): no
   bugcheck, every operation behaved, and the probe that had printed its results and never exited for four
   rounds now returns -- `VMPROBE4.EXE` is absent from a shutdown report that named fourteen other
-  processes, with a control boot naming `cmd.exe`.  The **conditional** form has not been on a guest: that
-  is the open half.
+  processes, with a control boot naming `cmd.exe`.  The **conditional** form has since been on a guest too:
+  the fifth round's image is `f037976`, which contains `7c84db7`, and it behaved and exited the same way --
+  with the honest limitation that a boot cannot say *which* branch an individual request took, only that
+  the code as shipped works.
 
 ### Fixed, and confirmed on the guest
 
