@@ -364,12 +364,449 @@ All under `/var/tmp/vm-work/`, on the `run3/` copies of the images:
 * `run1/serial-phase1-assert-fault.log` -- the directory assertion;
 * `hostprobe/` -- the host reproduction, and `probe-src/` -- the C probes.
 
+## 2026-10-28: the writes land, and the volume they land on does not survive them
+
+The previous section ended with `STATUS_NOT_IMPLEMENTED` on every write and named the cause: the mount
+dirties the volume with `checkpoint(false)`, and every write path then called `Writer::open`, which refuses
+exactly that state.  Commit `683158e` added `open_writer` (`perform.rs:970`), which opens through
+`Writer::open_repairing`.  This round asked the two questions that fix existed to answer, and the answers
+came out different from each other:
+
+* **every write-intent operation now succeeds except `DeleteFile`** -- `CreateFile` with `CREATE_ALWAYS`,
+  `WriteFile` of 6400 bytes, `FlushFileBuffers`, `WriteFile` of 24 bytes into an existing file, and
+  `CreateDirectory` all report success, and `IRP_MJ_WRITE` and `IRP_MJ_FLUSH_BUFFERS` arrive;
+* **the bytes a write produced do survive a clean shutdown and a reboot** -- the host's own reader returns
+  the 6400-byte file byte for byte (`sha256` match) from the partition extracted after the reboot, and the
+  in-place overwrite of a second file is there too, with its untouched tail intact;
+* **but the volume the writes leave behind is not consistent**, `f2fsnt check` reports three problems on it,
+  `fsck.f2fs -f` asserts on four counts, the `nat_bits` complaint of the previous round is unchanged, and a
+  *second* write session on the same volume destroys the root inode so thoroughly that the next boot cannot
+  open `D:\hello.txt` at all.
+
+So "a write survives a remount" is true of the **data** and false of the **volume**, and the volume is what
+the next mount has to read.  The damage is not a VM artefact: it reproduces on the host, deterministically,
+from the same sequence of `f2fs-core` calls that the NT layer makes, with no driver in the loop (below).
+
+### The image under test
+
+Built from the tree at `683158e` (`git status --porcelain -- crates/` was empty at build time) with the
+documented command, and the check afterwards printed what it is supposed to:
+
+```
+$ cd /home/erkinalp/f2fsnt && OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686
+built 993524 bytes -> target/i686-pc-windows-gnu/release/f2fs.sys
+  machine=0x14c PE32+=False subsystem=1 entry=0x1060
+  ntoskrnl.exe imports: 17 -> DbgPrint ExAllocatePoolWithTag ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest IoCallDriver IoCompleteRequest IoCreateDevice IoFreeIrp
+    IoGetFileObjectGenericMapping IoRegisterFileSystem IoRegisterShutdownNotification
+    KeInitializeEvent KeSetEvent KeWaitForSingleObject SeAccessCheck SeCaptureSubjectContext
+    SeReleaseSubjectContext
+DRIVER IMAGE OK
+```
+
+`sha256 3409a0814ab413c038902da76ae51d4761509fd91bcfc7d163c51e676ed57672`.  That file went to the guest by
+copying it off a data CD over the installed system's `C:\ReactOS\system32\drivers\f2fs.sys`, and the
+console's own `dir` reports **993,524 bytes** afterwards -- the same byte count -- so the image that ran is
+the image that was built.  Two more things say `open_writer` is the code in it: the image's symbol table
+still names `perform11open_writer` (three references, `open_repairing` beside them), and the behaviour
+below is what that helper exists to allow, a write that reopens the volume the mount itself dirtied.
+
+One correction to `docs/vm-runbook.md` that cost a round here: on an **installed** ReactOS the letters are
+`C:` system, **`D:` the second disk -- the F2FS volume -- and `E:` the data CD**, not `D:` for the CD as in
+the live-CD round.  `copy D:\f2fs.sys ...` answers *"The volume does not contain a recognized file system"*,
+which is correct: that is the F2FS volume, unclaimed until the driver runs.  The probe was run from `E:`.
+No `dir D:\` and no `GetFileAttributes` were used; the two guest-killing defects of the previous round did
+not appear.
+
+**The tree moved while this was being measured.**  `HEAD` was `95b97de` by the end of the session, four
+commits past the image, one of them (`4475d87`) a fix for the wrong read bytes.  `crates/f2fs-core` and
+`crates/f2fs-host` are unchanged between `683158e` and `95b97de`, so the writer defect below is still
+there -- the host reproduction was re-run against the current tree and fails identically -- while the wrong
+read bytes quoted here are a property of the image that ran, not of `HEAD`.  Everything in this section is
+the `683158e` image unless it says otherwise.
+
+### What the guest printed, on a fresh volume
+
+A fresh volume was made the same way as last round, one inline file and one file with data blocks, and put
+at LBA 2048 of a 256 MB MBR disk (type 0x83):
+
+```
+truncate -s 267386880 fs.img
+mkfs.f2fs -f -l VMVOL fs.img
+printf 'F2FS-ON-NT hello\n' > seed/hello.txt                          # 17 bytes
+python3 -c "open('seed/big.txt','wb').write(b'0123456789ABCDEF'*400)"  # 6400 bytes
+sload.f2fs -f seed -t / fs.img
+```
+
+The driver was started (`sc start f2fs` -> `STATE : 4 RUNNING`), and the probe -- `vmprobe3.c` from the
+previous round, extended with a write whose content the host can regenerate byte for byte -- was run once:
+
+```
+=== f2fs vmprobe4 (write) ===
+payload: len=6400 sum=627105
+volume: D: carries hello.txt
+[R1] hello.txt (inline): n=17 sum=275
+[R2] big.txt (data blocks): n=6400 sum=16254
+[A] CreateFile CREATE_ALWAYS: handle=0000007c
+[A2] WriteFile: ok 6400 bytes
+[A3] FlushFileBuffers: ok
+[B] CreateFile GENERIC_WRITE big.txt: handle=00000080
+[B2] WriteFile: ok 24 bytes
+[B3] FlushFileBuffers: ok
+[C] CreateDirectory: ok
+[D2] DeleteFile: FAILED err=87 ntstatus=0xc0000003
+[R3] read back vmprobe.txt: n=6400 sum=153241
+[R4] read back big.txt: n=6400 sum=213011
+=== done ===
+```
+
+Every `FAILED ... ntstatus=0xc0000002` of the previous round is gone.  The payload's sum is computed in the
+guest (`627105`) and independently on the host from the same formula, and they agree, so what the guest
+believes it wrote is known.
+
+The driver's trace shows the writes arriving, for the first time in this project:
+
+```
+f2fs.sys: create resolved text='/vmprobe.txt' disposition=5
+f2fs.sys: create completing ino=6 action=2
+f2fs.sys: entry major=4 irql=0              # IRP_MJ_WRITE
+f2fs.sys: entry major=9 irql=0              # IRP_MJ_FLUSH_BUFFERS
+f2fs.sys: entry major=18 irql=0             # IRP_MJ_CLEANUP
+...
+f2fs.sys: create resolved text='/big.txt' disposition=1
+f2fs.sys: create completing ino=4 action=1
+f2fs.sys: entry major=4 irql=0
+f2fs.sys: entry major=9 irql=0
+...
+f2fs.sys: create resolved text='/vmprobe-dir' disposition=2
+f2fs.sys: create completing ino=7 action=2
+...
+f2fs.sys: create resolved text='/vmprobe-tmp.txt' disposition=5
+f2fs.sys: create completing ino=8 action=2
+f2fs.sys: entry major=4 irql=0
+f2fs.sys: create resolved text='/vmprobe-tmp.txt' disposition=1
+f2fs.sys: create completing ino=8 action=1
+f2fs.sys: entry major=5 irql=0              # IRP_MJ_SET_INFORMATION -- the delete
+```
+
+`action=2` is `FILE_CREATED` and `action=1` is `FILE_OPENED`, so ino 6, 7 and 8 are new inodes the driver
+created on the volume, and the write and flush IRPs follow them.
+
+### What `DeleteFile` is refused by
+
+`0xC0000003` is `STATUS_INVALID_INFO_CLASS`, and `err=87` is its DOS spelling.  The handler serves
+`FILE_DISPOSITION_INFORMATION` (class 13) and answers everything else with `classes::unserved_class()`,
+which is exactly this status (`classes.rs:117`).  ReactOS's `DeleteFile` therefore sends a class this driver
+does not serve; which class it sends is **not measured** here, because the driver does not log the class it
+refused.  Reading a class number off the ReactOS source would be an external claim and is not made.
+
+### The process never comes back to the prompt
+
+After the last line of the probe the console never prints its prompt again, in every run of the write probe
+(one on a fresh volume, two on the volume of the first session).  The guest is idle while it happens -- one
+CPU tick in five seconds, nothing further in the serial log -- and the shutdown at the end of the session
+lists it: `VMPROBE4.EXE is still RUNNING (00000314)`.  A read-only run of the same probe *does* return to
+the prompt, so the difference is the writes.  On the two-run volume the second run went further and ReactOS
+said what it thought of it:
+
+```
+f2fs.sys: create length=16 maximum=18
+f2fs.sys: create resolving                   <- /big.txt, and no "resolved" follows
+f2fs.sys: entry major=0 irql=0
+... four more creates, each stopping at "create resolving" ...
+(ntoskrnl/io/iomgr/irp.c:1200) Broken driver did not complete!
+```
+
+so at least one request was left uncompleted and the requests behind it never ran.  **No mechanism is
+established** for either form of the stall; what is established is that it needs a write to happen, that it
+is reproducible, and that a clean shutdown still completes around it (below).
+
+### The host on the partition the shutdown produced
+
+`system_powerdown` over the monitor ran the driver's shutdown handler, and the checkpoint it wrote is the
+one the host reads:
+
+```
+f2fs.sys: entry major=16 irql=0
+f2fs.sys: clean shutdown; volume marked clean
+(drivers/bus/acpi/osl.c:937) Entering sleep state S5.
+```
+
+```
+dd if=disk2.img of=vol3-after-session.img bs=512 skip=2048 count=522240
+checkpoint : version 1290024070 in pack Two, 10 live blocks, 4 nodes, 4 inodes
+state      : cleanly unmounted, compacted summaries, trimmed
+```
+
+That checkpoint is nine versions past the pristine one (`1290024061`), so the writes went through the
+checkpoint machinery rather than sitting in some cache.  And the file the guest wrote is there, byte for
+byte:
+
+```
+$ f2fsnt cat vol3-after-session.img /vmprobe.txt > cat-vmprobe.txt
+$ python3 payload.py cat-vmprobe.txt
+len 6400 sum 627105 sha256 475121a55daf2dc27ba37fc3a54dec9335d4763cd4559fc2e74c1523fb9e0ddc
+file cat-vmprobe.txt len 6400 sum 627105 sha256 475121a55daf2dc27ba37fc3a54dec9335d4763cd4559fc2e74c1523fb9e0ddc
+MATCH
+```
+
+and so is the in-place overwrite of `big.txt`, with the rest of the file untouched:
+
+```
+00000000: 4f56 4552 5752 4954 452d 4f4b 2d32 3032  OVERWRITE-OK-202
+00000010: 362d 3130 2d32 380a 3839 4142 4344 4546  6-10-28.89ABCDEF
+00000020: 3031 3233 3435 3637 3839 4142 4344 4546  0123456789ABCDEF
+```
+
+**This is the first time in this project that a write issued by the guest has been read back by the host
+and agreed.**  It is also the only trustworthy half of the round: the guest's own read of the same file
+returns `n=6400 sum=153241`, which is the read defect of the previous section, unchanged -- the length is
+right and the bytes are not.  The host's answer is the one to believe, because the host reads through
+`f2fs-core` against the raw image with nothing in between, and its `sha256` is compared against bytes
+regenerated from the formula the guest used.
+
+### The remount
+
+The same partition was booted again (`-hdb disk2.img`, same driver already installed on `C:`) and the
+read-only probe asks what the volume looks like now:
+
+```
+=== f2fs vmprobe4 (read) ===
+payload: len=6400 sum=627105
+volume: D: carries hello.txt
+[R1] hello.txt (inline): n=17 sum=275
+[R2] big.txt (data blocks): n=6400 sum=16047
+[R3] vmprobe.txt: n=6400 sum=14449
+[R4] big.txt after the overwrite: n=6400 sum=15250
+[R5] open vmprobe-dir: absent
+=== done ===
+```
+
+So after a reboot the volume **mounts**, `D:` serves `hello.txt`, and the file that was written in the
+previous boot is **there with the right length** -- its inode and its size survived.  `vmprobe.txt` did not
+exist before the write, so `[R3] n=6400` cannot be anything but the file the guest created.  `[R5]` is the
+first sign of the damage: the directory that `[C] CreateDirectory: ok` claimed to create cannot be opened.
+
+A second clean shutdown, extracted again, says the write is still byte-exact after two boots
+(`sha256 475121a5...`), and the checkpoint advanced by two more versions (`1290024072`), so the remount and
+the second shutdown neither damaged the data nor fixed the inconsistency.
+
+### What the writes cost the volume
+
+`f2fsnt check` on the post-shutdown partition, and `fsck.f2fs -f` on a copy of it, in the order they
+printed:
+
+```
+$ f2fsnt check vol3-after-session.img
+problem: /: "vmprobe-dir" points at inode 7, which does not exist
+problem: root: link count is 3, the tree implies 2
+problem: the tree reaches 5 inodes, the checkpoint claims 4
+checked 5 inodes, 16923 bytes, 10 live blocks in 119 segments
+3 problem(s) found
+```
+
+```
+Info: CKPT version = 4ce43486
+Info: Corrupted valid nat_bits in checkpoint
+Info: Write valid nat_bits in checkpoint
+Info: checkpoint state = 185 :  trimmed nat_bits compacted_summary unmount
+[ASSERT] (sanity_check_nid: 492)  --> SIT bitmap is 0x0. blk_addr[0x1806]
+[ASSERT] (fsck_chk_inode_blk:1042)  --> ino: 0x4 has wrong ext: [pgofs:0, blk:6656, len:2]
+[ASSERT] (sanity_check_nid: 429)  --> nid[0x7] nat_entry->ino[0x7] footer.ino[0x8]
+[ASSERT] (fsck_chk_inode_blk:1108)  --> ino: 0x3 i_links: 3, real links: 2
+NID[0x7] is unreachable, blkaddr:0x1805
+[FSCK] Unreachable nat entries                        [Fail] [0x1]
+[FSCK] SIT valid block bitmap checking                [Fail]
+[FSCK] valid_block_count matching with CP             [Ok..] [0xa]
+[FSCK] valid_node_count matching with CP (de lookup)  [Fail] [0x5]
+[FSCK] valid_node_count matching with CP (nat lookup) [Fail] [0x6]
+[FSCK] valid_inode_count matched with CP              [Fail] [0x5]
+[FSCK] free segment_count matching with CP            [Ok..] [0x6f]
+[FSCK] other corrupted bugs                           [Fail]
+```
+
+Two entries point at ino 7, and ino 7 is the directory.  Ino 8 -- the file `[D]` created -- has no dentry
+at all and does not appear.  The root's link count counts the directory it cannot find.
+
+**The nat_bits defect persists, unchanged.**  The control is the pristine volume, which says the opposite
+word about the same field:
+
+```
+Info: CKPT version = 4ce4347d
+Info: Checked valid nat_bits in checkpoint
+Info: checkpoint state = 181 :  trimmed nat_bits unmount
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+... every [FSCK] line [Ok..], "other corrupted bugs [Ok..]"
+```
+
+`Checked` versus `Corrupted` is the whole comparison, and it is the same one the previous round made: the
+pristine image passes, the driver's checkpoint does not, and nothing about `683158e` changed that.
+
+### The damage is in the writer, not in the VM: reproduced on the host in one command
+
+The same sequence of `f2fs-core` calls the NT layer makes, driven from a scratch program against a copy of
+the same formatted image, with no driver and no ReactOS in the loop.  Two models of `perform`'s writer
+lifetime, and the difference between them is the finding:
+
+| model | result |
+| --- | --- |
+| every operation opens its own writer and commits (`open_repairing` each time) | `f2fsnt check`: *no problems found*; 6 inodes, `vmprobe.txt` 6400 bytes, the directory and the temp file all present |
+| `perform::write`'s cached writer, kept in `DeviceState`, plus per-request writers for create and mkdir | the **same three problems the guest produced**, including `"vmprobe-dir" points at inode 7, which does not exist` |
+
+The second model is the guest's real ordering, not an approximation: `perform.rs:504` installs one writer in
+`DeviceState` on the first `IRP_MJ_WRITE` and keeps it; `perform::create` opens its **own** writer
+(`perform.rs:367`, `:556`, `:563`) and commits it; and the flush handler commits the **cached** one
+(`perform.rs:619`).  So while the probe's `[D]` writes ten bytes into the file the create path just made,
+that write goes through a writer whose NAT and SIT predate the file, and the commit it triggers publishes a
+checkpoint from that stale state -- the inode is dropped while the dentry, written into a directory block the
+cached writer also rewrites, stays.  In the reproduction the stale write *succeeded* (`cached write_at(8):
+ok 10`), which is what makes this silent.
+
+`perform::cleanup` (`perform.rs:617`) exists to commit on `IRP_MJ_CLEANUP` but the handler does not call it
+-- `dispatch.rs:401` completes the request without touching the writer -- so the commit-on-close the roadmap
+describes does not happen; with write-through that changes nothing, because every write has already
+committed, and it is not what breaks this volume.
+
+The **severity depends on the run**, which is why two sessions are reported.  On the one-run volume the
+root survives and only the last two creates are lost.  On the two-run volume -- the second run being the one
+whose creates stalled with *"Broken driver did not complete!"* -- the root inode itself is gone, and the
+next boot cannot open `D:\hello.txt`:
+
+```
+=== f2fs vmprobe4 (read) ===
+payload: len=6400 sum=627105
+volume: NO drive letter carries hello.txt
+=== done ===
+```
+
+with the host agreeing on the same partition:
+
+```
+$ f2fsnt check vol-after-session1.img
+problem: /: inode 3 unreadable: corrupt filesystem: ERROR_INCONSISTENT_FOOTER
+$ fsck.f2fs -f
+[ASSERT] (sanity_check_nid: 429)  --> nid[0x3] nat_entry->ino[0x3] footer.ino[0x6]
+NID[0x3] is unreachable, blkaddr:0x1806
+NID[0x4] is unreachable, blkaddr:0x1804
+NID[0x5] is unreachable, blkaddr:0x1801
+NID[0x6] is unreachable, blkaddr:0x1806
+NID[0x7] is unreachable, blkaddr:0x1805
+NID[0x8] is unreachable, blkaddr:0x1807
+```
+
+The root's NAT entry points at the block that carries ino 6's node, so the volume's own root inode reads as
+`vmprobe.txt`'s.  That is the same stale-checkpoint mechanism one step further along, and it is **not**
+isolated to a single call here; what is measured is the state, not the commit that produced it.  The mount
+attempt on the next boot then fails: the driver prints `create resolving` for `/hello.txt` and no
+`create resolved`, returns a failure to every letter the probe tries, and **logs no reason of its own** --
+the remount refusal is silent, which is itself worth fixing.
+
+### What this round proves
+
+* `683158e` works for what it was for: with the driver built from it, `CreateFile` with `CREATE_ALWAYS`,
+  `WriteFile` (6400 bytes and 24 bytes), `FlushFileBuffers` and `CreateDirectory` all succeed, and
+  `IRP_MJ_WRITE` and `IRP_MJ_FLUSH_BUFFERS` are reached and complete;
+* a file written through the driver is **on the medium**: after a clean shutdown, and again after a reboot
+  and a second shutdown, the host's `f2fsnt cat` returns 6400 bytes whose `sha256` is the payload's, and an
+  in-place 24-byte overwrite is present with its untouched tail intact;
+* the volume that carries it is **not consistent**: three problems from `f2fsnt check`, four `fsck`
+  assertions, and the `nat_bits` corruption of the previous round, unchanged, against a pristine control
+  that is clean;
+* the inconsistency has a **host-side cause that needs no VM**: one cached writer for `IRP_MJ_WRITE` plus
+  per-request writers for create and mkdir, committed in that order, reproduces the same three problems
+  deterministically; the same operations with one writer each do not;
+* a second write session can leave the volume unreadable to itself, and its mount then refuses silently.
+
+### What it does not prove
+
+* **that a write survives a remount on a volume that stays usable** -- the data survives, the volume does
+  not, and until the writer lifetime is fixed the two cannot be separated;
+* which commit loses which inode in the guest: the host model matches the damage exactly, but it is a model
+  of `perform`'s call order, not a trace of the driver's;
+* the mechanism of the stall (the process that never exits, the create that never resolves) or whether it
+  is the same defect as the lost inodes;
+* which information class ReactOS's `DeleteFile` sends, and therefore why class 13 is not it;
+* anything about `WriteMode::WriteBack`: `dispatch.rs:1407` still builds the volume with
+  `WriteMode::default()`, the only assignments of `WriteBack` are in `perform.rs`'s tests, and there is no
+  registry value or IOCTL that selects it.  **This round exercised write-through only**, so the six
+  write-back ordering tests still have no VM behind them.
+
+### Where the next person should start
+
+Fix the writer lifetime, not the write path.  One writer per mounted volume -- or invalidate the cached one
+on every other write operation -- and a test that mounts a volume, creates a file through a *second*
+writer, then commits through the cached one and asserts the created inode still resolves.  That test fails
+today on the host in one command, which is what makes it worth writing before another VM boot:
+
+```
+cp fs.img h.img
+hostrepro h.img faithful     # mount, create, cached write, flush, cached write, flush, mkdir, create, cached write
+f2fsnt check h.img           # -> "vmprobe-dir" points at inode 7, which does not exist
+```
+
+Only after that is the remount question answerable, because a volume whose checkpoint drops inodes cannot
+distinguish a write that was lost from one that was never published.  The reproduction is unchanged at
+`95b97de` -- `crates/f2fs-core` is byte-identical between the two commits -- so the fix belongs in
+`perform`'s writer ownership, not in the core.
+
+### Artifacts
+
+All under `/var/tmp/vm-work2/`; `disk*.img` are the two 256 MB MBR disks, and each `vol*.img` is the
+partition extracted with `dd bs=512 skip=2048 count=522240`.
+
+* `serial-session3.log` -- the single write session: mount, the probe, the clean shutdown (this section's
+  first quotes);
+* `serial-session4-remount.log` -- the reboot, the remount, the read-back, the second clean shutdown;
+* `serial-session1.log` -- the two-run session, the stalled creates, *"Broken driver did not complete!"*;
+* `serial-boot2-remount.log` -- the boot that could not open `D:\hello.txt`;
+* `probe4-write.png`, `boot3-probe-write.png`, `boot3-after-probe.png` -- the write probe's output on
+  screen; `boot4-remount-read.png` -- the read after the reboot; `boot2-probe-read.png` -- the volume that
+  would not mount; `sc-start.png` -- `sc start f2fs` and `dir ...\f2fs.sys` showing 993,524 bytes;
+* the images, with their hashes: `fs.img`
+  (`sha256 145c88734a378404deb729b2283b041339b749018dd4d365f7ffa96f6734f5d2`, the pristine volume),
+  `disk2.img` (`b6c9f606ce07b5d208e2452eae7ca7a862d7122a454d7f7f33affaeca4880549`, the disk the write
+  session ran on), `vol3-after-session.img`
+  (`cbe9df31efeb1f18bd084c1d94f45004a7f0b0fd943be6b8064dcfb4899df333`, after the clean shutdown),
+  `vol4-after-remount.img` (`dd602d3d979d1177f8ba0072763f0309ef9d3c2c2c6dd0d22072d24d944d047c`, after the
+  reboot and second shutdown), `disk.img` / `vol-after-session1.img`
+  (`2ed4729bab1117d522395e47c14318e9b91f22ece1ceef0c9e58938964ecd254`) and `vol-after-boot2.img`
+  (`a49870238886b26318020c954219debc04f610e9b66c68f9de379e3ee4b28b9a`) from the two-run session;
+* `cat-vmprobe.txt` (`sha256 475121a55daf2dc27ba37fc3a54dec9335d4763cd4559fc2e74c1523fb9e0ddc`) and
+  `cat-big.txt` -- what the host read out of `vol3-after-session.img`;
+* `host-check-results.txt` and `host-repro-results.txt` -- every `f2fsnt check` and `ls` quoted above;
+  `fsck-pristine.txt`, `fsck-vol3-after-session.txt`, `fsck-session1.txt` -- the three `fsck` transcripts;
+* `vmprobe4.c`, `vmprobe4.exe` (`42bacca9b937636c1f5f716c2808dcc0a60251e8ff96d86e226a880f1d9e77f3`),
+  `payload.py` -- the probe and the payload the host regenerates from it; `drv.iso` and `drv2.iso` -- the
+  data CDs (`F2FS.SYS` plus the probe);
+* `hostrepro/` -- the scratch Rust program that reproduces the damage from `f2fs-core` alone (modes
+  `mount`, `full`, `cached`, `faithful`).
+
 ## What this evidence does *not* cover
 
 * File **contents**: a read IRP is now issued and completes, and the bytes it delivers are wrong (above).
   Nothing yet reads a file's contents through the driver and gets the image's bytes, so anything comparing
   them is still a claim about the core rather than about NT.
 * The security handlers, `SET_SECURITY` included, are untested on the target.
-* Writes through the driver (`IRP_MJ_WRITE`, create-with-content, delete): every write-intent entry point
-  returns `STATUS_NOT_IMPLEMENTED` before it reaches the data path.  That is a measured refusal, not an
-  unimplemented end -- the ends exist and are refused.
+* Writes through the driver (`IRP_MJ_WRITE`, create-with-content, delete): the `STATUS_NOT_IMPLEMENTED`
+  refusal this bullet used to describe was measured on `18564fc` and is gone in `683158e` -- see the
+  2026-10-28 section, where `IRP_MJ_WRITE` and `IRP_MJ_FLUSH_BUFFERS` arrive and the data is read back by
+  the host.  What is *not* covered is a write that leaves a volume still consistent: the checkpoint drops
+  the inodes the create path just made, and `DeleteFile` is refused with `STATUS_INVALID_INFO_CLASS`.
+* `WriteMode::WriteBack`: implemented and tested on the host, never selected in a VM -- `dispatch.rs:1407`
+  builds the volume with the default, `WriteThrough`, and nothing outside `perform.rs`'s tests assigns the
+  other.
+
+**The inconsistent volume was fixed after this evidence was taken (`ffe1241`), and this section is the
+state before that fix.**  The cause is the writer lifetime, not the write path: `perform::write` cached one
+writer on the device state while every other mutating path opened its own, so the cached writer's next
+commit published a checkpoint that omitted the create's entries -- and the commit *succeeded*, which is what
+made it silent.  In `WriteThrough`, the only selectable mode, each write now opens, commits and drops its
+own writer, so there is one writer at a time; a host test walks write -> create -> write -> remount and
+fails on the old code (the second write returns `STATUS_FILE_CORRUPT_ERROR`, so the sequence could not even
+complete).  The host reproducer that isolated it is `hostrepro/faithful` in this directory.
+
+Two things it does **not** touch, and both still need a guest run: whether the volume now survives the same
+session (the reason to believe it does is the host test, not a boot), and the `nat_bits` defect, which is
+unchanged and has a pristine control.  The read-bytes defect is also unrelated to this section's image --
+`4475d87` fixed which buffer the handler writes into, and this image predates it, so a read after the fix
+still has to be measured.
