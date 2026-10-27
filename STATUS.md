@@ -85,11 +85,16 @@ lands with it green.
   reboot (`sha256` match on a 6400-byte payload) -- the first time a guest write has been read back and
   agreed.  Two things remain:
 
-  * **`DeleteFile` was refused with `STATUS_INVALID_INFO_CLASS`**, and the class was the reason: the
-    handler served `FILE_DISPOSITION_INFORMATION` (13) while `DeleteFile` sends
-    `FileDispositionInformationEx` (64), which is a dword of flags rather than a byte.  Fixed in
-    `a914c1f` -- `DELETE` deletes, a clear word does not, and `ON_CLOSE` is **refused** by name instead
-    of being done early, because this driver deletes immediately.  Guest confirmation owed here too.
+  * **`DeleteFile` failed on a missing *query*, not a missing delete**, and the first diagnosis here was
+    wrong.  `DeleteFileW` opens the file and calls `NtQueryInformationFile(..., 0x23)` -- class **35**,
+    `FileAttributeTagInformation` -- tolerating only two statuses from it; `query_for` did not serve that
+    class, so the query was refused and `DeleteFile` returned `ERROR_INVALID_PARAMETER` before any
+    disposition was sent.  Measured by disassembling the guest's own `kernel32.dll` and by the fact that
+    no `IRP_MJ_SET_INFORMATION` reaches the driver for a `DeleteFile`.  **The delete path itself was always
+    fine**: class 13 deletes, and the file leaves the medium with the volume still clean.  Class 35 is now
+    served (`7fd323a`); `DeleteFileW` may ask more classes first, so the next guest run decides.
+    Serving `FileDispositionInformationEx` (64) as well was harmless and is kept for modern callers, but it
+    is not what was broken.
   * **the volume did not survive its own writes, and that is fixed but not yet guest-confirmed.**  The
     checkpoint dropped the inodes the create path had just made -- `f2fsnt check` found three problems and
     `fsck.f2fs` six -- and a second write session took the root inode with it, so the next boot could not
