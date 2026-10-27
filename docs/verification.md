@@ -669,26 +669,30 @@ means exactly what it says.
 | ... its read path | every superblock and checkpoint field, and every path, type, size, symlink target and byte of the fixture tree, agree with `dump.f2fs` | **done** |
 | ... its write path | format, create, mkdir, unlink, rmdir, rename across directories, truncate, xattrs, ACLs -- each one leaves a volume `fsck.f2fs` accepts without repair, and `dump.f2fs` decodes the result | **done** |
 | ... file data | the single- and double-indirect trees, to about 3.96 GiB, checked by `dump.f2fs` reading the same `i_nid` shape the reference uses | **done** |
-| NT integration: a WinFsp user-mode or NT kernel driver | a kernel driver crate with an INF, a dispatch table, the volume probe, an IRP-based device, and the information-class, query, directory and volume layers | **partial: no major-function handler is implemented** |
+| NT integration: a WinFsp user-mode or NT kernel driver | a kernel driver that loads, registers, mounts a real image, enumerates, opens and reads on ReactOS (`docs/vm-evidence.md`), with 13 of 17 documented majors `Implemented` and 15 handlers installed | **done as a driver; the read bytes and the directory buffer are still wrong, and Windows itself has never run it** |
 | verified against real `mkfs.f2fs`/`sload.f2fs` images with `dump.f2fs` + `fsck.f2fs` as ground truth | `oracle/build-image.sh` runs all four; 29 oracle tests compare against them; they SKIP rather than pass when the images are absent | **done** |
 
 What is not done, in one place:
 
-* **every `IRP_MJ_*` handler.**  `majors.rs` reports zero `Implemented`, and its test keeps that
-  table from drifting ahead of the code -- so the table, not this prose, is the check.  Reading a
-  request out of an `IRP` needs the `IRP` and `IO_STACK_LOCATION` layouts; the DDK headers are
-  unreachable here, and writing them from memory is refused because a wrong offset is memory
-  corruption in a kernel driver rather than a wrong answer;
-* **`IRP_MN_VERIFY_VOLUME`**, for the same reason;
+* **the handlers are not all of them.**  This list used to say *every* `IRP_MJ_*` handler was
+  missing, that `majors.rs` reported zero `Implemented`, and that `IRP_MN_VERIFY_VOLUME` was
+  unreachable because the DDK headers could not be found.  All three were wrong by the time they
+  were read: the headers are in mingw-w64 (`/usr/share/mingw-w64/include/ddk/`), `irp.rs` holds the
+  layouts as measured byte arrays with a test per field, and `majors.rs` documents 17 majors with
+  13 `Implemented`, 2 `Delegating` and 2 `Scaffold`.  What is genuinely missing is smaller and is
+  named where it belongs: enforcement of a security descriptor on the data path (which is why
+  `FILE_PERSISTENT_ACLS` is not advertised), and the two guest-side defects recorded in `STATUS.md`
+  -- a read that returns the wrong bytes and a directory buffer ReactOS asserts on;
 * **roll-forward recovery**: an in-place dentry whose node id the surviving checkpoint no longer
   maps is not reconciled;
 * **a third level of indirect nodes**, refused with a clear error rather than approximated, which
   puts the ceiling at 4 GiB.  It is not verified here for a reason worth stating: reaching it
   requires a file larger than the whole test image, so the test would not be able to exercise it
   either;
-* **nothing has run on Windows.**  The NT crate is compile-verified against
-  `x86_64-pc-windows-msvc` in release only, which is the only meaningful profile for a driver --
-  abort-on-panic, as kernel code must be.
+* **nothing has run on Windows.**  It has run on ReactOS, which is an NT-family kernel and not
+  Windows, and the x86-64 image is also compile-verified and linked in release for the Microsoft
+  ABI -- the only meaningful profile for a driver, since it is abort-on-panic as kernel code must
+  be.  A kernel nobody here can boot is not a passing test, whatever the linker says.
 
 
 ## Adding a claim
