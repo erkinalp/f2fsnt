@@ -125,6 +125,17 @@ lands with it green.
   control on this f2fs-tools (its own `nat_bits` already read as stale, state 185, before any of our code
   runs), and the existing oracle tests could never have caught this because they assert on `[Fail` while
   fsck's complaint is an `Info:` line printed while it silently repairs.
+* **`SET_SECURITY` dereferences the caller's descriptor pointer with no SEH guard.**  Measured, not
+  assumed: ReactOS's `NtSetSecurityObject` puts the **caller's own pointer** into
+  `Parameters.SetSecurity.SecurityDescriptor` (`ntoskrnl/io/iomgr/file.c:1837-1838`) -- no copy, no
+  system buffer, `RequestorMode` set and nothing probed -- and this handler reads the header and the
+  DACL through it directly.  In practice that works, because the IRP is delivered in the calling thread's
+  context, which is how real FSDs live with the same interface.  What is missing is the hostile case: a
+  buggy or malicious caller passing a bad pointer gets a kernel bugcheck instead of an error.
+  **`ProbeForRead` alone would not fix it** -- it raises, and without an exception handler a raise in
+  kernel mode is the same bugcheck -- so the fix is a `__try`/`__except` frame around the read, which is
+  a shim and a design decision rather than a line, and it is not taken here.  Written down because the
+  next reader will otherwise assume a probed pointer, which is what every other handler here has.
 * **What *did* survive a reboot: the driver's own block writes.**  This is the one durability result, and it
   is narrower than "a write survives".  The host can read the checkpoint *version* out of the image, and on
   the same volume it goes `1171274375` (host-made, cleanly unmounted) -> `1171274377` after mount + clean
