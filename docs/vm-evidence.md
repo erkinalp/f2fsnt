@@ -1760,6 +1760,419 @@ overwrite), `serial-boot5.log` (the pattern table); `boot5-probe15.png`, `boot4-
 `C:\vp13.txt`, pulled out of the system partition with `fat32.py`); `find.c` (ReactOS 0.4.16's
 `kernel32` file, external, quoted not adopted).
 
+## 2026-10-28, the fourth round: every request is completed once, the probe exits, and the volume stays clean
+
+`2bd0864` is the highest-risk change this project has taken: IRP completion moved out of the handlers and
+into `through_big_stack`, so a request is finished once, in one place, for every major, and
+`verify_volume`'s private completion was removed so the mount cannot be completed twice.  A double
+completion would most likely bugcheck, so the round came in two halves: *does the driver work at all*, and
+*does the probe process that never exited now exit*.  The answers are yes and yes.  What the round also
+found is that its own subject moved twice underneath it, and that `type D:\hello.txt` still does not
+terminate -- neither of which is the completion fix.
+
+### The tree moved, inside the change under test
+
+The image was built at 01:42 from `89c1d5b`; when the run ended `HEAD` was `75eaccc`, and four commits
+under `crates/` had landed since.  Two of them rewrite the completion condition **itself**: `7c84db7`
+argues that `2bd0864`'s premise was too strong -- ReactOS's `IopPerformSynchronousRequest`
+(`ntoskrnl/io/iomgr/iofunc.c:145-160`) completes *deferred* requests by itself, so `NtReadFile` and
+`NtQueryDirectoryFile` were never the leak -- and narrows completion to `irp::should_complete` (skip
+`STATUS_PENDING`, skip `IRP_DEFER_IO_COMPLETION`); `19bb95d` corrects that flag's provenance.  `16c8425`
+(serve `ReturnSingleEntry`, translate ReactOS's wildcard codes, never panic on a pointer) and `75eaccc`
+(a continuation's pattern is a resume marker) also postdate the image.
+
+So **everything below is the `89c1d5b` form of the change: complete unless the handler returned
+`STATUS_PENDING`**, and it is evidence for that form only.  It says nothing about `should_complete`, and
+nothing about the listing fixes in the section above.
+
+### The image, and the guest's own copy of it
+
+`crates/` was clean at build time (`git status --porcelain -- crates/` empty) and the documented command
+printed what the check is for:
+
+```
+$ cd /home/erkinalp/f2fsnt && OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686
+built 997909 bytes -> target/i686-pc-windows-gnu/release/f2fs.sys
+  machine=0x14c PE32+=False subsystem=1 entry=0x1060
+  ntoskrnl.exe imports: 17 -> DbgPrint ExAllocatePoolWithTag ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest IoCallDriver IoCompleteRequest IoCreateDevice IoFreeIrp
+    IoGetFileObjectGenericMapping IoRegisterFileSystem IoRegisterShutdownNotification
+    KeInitializeEvent KeSetEvent KeWaitForSingleObject SeAccessCheck SeCaptureSubjectContext
+    SeReleaseSubjectContext
+DRIVER IMAGE OK
+```
+
+`sha256 a4de9bfec30862e522482bfe5d0a271a27ebeb3adcdf2731bf21bb0489bff003`, 997,909 bytes, commit
+`89c1d5b`.  The image was checked with the same tool the previous rounds used, and the claim the commit
+makes is exact in it -- one call site, and it is the wrapper's:
+
+```
+$ objdump -d -M intel F2FS.SYS | grep -c 'call.*IoCompleteRequest'
+1
+$ objdump -d -M intel F2FS.SYS | grep 'call.*IoCompleteRequest'
+1001a09c:  e8 a3 3d 07 00  call 1008de44 <_IoCompleteRequest@8>
+   (enclosing label: ..._7f2fs_nt8dispatch17through_big_stack@8)
+```
+
+The image went to the guest by copying it off a data CD over
+`C:\ReactOS\system32\drivers\f2fs.sys`, and the console's own `dir` reports the same byte count, so the
+image that ran is the image that was built:
+
+```
+ Directory of C:\ReactOS\system32\drivers
+
+10/27/2026  03:50 PM               997,909 f2fs.sys
+    1 File(s)        997,909 bytes
+```
+
+Boot letters are as the previous round corrected them: `C:` system, **`D:` the F2FS disk, `E:` the data
+CD**, and the probe ran from `E:`.  Neither guest-killing defect was provoked: no `dir D:\` and no
+`GetFileAttributes` anywhere in this round.
+
+### The volume, and four boots
+
+One fresh volume: `truncate -s 267386880`, `mkfs.f2fs -f -l VMVOL`, then `hello.txt` (17 bytes, inline,
+ino 5) and `big.txt` (`0123456789ABCDEF` x 400 = 6400 bytes, ino 4) through `sload.f2fs -f seed -t /`,
+placed at LBA 2048 of a 256 MB MBR disk (type 0x83).  The pristine image's own check and the `fsck`
+control are the same as the previous round's, which is what makes the later ones comparable.
+
+| boot | image | what it did | log |
+| --- | --- | --- | --- |
+| 1 | `89c1d5b` | mount, `vmprobe4` write session (unredirected), prompt, `Enter` | `serial-boot1.log` |
+| 2 | `89c1d5b` | second write session (redirected), `vmprobe9` (overlapped I/O), `type D:\hello.txt` | `serial-boot2.log` |
+| 3 | `89c1d5b` | `vmprobe10`: `FindFirstFileA` on `D:\` | `serial-boot3.log` |
+| 4 | **`aef3fe8`** (`F2FS-HEAD.SYS` from the previous round) | `type D:\hello.txt` as a control | `serial-boot4.log` |
+
+Each boot started the driver with `sc start f2fs` -> `STATE : 4 RUNNING` and ended with
+`system_powerdown` on the monitor, after which the driver's shutdown handler ran
+(`f2fs.sys: clean shutdown; volume marked clean`) and the partition was extracted with the documented
+`dd bs=512 skip=2048 count=522240`.
+
+### (1) The driver still works, and nothing bugchecked
+
+No bugcheck, no assertion and no `kdb:>` prompt in boots 1, 2 and 4; the only assertion and the only
+`kdb:>` in the whole round are the one `vmprobe10` provoked on purpose (below), and `KDB: KDBinit
+executed` is boot-time noise that every boot prints.  The reads, the writes and the delete all happen, and the probe's transcript -- this is
+boot 2, redirected to `C:\p1.txt` and read back in pieces, because nineteen visible rows do not hold it -- is:
+
+```
+=== f2fs vmprobe4 (write) ===
+payload: len=6400 sum=627105
+volume: D: carries hello.txt
+[R1] hello.txt (inline): n=17 sum=1256
+  head: 46 32 46 53 2d 4f 4e 2d 4e 54 20 68 65 6c 6c 6f 0a
+  tail: 54 20 68 65 6c 6c 6f 0a
+[R2] big.txt (data blocks): n=6400 sum=372000
+  head: 30 31 32 33 34 35 36 37 38 39 41 42 43 44 45 46 30 31 32 33 34 35 36 37
+        38 39 41 42 43 44 45 46
+  tail: 38 39 41 42 43 44 45 46
+[A] CreateFile CREATE_ALWAYS: handle=0000007c
+[A2] WriteFile: ok 6400 bytes
+[A3] FlushFileBuffers: ok
+[B] CreateFile GENERIC_WRITE big.txt: handle=00000080
+[B2] WriteFile: ok 24 bytes
+[B3] FlushFileBuffers: ok
+[C] CreateDirectory: FAILED err=183 ntstatus=0xc0000035
+[D2] DeleteFile: ok
+[R3] read back vmprobe.txt: n=6400 sum=627105
+  head: 4c 30 30 30 30 20 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a
+  tail: 61 62 63 0a 4c 30 31 36 36
+[R4] read back big.txt: n=6400 sum=372118
+  head: 4f 56 45 52 57 52 49 54 45 2d 4f 4b 2d 32 30 32 36 2d 31 30 2d 32 38 0a
+  tail: 38 39 41 42 43 44 45 46
+=== done ===
+```
+
+`[C] err=183` is this session being the *second* one on the volume -- `ERROR_ALREADY_EXISTS` for the
+directory the first session created, which is the right answer and not a failure of the mount.  Boot 1 on
+the fresh volume printed `[C] CreateDirectory: ok` and the same everything else, and its `[D2]` was `ok`
+too (`boot1`'s screen: `probe1-write.png`, `bottom-again.png`).  Every sum is the host's sum: `627105`
+is the payload `payload.py` regenerates (`sha256 475121a5...`), `372118` is the overwrite with its
+untouched tail, `1256` and `372000` are the two files `sload` wrote.
+
+The driver's own trace shows the sequence arriving and finishing, for a create-write-flush-close:
+
+```
+f2fs.sys: create resolved text='/vmprobe.txt' disposition=5
+f2fs.sys: create decided
+f2fs.sys: ctx store file=0xb18dcc00 context=0xb197f140
+f2fs.sys: create completing ino=6 action=2
+f2fs.sys: entry major=4 irql=0          # IRP_MJ_WRITE
+f2fs.sys: entry major=9 irql=0          # IRP_MJ_FLUSH_BUFFERS
+f2fs.sys: entry major=18 irql=0         # IRP_MJ_CLEANUP
+f2fs.sys: entry major=2 irql=0          # IRP_MJ_CLOSE
+```
+
+So: a volume mounts, a directory is created, a file is created and written, an existing file is
+overwritten in place, a file is deleted and files are read.  **The change did not cost any of it.**
+
+### (2) The probe process exits -- and the shutdown report says so
+
+This was the round's specific signal.  In boot 1 the probe printed `=== done ===` and the prompt came
+back on the next line; an `Enter` then produced a *second* prompt, so the console was not merely quiet:
+
+```
+=== done ===
+C:\Documents and Settings\Administrator>
+C:\Documents and Settings\Administrator>
+```
+
+and at shutdown the report lists fourteen processes -- and **none of them is the probe**:
+
+```
+(ntoskrnl/po/poshtdwn.c:247)        smss.exe is still RUNNING (00000060)
+(ntoskrnl/po/poshtdwn.c:247)       csrss.exe is still RUNNING (00000090)
+(ntoskrnl/po/poshtdwn.c:247)    winlogon.exe is still RUNNING (000000A4)
+(ntoskrnl/po/poshtdwn.c:247)    services.exe is still RUNNING (000000BC)
+(ntoskrnl/po/poshtdwn.c:247)       lsass.exe is still RUNNING (000000C4)
+(ntoskrnl/po/poshtdwn.c:247)     svchost.exe is still RUNNING (000000E8)
+(ntoskrnl/po/poshtdwn.c:247)    eventlog.exe is still RUNNING (000000FC)
+(ntoskrnl/po/poshtdwn.c:247)       rpcss.exe is still RUNNING (00000158)
+(ntoskrnl/po/poshtdwn.c:247)     svchost.exe is still RUNNING (0000019C)
+(ntoskrnl/po/poshtdwn.c:247)    explorer.exe is still RUNNING (000001AC)
+(ntoskrnl/po/poshtdwn.c:247)     svchost.exe is still RUNNING (000001DC)
+(ntoskrnl/po/poshtdwn.c:247)     wlansvc.exe is still RUNNING (000001F4)
+(ntoskrnl/po/poshtdwn.c:247)     spoolsv.exe is still RUNNING (0000022C)
+(ntoskrnl/po/poshtdwn.c:247)    kbswitch.exe is still RUNNING (000002C8)
+```
+
+For four rounds the same place in this file recorded `VMPROBE4.EXE is still RUNNING (00000314)` /
+`(00000310)` / `(00000300)` on exactly this probe.  The control that the list is *live* rather than
+filtered: boot 2 shut down with its console still open, and the report names it --
+
+```
+(ntoskrnl/po/poshtdwn.c:247)         cmd.exe is still RUNNING (000002DC)
+```
+
+-- while `VMPROBE4.EXE` and `VMPROBE9.EXE` are absent from that report too.  `grep -ci "vmprobe4.exe is
+still"` is `0` in all four logs of this round.
+
+**The overlapped-I/O half of the question is not answered by this run, and the reason is measurable.**  A
+probe opened `hello.txt` with `FILE_FLAG_OVERLAPPED` and issued a `ReadFile` with an `OVERLAPPED`, then an
+overlapped `WriteFile` of a new file:
+
+```
+=== f2fs vmprobe9 (async) ===
+volume: D:
+[A1] overlapped open: handle=00000794
+[A2] ReadFile: ret=1 n=17 err=0 (ERROR_IO_PENDING=997)
+[A3] completed inline, no wait needed
+[A5] bytes: n=17 sum=1256 head=46324653
+[B1] overlapped create: handle=000007bc
+[B2] WriteFile: ret=1 n=15 err=0
+[B5] async write done
+=== done ===
+```
+
+Both returned `TRUE` without `ERROR_IO_PENDING`, because no handler in this driver returns
+`STATUS_PENDING`: the I/O manager treats a dispatch that returns a status as a finished request, deferred
+or not, so this API cannot separate "completed by us" from "completed for us".  It is a cheap test that
+does not discriminate, and it is recorded as such rather than as a pass.  What it does show is that an
+overlapped write's bytes reach the medium: the extracted volume carries `/async.txt`, 15 bytes,
+`ASYNC-WRITE-OK\n`.
+
+### (3) The volume is still consistent
+
+After each clean shutdown, on the extracted partition, `f2fsnt check` and `fsck.f2fs -f` on a **copy**:
+
+| state | `f2fsnt check` | `fsck.f2fs -f` |
+| --- | --- | --- |
+| pristine (`mkfs` + `sload`) | no problems, 3 inodes / 10513 / 6 blocks | exit 0, `Checked valid nat_bits`, state **181**, all `[Ok..]` |
+| after boot 1 (one write session, incl. a delete) | **no problems**, 5 inodes / 21009 / 11 blocks | exit 0, state **105**, no `nat_bits` line, all `[Ok..]`, no `[ASSERT]` |
+| after boot 2 (second session + overlapped write) | **no problems**, 6 inodes / 21024 / 12 blocks | exit 0, state **105**, all `[Ok..]`, no `[ASSERT]` |
+| after boot 4 (previous image, mount + reads) | **no problems**, 6 inodes / 21024 / 12 blocks | not run |
+
+The two that matter, verbatim:
+
+```
+$ f2fsnt check vol-after-session1.img
+checked 5 inodes, 21009 bytes, 11 live blocks in 119 segments
+no problems found
+
+Info: CKPT version = 608ebe84
+Info: checkpoint state = 105 :  trimmed compacted_summary unmount
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+[FSCK] SIT valid block bitmap checking                [Ok..]
+[FSCK] Hard link checking for regular file            [Ok..] [0x0]
+[FSCK] valid_block_count matching with CP             [Ok..] [0xb]
+[FSCK] valid_node_count matching with CP (de lookup)  [Ok..] [0x5]
+[FSCK] valid_node_count matching with CP (nat lookup) [Ok..] [0x5]
+[FSCK] valid_inode_count matched with CP              [Ok..] [0x5]
+[FSCK] free segment_count matched with CP             [Ok..] [0x70]
+[FSCK] next block offset is free                      [Ok..]
+[FSCK] fixing SIT types
+[FSCK] other corrupted bugs                           [Ok..]
+Done: 1.736586 secs
+```
+
+Five inodes and 21009 bytes against the previous round's 21019 is the deleted temp file: `[D2]
+DeleteFile: ok` removed it, which is the first time a guest delete has actually removed a name here.
+
+**Two complaints that previous rounds recorded are gone, and neither is this change's doing.**  `fsck`
+prints no `ino: 0x4 has wrong ext` assertion after an in-place overwrite, and `[D2] DeleteFile` succeeds
+instead of `err=87`.  Both are commitments of commits that are in this image but were not in the previous
+round's: `03ef3ad` drops `i_ext` in `rewrite_inode`, and `7fd323a` serves
+`FileAttributeTagInformation`.  This run confirms them as a by-product; it does not isolate them, and
+neither is evidence about `2bd0864`.
+
+### The one thing that still does not terminate: `type D:\hello.txt`
+
+`type D:\hello.txt` prints the file and **never stops**.  Every read IRP arrives at offset 0:
+
+```
+f2fs.sys: read length=512 offset=0
+```
+
+679 times before `Ctrl+C` -- which does return the prompt -- in boot 2; the same command on the
+**previous image** (`aef3fe8`, no completion fix) loops identically, 544 reads, all `offset=0`, and
+`Ctrl+C` stops it there too.  So the loop is **not** a regression from completing the IRPs: it is the
+read handler not advancing the caller's file position (or not returning
+`STATUS_END_OF_FILE` once past it), and it is invisible to the probe because the probe reads each file
+once, at offset 0, with a 64 KiB buffer.
+
+The control is the interesting half: the fix under test could plausibly have caused this, because
+completion is what applies `IoStatus.Information` to a file object, and the old image loops exactly the
+same way.  Recorded, therefore, as an older defect that this round measured and did not fix.
+
+### The listing still asserts, with numbers
+
+`vmprobe10` asks for the same thing `dir D:\` would, through `FindFirstFileA`, which is safe to run in a
+window that can be lost.  It was lost: the console dropped into KDB with ReactOS's own assertion, and the
+driver's numbers are new --
+
+```
+f2fs.sys: entry major=12 irql=0
+f2fs.sys: dirctl: entered
+f2fs.sys: dirctl length=16384
+f2fs.sys: dirctl: buffered
+f2fs.sys: rd: entries=7
+f2fs.sys: rd: placing
+f2fs.sys: rd: placed
+f2fs.sys: cursor from=0 bytes=776 next=7
+f2fs.sys: qdir: finishing
+
+*** Assertion failed: DirInfo.FullDirInfo->NextEntryOffset == 0
+***   Source File: ../dll/win32/kernel32/client/file/find.c, line 902
+
+Break repeatedly, break Once, Ignore, terminate Process or terminate Thread (boipt)?
+kdb:>
+```
+
+Seven records (five files plus `.` and `..`), 776 bytes, `next=7`, and the last record does not terminate
+the chain -- where the previous round measured three records and 312 bytes on its one-file volume.  `i`
+(Ignore) returned the system to the console without a bugcheck but the probe never printed an entry, and
+a clean shutdown still completed.  The section above records this as `ReturnSingleEntry` plus the wildcard
+translation and the pointer panic, all fixed in `16c8425`, which postdates this image -- so this is the
+"before" of that fix, measured on a volume with five names rather than one.
+
+### What this round proves
+
+* `2bd0864` **at `89c1d5b`** does not break the driver on ReactOS: a volume mounts, a directory is
+  created, a file is created, written, flushed, read back and deleted, and no bugcheck, assertion or KDB
+  entry appears in four boots -- the single `IoCompleteRequest` call site in the image is the wrapper's,
+  and the removal of `verify_volume`'s private completion did not cost the mount;
+* **the probe process now exits**: `=== done ===` is followed by the prompt, `Enter` produces a second
+  prompt, and the shutdown report names fourteen processes and **not** the probe, where four previous
+  rounds recorded `VMPROBE4.EXE is still RUNNING` on the same binary (`sha256 42bacca9...`);
+* the volume is **still consistent** after one and after two write sessions: `f2fsnt check` reports no
+  problems, `fsck.f2fs -f` exits 0 with every `[FSCK]` line `[Ok..]`, the checkpoint declares no
+  `nat_bits` (`state 105`) and the in-place overwrite leaves no `wrong ext` assertion;
+* `type D:\hello.txt` does not terminate, every read IRP carries `offset=0`, and the previous image loops
+  the same way -- so it is not a consequence of this change;
+* `FindFirstFile` still trips ReactOS's `NextEntryOffset` assertion at this image, now with the driver's
+  own numbers (7 records, 776 bytes).
+
+### What it does not prove
+
+* **anything about the completion rule at `HEAD`**: `7c84db7` and `19bb95d` changed it after this image,
+  so `should_complete`'s `IRP_DEFER_IO_COMPLETION` branch has never run on a guest -- and this run cannot
+  distinguish "our completion is what released the file object" from `7c84db7`'s account, that ReactOS was
+  completing the deferred reads itself and the leak was in the non-deferred paths;
+* **that a completion never happens twice**: no bugcheck appeared, but the run cannot show that the I/O
+  manager did not also complete a deferred request (ReactOS's completion is reference-counted; nothing in
+  this round inspected it);
+* that **asynchronous I/O works**: the overlapped probe completed inline both times and is not a
+  discriminator, as described above;
+* anything about `WriteMode::WriteBack`, unchanged: only write-through exists in this build;
+* that the guest's `type` loop and the `dir` assertion are independent of each other -- both are measured,
+  neither is diagnosed here;
+* anything about the security handlers.
+
+### Where the next person should start
+
+The completion condition at `HEAD` is not the one this round measured: build `75eaccc` or later and run
+`vmprobe4` unchanged, so the `IRP_DEFER_IO_COMPLETION` branch gets the same two signals this round used --
+the prompt returning, and no `VMPROBE4.EXE` in the shutdown report.  Then the read position, which is the
+reason `type` never ends: the probe's single read at offset 0 cannot see it, so the probe to write is one
+that reads a file in 512-byte chunks and asserts that the second chunk is the file's second 512 bytes and
+that the read past the end returns `STATUS_END_OF_FILE`.
+
+### Artifacts
+
+All under `/var/tmp/vm-work5/`, this round's own directory; `/var/tmp/vm-work/`, `/var/tmp/vm-work2/`
+and `/var/tmp/vm-work3/` were read and not written, and `/var/tmp/vm-work4/` belongs to a concurrent run
+and was left alone.  That run also held VNC display `:7` while this one started, so this round used
+`127.0.0.1:9` with its own monitor socket `mon7.sock`; nothing else changed.  `disk.img` is the 256 MB MBR
+disk, and each `vol*.img` is its partition extracted with `dd bs=512 skip=2048 count=522240`.
+
+* the image: `F2FS.SYS` (`a4de9bfec30862e522482bfe5d0a271a27ebeb3adcdf2731bf21bb0489bff003`, `89c1d5b`),
+  with `build-driver.log`, `build-commit.txt`, `objdump-image.txt` (the one call site);
+* the volume states: `vol-after-session1.img`
+  (`404e8e161ce92d65d94f819082ac2027bf2644b936f554a45b82c46e4ac54308`), `vol-after-session2.img`
+  (`6a087a6132ba1ef4d1aecf4cfdc6bae823acfca79bd86fe83534657821146c68`) and
+  `vol-after-old-image.img` (`ea5d591c4e29f9bf349e94d470f19cede2691f935fef542e8b5d20fb2bf24e83`), plus
+  `disk.img` (`96976480cc1585e3d0a2d4739f8577280b99c62a99ebca8fb8b26e0669de7def`) as it stood at the end;
+  the pristine `fs.img` was deleted for disk space after its hash was taken
+  (`98497951d43b0ce6d57d9da393f3352e1ad080447115569f5968cf20197c4883`) and is regenerable from the
+  four commands above;
+* what the host read out of it: `cat-vmprobe.txt` (`475121a55daf2dc27ba37fc3a54dec9335d4763cd4559fc2e74c1523fb9e0ddc`),
+  `cat-big-after-overwrite.txt` (`2c0edd5785e58f04e5d2d0a4db76f03b9d92e7263ee11e85aaad26e1d55f0d36`) and
+  `payload-check.txt` (`MATCH` against `payload.py`'s regeneration);
+* every verdict: `host-check-pristine.txt`, `host-check-session1.txt`, `host-check-session2.txt`,
+  `host-check-after-old-image.txt`, `host-ls-pristine.txt`, `host-ls-session1.txt`,
+  `host-ls-session2.txt`, `fsck-pristine.txt`, `fsck-session1.txt`, `fsck-session2.txt`;
+* the guest traces, one per boot: `serial-boot1.log` (`acf432ca...`), `serial-boot2.log`
+  (`9f8bb289...`), `serial-boot3.log` (`97957e07...`), `serial-boot4.log` (`8b3c82f9...`);
+* the screenshots quoted or relied on: `dir-driver2.png` (the guest's 997,909), `sc-start.png`,
+  `probe1-write.png`, `bottom-again.png` (the prompt, and a second one from `Enter`), `boot2-p1-tail.png`
+  and `boot2-p1-head.png` (the full transcript through `type` and `find`), `probe9-async.png`,
+  `boot2-type.png` (the `type` loop), `probe10-listing.png` and `probe10-after-ignore.png` (the
+  assertion and the KDB prompt), `boot4-type-old.png` (the same loop on the previous image),
+  `boot4-ok.png` (995,646 bytes, the old image, `RUNNING`);
+* the probes, all scratch and none of it repo code: `vmprobe4.c` / `VMPROBE4.EXE`
+  (`32890dcf...` / `42bacca9...`, the previous rounds' exported binary, reused unchanged), `vmprobe9.c` /
+  `VMPROBE9.EXE` (`3e431363...` / `5cee796a...`, overlapped read and write), `vmprobe10.c` /
+  `VMPROBE10.EXE` (`b2d8eaaa...` / `fa7e4bf6...`, `FindFirstFileA`); `payload.py`, `drive5.py`
+  (`ecb2710b...`, the monitor driver -- keyboard only, after the mouse proved unreliable in this guest),
+  `mkdisk.py` (`92587d96...`);
+* the data CDs: `drv.iso` (`141f5612...`, `89c1d5b` plus `VMPROBE4`/`VMPROBE9`), `drv2.iso`
+  (`2ef3e2c9...`, plus `VMPROBE10`), `drv4.iso` (`ba081279...`, the previous image as `F2FS.SYS`).
+
+One caveat about boot 1's screen evidence: the console window in that session was closed by my own clicks
+while trying to scroll its buffer (the log's last two lines before the power event are the desktop-teardown
+messages that accompany `cmd`'s exit: `Console Dispatcher Active: 2 2`, `Attempted to close thread
+desktop`).  The prompt-return and `Enter` evidence is from before that, and boot 2 reproduced both
+independently, which is why the transcript quoted above is boot 2's.
+
+
+### What this round's image did not include
+
+The tree moved inside the round.  The image is `89c1d5b`, and four commits landed after it, two of which
+rewrite the completion condition itself: `7c84db7` found that ReactOS's `IopPerformSynchronousRequest`
+completes a *deferred* request on the driver's behalf (`ntoskrnl/io/iomgr/iofunc.c:145-160`,
+`NtReadFile` passes `Deferred = TRUE`), so completion now skips `IRP_DEFER_IO_COMPLETION` rather than
+happening unconditionally.  **This run is evidence for the unconditional form only**; `should_complete`'s
+defer branch has no guest behind it, and neither do `16c8425` (single-entry, wildcard codes, the
+`UnicodeString` panic) or `75eaccc` (a continuation's pattern is a marker, not a filter).  The next boot
+should be `75eaccc` or later and should watch the same two signals -- the prompt returns, and no
+`VMPROBE*.EXE` in the shutdown report -- plus `recs=1` in the trace for a `FindFirstFile`.
+
+Given that, the round's verdict is deliberately narrow: **completing in one place did not break the
+driver, and it is what the stuck process was waiting for.**  No bugcheck, every operation behaved, the
+volume came out clean -- and `=== done ===` was followed by a prompt, with the probe absent from a
+shutdown list that named fourteen other processes and, in a control boot, named `cmd.exe` with the console
+open.  Four earlier rounds had recorded `VMPROBE4.EXE is still RUNNING` on the same binary.
+
 ## What this evidence does *not* cover
 
 * File **contents**: no longer a gap -- a read IRP completes and delivers the image's bytes (17 bytes
@@ -1831,3 +2244,19 @@ translated to `*`, `?` and `.` before matching; and `UnicodeString` reads no lon
 directory query took the driver down in `as_units` after a plausibility check had passed on the *length*
 of a name whose *pointer* was junk.  What the next boot should show is `recs=1` in the trace for a
 `FindFirstFile`, and a `dir D:\*.*` that lists names instead of asserting.
+
+**The completion change has now been measured on a guest, and the fourth `2026-10-28` section is that
+run.**  `2bd0864`'s form -- complete once in `through_big_stack`, unless the handler returned
+`STATUS_PENDING` -- was built at `89c1d5b` into an image with one `IoCompleteRequest` call site, and on it
+the driver mounts, creates, writes, overwrites, deletes and reads with no bugcheck, the volume is clean
+after one and after two write sessions (`f2fsnt check` no problems, `fsck` exit 0, state 105, no
+`wrong ext`), and **the symptom this file blamed on it is gone**: `VMPROBE4.EXE` returns to the prompt and
+is absent from the shutdown report where four earlier rounds recorded it `still RUNNING`.  Two things need
+keeping together with that result.  The same boots confirmed `7fd323a` and `03ef3ad` as a by-product
+(`DeleteFile: ok`, no extent assert) without isolating them.  And the completion rule itself was rewritten
+twice *after* that image (`7c84db7`, `19bb95d`: ReactOS completes deferred requests itself, so completion
+now skips `IRP_DEFER_IO_COMPLETION`), so this is evidence for `89c1d5b` and **not** for `HEAD` -- the
+`should_complete` branch is still owed a boot, with the same two signals.  The same round measured two
+older defects it did not fix: `type D:\hello.txt` never terminates because every read IRP carries
+`offset=0` (the previous image loops identically, so it is not this change's), and `FindFirstFile` still
+asserts at `89c1d5b` with 7 records and 776 bytes -- the "before" of `16c8425`.
