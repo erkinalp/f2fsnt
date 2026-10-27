@@ -1,24 +1,40 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The NT-side entry points, over the *same* checking code the CLI runs.
+//! The NT-side entry points, over the *same* code the CLI runs.
 //!
 //! `fmifs.dll` loads a filesystem provider by name and decides what it is from its exports: `FormatEx` makes
-//! it a formatter, `ChkdskEx` a checker.  This crate exists to be those exports -- and deliberately not to
-//! contain any logic of its own.  A second implementation of the checker would be a second thing to be wrong;
-//! there is exactly one, in `f2fs-core`, and the CLI and this shim both call it.
+//! it a formatter, `ChkdskEx` a checker, and `format`, `chkdsk` and Disk Management all reach the filesystem
+//! through that one DLL.  This crate exists to be those exports -- and deliberately not to contain any logic of
+//! its own.  A second implementation of the checker or the formatter would be a second thing to be wrong;
+//! there is exactly one of each, and the CLI and this shim both call them (`f2fs_cli::check`,
+//! `f2fs_cli::format::run`).
 //!
-//! **What is not here yet**: the real `fmifs` callback protocol.  The genuine signatures take a
-//! `PFMIFSCALLBACK` and a message/format/callback triple, and the wrapper has to translate progress and error
-//! messages through it.  That translation is not written, so the exported names below are this crate's own and
-//! are prefixed to say so -- a DLL exporting `FormatEx` without honouring its contract would be worse than one
-//! that exports nothing, because `fmifs.dll` would believe it.
+//! # What is here
 //!
-//! What *is* verified: the crate links as an `i686-pc-windows-gnu` `cdylib`, a host `.exe` loads it under
-//! wine-9.0 with `LoadLibraryA`, and the verdict it returns agrees with `f2fsnt check` and with `fsck.f2fs` on
-//! clean, corrupted and unreadable images.  Commands and their output are in `README.md`.  Nothing has run on
-//! real Windows NT, and the link needs `link-user-mode.sh` because this directory inherits the driver's
-//! kernel flags from the parent workspace -- see the README for both.
+//! | export | shape | why |
+//! | --- | --- | --- |
+//! | `f2fs_uf2fs_check` | this crate's own, prefixed | the verdict path the earlier evidence covers |
+//! | `Format`, `FormatEx`, `Chkdsk`, `ChkdskEx` | the **documented** `fmifs.h:109-168` signatures | the names `fmifs.dll` exports and classifies |
+//! | `f2fs_uf2fs_provider_format`, `f2fs_uf2fs_provider_chkdsk` | the **measured** `PULIB_*` provider ABI | how ReactOS's `fmifs.dll` really calls a provider |
+//!
+//! The two shapes are not the same signature -- `PWCHAR` against `PUNICODE_STRING` in argument 1, and a
+//! different tail -- so one name cannot honour both.  `entry.rs` and `README.md` state which is which, and
+//! what remains unverified: **no `fmifs.dll` has ever loaded this DLL.**  The only caller is `host/`.
+//!
+//! # What is verified
+//!
+//! The crate links as an `i686-pc-windows-gnu` `cdylib`; a host `.exe` loads it under wine-9.0 with
+//! `LoadLibraryA`, calls every export by name through a `PFMIFSCALLBACK` that prints every message, and gets
+//! verdicts and statuses that a hardcoded answer could not produce (a formatted image the CLI then accepts; a
+//! corrupted image the checker then rejects).  Commands, transcript and the list of what was *not* exercised
+//! are in `README.md`.  Nothing has run on real Windows NT, and the link needs `link-user-mode.sh` because
+//! this directory inherits the driver's kernel flags from the parent workspace.
 
 use core::ffi::c_int;
+
+pub mod fmifs;
+mod chkdsk_cmd;
+mod entry;
+mod format_cmd;
 
 /// The result of a check, in the shape a caller can act on without parsing text.
 #[repr(C)]
