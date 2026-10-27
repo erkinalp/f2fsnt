@@ -76,12 +76,15 @@ accepting the volume without repair, and by `dump.f2fs` decoding the result
 independently.
 
 **The NT side is a working driver on ReactOS, and the table in [STATUS.md](STATUS.md) says exactly how
-far.**  It loads, registers, mounts a real `mkfs.f2fs` image, lists the root, opens and reads a file, and
-answers security requests by asking the kernel -- `docs/vm-evidence.md` is the transcript, and it is a
-transcript rather than a summary on purpose.
+far.**  It loads, registers, mounts a real `mkfs.f2fs` image, lists directories (with `dir`, `FindFirstFile`
+and pattern filters), reads and writes files -- a written file's bytes are read back by the host byte for
+byte after a clean shutdown and a reboot -- deletes by name, keeps the file position across sequential reads
+and seeks, reports a sane free-space figure, and answers security requests by asking the kernel.
+`docs/vm-evidence.md` is the transcript, and it is a transcript rather than a summary on purpose.
 
 What is *not* claimed: that it works on Windows.  ReactOS is the NT-family kernel it has run on, and no
-Windows kernel has loaded it.
+Windows kernel has loaded it.  `STATUS.md` also lists what is fixed but not yet confirmed on a guest, and
+what is open -- read it as the register, not this paragraph.
 
 The `IRP` and `IO_STACK_LOCATION` structures are **measured, not remembered**:
 `crates/f2fs-nt/src/irp.rs` holds them as byte arrays whose sizes, alignments and
