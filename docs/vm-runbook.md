@@ -99,21 +99,26 @@ to the boot-time set.  That is the next step, and it needs the installer, which 
 
 ## Two more traps found on the way
 
-7. **Rust `std` does not run on ReactOS 0.4.16.**  A `std` binary dies at startup with *"The procedure
+10. **Rust `std` does not run on ReactOS 0.4.16.**  A `std` binary dies at startup with *"The procedure
    entry point WaitOnAddress could not be located in api-ms-win-core-synch-l1-2-0.dll"* — ReactOS does
    not implement that Windows-8 synchronisation primitive.  The driver under test is `no_std` and
    unaffected, but every harness has to be **C**, or `no_std` Rust.
-8. **A raw-disk `ReadFile` needs a sector-aligned *buffer*, not just an aligned offset.**  Reading 8
+11. **A raw-disk `ReadFile` needs a sector-aligned *buffer*, not just an aligned offset.**  Reading 8
    bytes at 1024 out of a stack array failed with `ERROR_INVALID_PARAMETER`; the same read into a
    `__attribute__((aligned(4096)))` buffer returns the F2FS magic `10 20 f5 f2`.  `\\.\PhysicalDrive0`
    opens fine on ReactOS, which is how that was found.
 
 ## What has been proved in the VM so far
 
+This list is from the first round, when the progress was "the volume can be read at all".  It is kept
+because the order things became true is worth having; the **current** state is `STATUS.md` and the
+evidence is `docs/vm-evidence.md`, round by round.
+
 * ReactOS 0.4.16 boots the live environment under QEMU/KVM and runs a command prompt;
 * the F2FS disk attached as `ide0-hd0` is readable through `\\.\PhysicalDrive0`, and **its superblock
   at 1024 carries the F2FS magic** — checked by the guest, not by this host;
-* no drive letter is assigned to it, which is exactly right: nothing has claimed the volume yet.
+* no drive letter was assigned to it, which was exactly right at the time: nothing had claimed
+the volume yet.  A later round's driver does claim it, and the volume gets a letter.
 
 ## Why the live environment cannot load a driver, and what was tried
 
