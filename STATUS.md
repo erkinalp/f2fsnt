@@ -14,7 +14,7 @@ not, and how each claim is checked.
 | Mounts a real image | VM: mount returns `STATUS_SUCCESS` after reading superblock, checkpoint and SIT |
 | Opens the root (inode 3) | VM: `create completing ino=3 action=1` |
 | Enumerates the root | VM: `dir D:\` prints `Directory of D:\` with the entry table |
-| **Reading a file's data through NT** | VM: `type D:\hello.txt` -- the read IRP arrives, `read: ino=5 / mounted / inode / done`, and the console prints |
+| **Reaching a file's data through NT** | VM: `type D:\hello.txt` -- the create resolves inode 5, the read IRP arrives and completes (`read: ino=5 / mounted / inode / done`) ... **but the bytes are wrong**; see "What does not work yet" |
 | ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
 | Security requests are checked by the kernel | `IRP_MJ_QUERY/SET_SECURITY` call `SeAccessCheck` with the mask the request names; the driver image imports it on both targets (17 imports) |
 | `FILE_PERSISTENT_ACLS` **not** claimed | and there is a test asserting it is absent: the descriptor is enforced on the two security majors only, so advertising the flag would promise more than the data path keeps |
@@ -32,14 +32,29 @@ lands with it green.
 * **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
   `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`; the number printed
   is larger than any 256 MB volume can be, so either the cast or the value it casts is wrong.
-* **File data has not been read or written through the driver.**  `IRP_MJ_READ` and `IRP_MJ_WRITE` both
-  complete with `STATUS_SUCCESS`, but no test reads a file's contents through the driver and compares them
-  with the image.  Until that exists, "read+write path" is a claim about the core, not about NT.
-  Measured since: `type D:\hello.txt` -- a 17-byte file the host reads as `hello from linux` -- **hangs**
-  rather than printing, and the traces narrow it to the seam: the create **succeeds** with the right inode
-  (`create completing ino=5 action=1`, and `hello.txt` *is* inode 5 in that image) and then **no read IRP
-  arrives at all** -- there is no `entry major=3`.  So opening a file works and the read was never issued -- and **the cause was a double completion**
-  (see below), not the filesystem.
+* **A file read through the driver returns the wrong bytes.**  The read path itself works: `type
+  D:\hello.txt` issues the create, the read IRP arrives, and the serial log shows `read: ino=5 /
+  mounted / inode / done`.  What the console prints is not the file -- the guest shows a handful of
+  misaligned characters (`d l & £ Q V ♦` for a 17-byte `hello from linux`), i.e. the first character is
+  the *last* of the file and the rest is NUL-ish.  This used to be described here as "hangs, then no
+  read IRP arrives"; that was the double-completion bug, fixed, and what is left is a data-placement
+  defect in the read handler.  Screenshot and serial log: `/var/tmp/vm-work/b2copy.png`,
+  `serial-final.log`.
+* **A file cannot be opened for writing**, so `IRP_MJ_WRITE` is never reached.  `echo F2FS-WRITE-1 >
+  D:\hello.txt` prints `Can't redirect to file D:\hello.txt`, which is `CreateFile` failing, and no
+  `entry major=4` appears in any of the four serial logs.  A *directory* create does work (`create
+  resolved text='/newdir' disposition=2` and the directory appears), so the create path is not
+  uniformly broken -- the difference between a directory create and a file create-for-write is where
+  the bug is.  This is why "a write surviving a remount" is not merely untested: it cannot be
+  attempted yet.
+* **File data has never round-tripped through the driver.**  `IRP_MJ_READ` and `IRP_MJ_WRITE` both
+  complete with `STATUS_SUCCESS`, but nothing reads a file's contents through the driver and compares
+  them with the image, and the one attempt that did read returned the wrong bytes (above).  Until that
+  exists, "read+write path" is a claim about the core, not about NT.
+* **The volume stays *consistent* across a mount and a crash, which is not the same as durable.**
+  `fsck.f2fs` reports every counter `[Ok..]` after a mount followed by an abrupt QEMU kill, and after a
+  clean shutdown (`/var/tmp/vm-work/fsck-states.txt`).  Nothing was written in either case, so this
+  says the mount does not corrupt -- not that a write survives.
 * **`uf2fs.dll` exists and links, but is not yet a `fmifs` provider.**  The kernel driver is what mounts a
   volume; `nt-shim/` is the user-mode DLL that `fmifs.dll` would load, and it is verified under Wine 9.0: a
   host exe loads it and gets correct verdicts (counts equal to the Linux CLI's) on five images, including a
