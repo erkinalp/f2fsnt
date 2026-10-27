@@ -637,11 +637,146 @@ unsafe extern "system" fn directory_control(device: Pvoid, irp_ptr: Pvoid) -> NT
     }
 }
 
+/// `SECURITY_SUBJECT_CONTEXT`, held as bytes.
+///
+/// Its layout is the kernel's -- `{ ClientToken, ImpersonationLevel, PrimaryToken, ProcessAuditId }`,
+/// four pointer-width slots, 32 bytes on x86-64 and 16 on i386, measured with the same probe as
+/// `majors::SECURITY_SUBJECT_CONTEXT_SIZE`.  Nothing here reads a field: the driver only ever hands
+/// its address to [`ffi::SeCaptureSubjectContext`] and [`ffi::SeAccessCheck`].
+#[repr(C, align(8))]
+struct SubjectContext {
+    bytes: [u8; majors::SECURITY_SUBJECT_CONTEXT_SIZE],
+}
+
+impl SubjectContext {
+    fn zeroed() -> Self {
+        Self { bytes: [0; majors::SECURITY_SUBJECT_CONTEXT_SIZE] }
+    }
+
+    fn as_mut_ptr(&mut self) -> Pvoid {
+        self.bytes.as_mut_ptr().cast()
+    }
+}
+
+/// `IRP.RequestorMode`: `KernelMode` (0) or `UserMode` (1), in one byte.
+///
+/// # Safety
+/// `irp` must be the live `IRP` the I/O manager passed to a handler of this driver.
+unsafe fn requestor_mode(irp: Pvoid) -> u8 {
+    // SAFETY: `RequestorMode` is a `CCHAR` inside the IRP, at the offset `majors` records and
+    // `the_measured_security_layout_is_the_compilers` pins.  The IRP is live for the request.
+    unsafe { *irp.cast::<u8>().add(majors::IRP_REQUESTOR_MODE) }
+}
+
+/// A `u32` member of the current stack location, at a measured offset.
+fn stack_u32(stack: &IoStackLocation, at: usize) -> Option<u32> {
+    let bytes = stack.all_bytes().get(at..at + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// A pointer member of the current stack location, at a measured offset.
+fn stack_pointer(stack: &IoStackLocation, at: usize) -> Option<Pvoid> {
+    let width = core::mem::size_of::<usize>();
+    let bytes = stack.all_bytes().get(at..at + width)?;
+    Some(usize::from_le_bytes(bytes.try_into().ok()?) as Pvoid)
+}
+
+/// Asks the kernel whether this request's subject may have `required` access to the file's
+/// security descriptor, and refuses with the kernel's own status when it may not.
+///
+/// This is the whole point of the two security majors.  NT does not check a handle's rights for
+/// you: `NtSetSecurityObject` derives a required mask from the request and asks the object manager
+/// for it, and for a *file* that mask is whatever the file system granted at open.  A file system
+/// that grants everything -- which is what this driver does today, because `IRP_MJ_CREATE` performs
+/// no access check -- therefore lets any caller rewrite any file's permissions.  The only honest
+/// way to close that without changing the create path is to ask the kernel directly, per request,
+/// which is what this does: `READ_CONTROL` to read the descriptor, `WRITE_DAC` to change the DACL,
+/// `WRITE_OWNER` to change the owner or group, `ACCESS_SYSTEM_SECURITY` for the SACL, mapped from
+/// the request's own `SECURITY_INFORMATION` by [`majors::query_security_access`] and
+/// [`majors::set_security_access`].
+///
+/// **The descriptor checked is the descriptor reported**: `perform::query_security` builds it from
+/// the inode, so the DACL a caller reads and the DACL the access check is measured against are the
+/// same bytes from the same function.  A driver that advertised one descriptor and enforced another
+/// would be worse than one that advertised none.
+///
+/// Two rules are worth stating because they are choices:
+///
+/// * **it fails closed.**  If the descriptor cannot be read there is nothing to check, and an
+///   unchecked security request is exactly what this gate exists to refuse; the handler therefore
+///   answers with the read's status rather than proceeding;
+/// * **a kernel-mode request is not gated here**, because `SeAccessCheck` grants kernel mode
+///   everything itself (`ntoskrnl/se/accesschk.c`: `if (AccessMode == KernelMode) { *GrantedAccess =
+///   DesiredAccess | PreviouslyGrantedAccess; return TRUE; }`).  Passing the mode through rather
+///   than short-circuiting keeps one authority for the rule.
+///
+/// What this does **not** do is enforce the descriptor on the data path: `IRP_MJ_CREATE`,
+/// `IRP_MJ_READ`, `IRP_MJ_WRITE` and the query majors still consult no security descriptor.  That is
+/// why the volume does not advertise `FILE_PERSISTENT_ACLS`; see the comment on `facts_of` in
+/// `perform.rs` for the evidence and for what would have to change first.
+///
+/// # Safety
+/// `irp_ptr` must be a live `IRP` for a request this driver is handling, and `volume` the volume
+/// that request is for.  Runs at `PASSIVE_LEVEL`, where `SeCaptureSubjectContext` may be called.
+unsafe fn authorize_security(
+    irp_ptr: Pvoid,
+    volume: &VolumeContext,
+    ino: u32,
+    required: u32,
+) -> Result<usize, NTSTATUS> {
+    if required == 0 {
+        // A `SECURITY_INFORMATION` mask of zero names no part of the descriptor: there is nothing to
+        // disclose and nothing to change, so there is nothing to protect.  The same decision is
+        // stated once, in `majors::security_verdict`, and this early return only keeps the kernel
+        // from being asked about a request with no desired access.
+        return Ok(0);
+    }
+    // The descriptor this driver reports, into a stack buffer sized by the mapping's own maximum
+    // (`the_security_buffer_holds_what_the_mapping_writes`).
+    let mut descriptor = [0u8; majors::SECURITY_DESCRIPTOR_MAX];
+    let length = match crate::perform::query_security(volume, ino, &mut descriptor) {
+        Ok(length) => length,
+        // Fail closed: no descriptor, no check, no operation.
+        Err(status) => return Err(status),
+    };
+    let mode = unsafe { requestor_mode(irp_ptr) };
+    let mut subject = SubjectContext::zeroed();
+    let mut granted: ffi::ULONG = 0;
+    let mut status: NTSTATUS = ffi::STATUS_ACCESS_DENIED;
+    // SAFETY: the subject context is a live local the kernel initialises, the descriptor is a live
+    // local the kernel only reads, `SeAccessCheck` locks and unlocks an unlocked context itself
+    // (`if (!SubjectContextLocked) SeLockSubjectContext(...)`), and the out-parameters outlive the
+    // call.  `IoGetFileObjectGenericMapping` returns the kernel's own const mapping.
+    let allowed = unsafe {
+        ffi::SeCaptureSubjectContext(subject.as_mut_ptr());
+        let allowed = ffi::SeAccessCheck(
+            descriptor.as_mut_ptr().cast(),
+            subject.as_mut_ptr(),
+            0, // `SubjectContextLocked`: captured just now, never locked.
+            required,
+            0, // `PreviouslyGrantedAccess`: this is a check of the DACL itself.
+            core::ptr::null_mut(), // `Privileges`: optional, and null the way the reference FSDs pass it.
+            ffi::IoGetFileObjectGenericMapping(),
+            u32::from(mode),
+            &mut granted,
+            &mut status,
+        );
+        ffi::SeReleaseSubjectContext(subject.as_mut_ptr());
+        allowed != 0
+    };
+    majors::security_verdict(required, allowed, status).map(|()| length)
+}
+
 /// Serves `IRP_MJ_SET_SECURITY`.
 ///
-/// The descriptor is parsed and applied by `perform::set_security`, which writes only the parts the mask
-/// names and refuses what a POSIX mode cannot represent.  This handler is the plumbing: find the
-/// descriptor the caller sent, hand it over, complete with the result.
+/// The descriptor is parsed and applied by `perform::set_security`, which writes only the parts the
+/// mask names and refuses what a POSIX mode cannot represent.  This handler is the plumbing: read
+/// the mask and the descriptor from `Parameters.SetSecurity`, ask the kernel whether the caller may
+/// change what it named, hand the descriptor over, complete with the result.
+///
+/// The gate comes **before** the descriptor is read or parsed: an unauthorised caller learns nothing
+/// about the file's security, and a malformed descriptor from an unauthorised caller is
+/// `STATUS_ACCESS_DENIED` rather than a hint about what the parser accepts.
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP`.
@@ -650,22 +785,34 @@ unsafe extern "system" fn set_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTATU
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let information = stack.set_security_information();
-    // The descriptor's own header says how long it is; `SeLengthSid`-style walking is not needed because
-    // the I/O manager hands a self-relative descriptor whose ACL and SIDs follow the header.
-    let raw = stack.set_security_descriptor();
-    if raw.is_null() {
-        return unsafe { fail(irp, ffi::STATUS_INVALID_SECURITY_DESCR) };
-    }
+    // `Parameters.SetSecurity` is `{ SECURITY_INFORMATION SecurityInformation; PSECURITY_DESCRIPTOR
+    // SecurityDescriptor; }` -- the mask first, the descriptor one pointer behind it, measured in
+    // `majors`.  Reading the descriptor from the arm's *first* slot takes the mask for a pointer,
+    // which is what this handler used to do.
+    let Some(information) = stack_u32(stack, majors::SET_SECURITY_INFORMATION) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
     let Some(context) = (unsafe { FileContext::from_fs_context_mut(file_context_of(stack)) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     let Some(volume) = (unsafe { volume_context_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    // SAFETY: the IRP is live, and the volume is the one this device extension holds.
+    if let Err(status) = unsafe {
+        authorize_security(irp_ptr, volume, context.ino, majors::set_security_access(information))
+    } {
+        return unsafe { fail(irp, status) };
+    }
+    let Some(raw) = stack_pointer(stack, majors::SET_SECURITY_DESCRIPTOR) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    if raw.is_null() {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_SECURITY_DESCR) };
+    }
     // SAFETY: the header and everything it points at are readable while the request is handled, and the
     // length comes from the descriptor's own DACL offset plus its size.
-    let Some(descriptor) = (unsafe { descriptor_bytes(raw.cast()) }) else {
+    let Some(descriptor) = (unsafe { descriptor_bytes(raw) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_SECURITY_DESCR) };
     };
     match crate::perform::set_security(volume, context.ino, information, descriptor) {
@@ -702,7 +849,13 @@ unsafe fn descriptor_bytes<'a>(raw: *const c_void) -> Option<&'a [u8]> {
 ///
 /// The descriptor comes from the inode through `perform::query_security`, which is tested against a
 /// formatted volume -- so this handler is only the IRP plumbing around a mapping that is already known to
-/// say what the filesystem stores.
+/// say what the filesystem stores, plus the kernel's permission to read it.
+///
+/// `Parameters.QuerySecurity` is `{ SECURITY_INFORMATION SecurityInformation; ULONG
+/// POINTER_ALIGNMENT Length; }` -- **the mask first**, which is the opposite of the neighbouring
+/// `QueryDirectory` arm this handler used to borrow its length offset from.  Reading the length at
+/// the first slot read the mask instead, so every query asked for a one-to-fifteen-byte buffer and
+/// failed.  `majors::QUERY_SECURITY_LENGTH` is the measured slot.
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP`.
@@ -711,14 +864,28 @@ unsafe extern "system" fn query_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let length = stack.security_length() as usize;
+    let Some(information) = stack_u32(stack, majors::QUERY_SECURITY_INFORMATION) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(length) = stack_u32(stack, majors::QUERY_SECURITY_LENGTH) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
     let Some(context) = (unsafe { FileContext::from_fs_context_mut(file_context_of(stack)) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     let Some(volume) = (unsafe { volume_context_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+    // The gate comes before the buffer is touched, so an unauthorised caller gets a refusal rather
+    // than a byte count -- the descriptor's own length is itself information about the file.
+    // SAFETY: the IRP is live, and the volume is the one this device extension holds.
+    let checked = match unsafe {
+        authorize_security(irp_ptr, volume, context.ino, majors::query_security_access(information))
+    } {
+        Ok(length) => length,
+        Err(status) => return unsafe { fail(irp, status) },
+    };
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length as usize) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     match crate::perform::query_security(volume, context.ino, buffer) {
@@ -726,7 +893,12 @@ unsafe extern "system" fn query_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
             irp::finish(irp, ffi::STATUS_SUCCESS, written);
             ffi::STATUS_SUCCESS
         }
-        Err(status) => unsafe { fail(irp, status) },
+        Err(status) => {
+            // `STATUS_BUFFER_TOO_SMALL` is how a caller learns how large a buffer to allocate, and
+            // the size belongs in the byte count -- the gate has just measured the descriptor.
+            irp::finish(irp, status, majors::query_security_failure_information(status, checked));
+            status
+        }
     }
 }
 

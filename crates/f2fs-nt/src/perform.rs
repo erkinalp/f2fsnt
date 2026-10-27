@@ -829,14 +829,35 @@ pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::
         label,
         file_system_name: "F2FS".encode_utf16().collect(),
         // Case-sensitive, case-preserving, carries extended attributes (which this project writes and
-        // verifies), and **persists ACLs** -- the flag is `FILE_PERSISTENT_ACLS`, 0x0000_0008, and it is
-        // claimed now for the first time because it is finally true: `IRP_MJ_QUERY_SECURITY` and
-        // `IRP_MJ_SET_SECURITY` both exist and a descriptor written through one reads back through the
-        // other, which is what `security_round_trips_through_the_nt_layer` asserts.
+        // verifies), and **does not claim `FILE_PERSISTENT_ACLS`**.
         //
-        // `FILE_NAMED_STREAMS` stays absent: F2FS has no alternate data streams, and a driver that claimed
-        // it would be handing callers a surface it cannot serve.
-        attributes: 0x0000_0001 | 0x0000_0002 | 0x0000_0008 | 0x0080_0000,
+        // `FILE_PERSISTENT_ACLS` (0x0000_0008) is Windows' promise that a file system *preserves and
+        // enforces* ACLs -- that is the wording Windows' own `fsutil fsinfo` prints for the bit
+        // (`base/applications/cmdutils/fsutil/fsinfo.c`), and the SDK's.  This driver now does the
+        // second half *for the two security majors only*: `IRP_MJ_QUERY_SECURITY` and
+        // `IRP_MJ_SET_SECURITY` ask the kernel's `SeAccessCheck` for `READ_CONTROL`, `WRITE_DAC`,
+        // `WRITE_OWNER` or `ACCESS_SYSTEM_SECURITY` before they read or change anything (see
+        // `dispatch::authorize_security`).  It still does not do either half in full:
+        //
+        //   * **enforcement** -- no other path consults a descriptor.  `IRP_MJ_CREATE` performs no
+        //     access check, so a caller can open any file for any access, and then read or write it.
+        //     That is the path an application's ACLs are *for*, and it is the one that would have to
+        //     work before this attribute means anything;
+        //   * **preservation** -- `SET_SECURITY` reduces a DACL to `i_mode` (and refuses anything a
+        //     POSIX mode cannot express, rather than approximating), and `QUERY_SECURITY` re-derives
+        //     the descriptor from those bits.  A DACL that is not exactly the mode's three-class
+        //     form therefore does not survive, and neither do its ACE order, its SIDs or its flags.
+        //
+        // The attribute is how an application *discovers* the capability, so advertising it while
+        // those two gaps exist would be worse than omitting it: an application would show a security
+        // editor for ACLs the driver cannot keep.  It was claimed once, in 63d11cb, on the argument
+        // that a written descriptor reads back -- which is a round-trip test, not the promise.  The
+        // claim was withdrawn here, and `majors`' `the_volume_does_not_claim_persistent_acls` holds it
+        // withdrawn until the create path enforces a descriptor and a descriptor survives a write.
+        //
+        // `FILE_NAMED_STREAMS` stays absent for the same reason: F2FS has no alternate data streams,
+        // and a driver that claimed it would be handing callers a surface it cannot serve.
+        attributes: 0x0000_0001 | 0x0000_0002 | 0x0080_0000,
         component_name_limit: f2fs_core::layout::F2FS_NAME_LEN as u32,
         total_units: sb.geometry.block_count,
         available_units: u64::from(sit.free_segment_count())

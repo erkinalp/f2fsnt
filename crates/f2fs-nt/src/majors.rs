@@ -134,9 +134,9 @@ pub const MAJORS: &[Major] = &[
     Major { code: 0x12, name: "IRP_MJ_CLEANUP", state: Dispatch::Implemented,
         why: "completes without doing anything, and the why matters: a delete is immediate, so nothing is pending, and share access is not tracked, so nothing is released" },
     Major { code: 0x14, name: "IRP_MJ_QUERY_SECURITY", state: Dispatch::Implemented,
-        why: "synthesise a DACL from i_mode, i_uid and i_gid" },
+        why: "answers with the descriptor the inode's mode maps to, after the kernel's SeAccessCheck grants READ_CONTROL (or ACCESS_SYSTEM_SECURITY for the SACL and label) for the parts the request names; the volume does not claim FILE_PERSISTENT_ACLS, because no path except these two majors enforces the descriptor" },
     Major { code: 0x15, name: "IRP_MJ_SET_SECURITY", state: Dispatch::Implemented,
-        why: "the SD -> POSIX ACL synthesis; see docs/nt-integration.md" },
+        why: "applies only the parts the SECURITY_INFORMATION mask names, after SeAccessCheck grants WRITE_DAC, WRITE_OWNER or ACCESS_SYSTEM_SECURITY for exactly those parts; what it stores is the mode the DACL maps to, which is why the volume does not advertise persistent ACLs" },
     Major { code: 0x1b, name: "IRP_MJ_PNP", state: Dispatch::Scaffold,
         why: "volume arrival and removal" },
 ];
@@ -162,6 +162,202 @@ pub const IRP_MN_VERIFY_VOLUME: u8 = 0x02;
 pub const IRP_MN_LOAD_FILE_SYSTEM: u8 = 0x03;
 /// `IRP_MN_QUERY_DIRECTORY`.
 pub const IRP_MN_QUERY_DIRECTORY: u8 = 0x01;
+
+// -------------------------------------------------------------------------------------------
+// The two security majors: what the kernel's access check is asked, and where the request's
+// fields are.
+//
+// `IRP_MJ_QUERY_SECURITY` and `IRP_MJ_SET_SECURITY` are the only majors whose answer is a
+// *permission*.  A caller may read a descriptor only with `READ_CONTROL`, change a DACL only with
+// `WRITE_DAC`, change the owner or group only with `WRITE_OWNER`, and touch the SACL only with
+// `ACCESS_SYSTEM_SECURITY`; the decision belongs to the kernel's `SeAccessCheck`, not to this
+// driver.  The rules below are the reference FSD's own (`drivers/filesystems/ntfs_new/security.c`
+// in the ReactOS/LiberNT tree, which gates exactly these bits on exactly these mask names), and
+// the values are measured rather than remembered: every `ACCESS_MASK` and `SECURITY_INFORMATION`
+// constant here is `#define`d identically in LiberNT's `sdk/include/xdk/setypes.h` and in ReactOS
+// master's, and identical again in the mingw-w64 `winnt.h` this crate is compiled against --
+// `READ_CONTROL 0x00020000L`, `WRITE_DAC 0x00040000L`, `WRITE_OWNER 0x00080000L`,
+// `ACCESS_SYSTEM_SECURITY 0x01000000L`, `SACL_SECURITY_INFORMATION 0x00000008L`.
+// -------------------------------------------------------------------------------------------
+
+/// `READ_CONTROL`: read an object's `SECURITY_DESCRIPTOR`.
+pub const READ_CONTROL: u32 = 0x0002_0000;
+/// `WRITE_DAC`: change an object's DACL.
+pub const WRITE_DAC: u32 = 0x0004_0000;
+/// `WRITE_OWNER`: change an object's owner or group.
+pub const WRITE_OWNER: u32 = 0x0008_0000;
+/// `ACCESS_SYSTEM_SECURITY`: read or change an object's SACL.
+pub const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+/// `SACL_SECURITY_INFORMATION`.
+pub const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
+/// `LABEL_SECURITY_INFORMATION`: the mandatory integrity label.
+///
+/// A label is an ACE type inside the SACL, so reading one costs `ACCESS_SYSTEM_SECURITY`.  What
+/// changing one costs is a policy the reference FSD states rather than the header: `ntfs_new` puts
+/// `LABEL_SECURITY_INFORMATION` with `WRITE_OWNER`, and that is what [`set_security_access`] does.
+pub const LABEL_SECURITY_INFORMATION: u32 = 0x0000_0010;
+
+/// `KernelMode`, as both `KPROCESSOR_MODE` and `IRP.RequestorMode` spell it (measured: 0).
+pub const KERNEL_MODE_REQUESTOR: u8 = 0;
+/// `UserMode` (measured: 1).
+pub const USER_MODE_REQUESTOR: u8 = 1;
+
+/// The access an `IRP_MJ_QUERY_SECURITY` request needs, from the parts it names.
+///
+/// `OWNER`, `GROUP` and `DACL` are all read with `READ_CONTROL`; the SACL -- and therefore the
+/// integrity label inside it -- is a separate right, and is *not* implied by `READ_CONTROL` on any
+/// NT, which is why the two are accumulated rather than chosen between.
+#[must_use]
+pub const fn query_security_access(information: u32) -> u32 {
+    let mut required = 0;
+    if information
+        & (crate::perform::OWNER_SECURITY_INFORMATION
+            | crate::perform::GROUP_SECURITY_INFORMATION
+            | crate::perform::DACL_SECURITY_INFORMATION)
+        != 0
+    {
+        required |= READ_CONTROL;
+    }
+    if information & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION) != 0 {
+        required |= ACCESS_SYSTEM_SECURITY;
+    }
+    required
+}
+
+/// The access an `IRP_MJ_SET_SECURITY` request needs, from the parts it names.
+///
+/// The owner, the group and the label are `WRITE_OWNER`; the DACL is `WRITE_DAC`; the SACL is
+/// `ACCESS_SYSTEM_SECURITY`.  **The three are independent on purpose**: a mask that carries a DACL
+/// and no owner must not be refused because the caller could not change the owner, and a mask that
+/// carries an owner and no DACL must not silently be given DACL rights.  Collapsing them would be
+/// the one mistake this handler must not make.
+#[must_use]
+pub const fn set_security_access(information: u32) -> u32 {
+    let mut required = 0;
+    if information
+        & (crate::perform::OWNER_SECURITY_INFORMATION
+            | crate::perform::GROUP_SECURITY_INFORMATION
+            | LABEL_SECURITY_INFORMATION)
+        != 0
+    {
+        required |= WRITE_OWNER;
+    }
+    if information & crate::perform::DACL_SECURITY_INFORMATION != 0 {
+        required |= WRITE_DAC;
+    }
+    if information & SACL_SECURITY_INFORMATION != 0 {
+        required |= ACCESS_SYSTEM_SECURITY;
+    }
+    required
+}
+
+/// The verdict a checked security request hands back to its handler.
+///
+/// Three cases, and each of them is a decision rather than a default:
+///
+/// * **nothing named, nothing to check** -- a mask of zero asks for no part of the descriptor, so
+///   there is nothing to protect and the request proceeds.  Refusing it would deny a request that
+///   cannot disclose or change anything;
+/// * **granted** -- the kernel said yes;
+/// * **denied** -- the kernel's own status is passed through when it produced one (a bad
+///   impersonation level is `STATUS_BAD_IMPERSONATION_LEVEL`, not `STATUS_ACCESS_DENIED`), and a
+///   refusal with no status becomes `STATUS_ACCESS_DENIED` rather than `STATUS_SUCCESS`, which is
+///   the one answer a denial must never turn into.
+pub fn security_verdict(required: u32, granted: bool, kernel_status: i32) -> Result<(), i32> {
+    if required == 0 || granted {
+        return Ok(());
+    }
+    if kernel_status == crate::status::STATUS_SUCCESS {
+        Err(crate::status::STATUS_ACCESS_DENIED)
+    } else {
+        Err(kernel_status)
+    }
+}
+
+/// The byte count a **failed** `IRP_MJ_QUERY_SECURITY` reports.
+///
+/// NT's callers size a security buffer in two steps: ask, be refused with
+/// `STATUS_BUFFER_TOO_SMALL`, read the required size out of `IoStatus.Information`, and ask again.
+/// The size therefore belongs in the byte count on that one status and nowhere else -- reporting it
+/// with a failure that has no size would look like bytes transferred.
+#[must_use]
+pub fn query_security_failure_information(status: i32, checked: usize) -> usize {
+    if status == crate::status::STATUS_BUFFER_TOO_SMALL {
+        checked
+    } else {
+        0
+    }
+}
+
+/// `IRP.RequestorMode`, measured at 64 on x86-64.
+///
+/// Measured the way `tools/nt-offsets` measures everything -- a C compiler asked for `offsetof`
+/// against `ddk/ntddk.h`, both architectures -- and pinned by
+/// `the_measured_security_layout_is_the_compilers`.
+#[cfg(target_pointer_width = "64")]
+pub const IRP_REQUESTOR_MODE: usize = 64;
+/// `IRP.RequestorMode`, measured at 32 on i386.
+#[cfg(target_pointer_width = "32")]
+pub const IRP_REQUESTOR_MODE: usize = 32;
+
+/// `Parameters.QuerySecurity.SecurityInformation`: the **first** member of its arm.
+///
+/// This was believed to be `Parameters.QuerySecurity.Length`'s slot, and it is not: the structure
+/// is `{ SECURITY_INFORMATION SecurityInformation; ULONG POINTER_ALIGNMENT Length; }` -- in the
+/// target kernel's own `iotypes.h`, in ReactOS master's, and in the mingw-w64 `wdm.h` this crate is
+/// compiled against.  Reading a length at the first slot returned the mask instead, so every query
+/// was refused with `STATUS_BUFFER_TOO_SMALL` for a one-to-fifteen-byte buffer; see
+/// [`QUERY_SECURITY_LENGTH`] and `the_measured_security_layout_is_the_compilers`.
+#[cfg(target_pointer_width = "64")]
+pub const QUERY_SECURITY_INFORMATION: usize = 8;
+/// `Parameters.QuerySecurity.SecurityInformation`, measured at 4 on i386.
+#[cfg(target_pointer_width = "32")]
+pub const QUERY_SECURITY_INFORMATION: usize = 4;
+
+/// `Parameters.QuerySecurity.Length`: one pointer past the information mask, because the header
+/// gives it `POINTER_ALIGNMENT`.
+#[cfg(target_pointer_width = "64")]
+pub const QUERY_SECURITY_LENGTH: usize = 16;
+/// `Parameters.QuerySecurity.Length`, measured at 8 on i386.
+#[cfg(target_pointer_width = "32")]
+pub const QUERY_SECURITY_LENGTH: usize = 8;
+
+/// `Parameters.SetSecurity.SecurityInformation`: again the first member of its arm.
+///
+/// The same mistake lived here: the descriptor was read at the arm's first slot, which is the mask
+/// -- so `SET_SECURITY` would have treated a mask of `3` as a pointer and read a descriptor from a
+/// low address.  `the_measured_security_layout_is_the_compilers` pins both slots.
+#[cfg(target_pointer_width = "64")]
+pub const SET_SECURITY_INFORMATION: usize = 8;
+/// `Parameters.SetSecurity.SecurityInformation`, measured at 4 on i386.
+#[cfg(target_pointer_width = "32")]
+pub const SET_SECURITY_INFORMATION: usize = 4;
+
+/// `Parameters.SetSecurity.SecurityDescriptor`, one pointer past the mask.
+#[cfg(target_pointer_width = "64")]
+pub const SET_SECURITY_DESCRIPTOR: usize = 16;
+/// `Parameters.SetSecurity.SecurityDescriptor`, measured at 8 on i386.
+#[cfg(target_pointer_width = "32")]
+pub const SET_SECURITY_DESCRIPTOR: usize = 8;
+
+/// `sizeof(SECURITY_SUBJECT_CONTEXT)`, the structure `SeCaptureSubjectContext` fills.
+///
+/// 32 bytes on x86-64 and 16 on i386, measured the same way.  The driver only ever hands its
+/// address to the kernel, so its size is the only thing this crate needs to know about it.
+#[cfg(target_pointer_width = "64")]
+pub const SECURITY_SUBJECT_CONTEXT_SIZE: usize = 32;
+/// `sizeof(SECURITY_SUBJECT_CONTEXT)`, measured at 16 on i386.
+#[cfg(target_pointer_width = "32")]
+pub const SECURITY_SUBJECT_CONTEXT_SIZE: usize = 16;
+
+/// How large a buffer the security handlers use for a descriptor.
+///
+/// The descriptors this driver produces come from [`crate::security::Descriptor::from_mode`],
+/// which emits at most three `ACCESS_ALLOWED_ACE`s (one per POSIX class) over two `S-1-22-*` SIDs,
+/// and `the_security_buffer_holds_what_the_mapping_writes` requires that the widest descriptor it
+/// can emit fits.  A descriptor that does not fit is refused rather than truncated, so this being
+/// too small fails closed.
+pub const SECURITY_DESCRIPTOR_MAX: usize = 256;
 
 #[cfg(test)]
 mod tests {
@@ -307,4 +503,294 @@ mod tests {
         );
     }
 
+    // -------------------------------------------------------------------------------------
+    // The security majors.
+    // -------------------------------------------------------------------------------------
+
+    /// Which `ACCESS_MASK` each `SECURITY_INFORMATION` part costs.
+    ///
+    /// The reference FSD's own mapping (`ntfs_new/security.c`), stated as a table so that a change
+    /// to it is a failing test rather than a quiet widening.  The negative assertions are the
+    /// point: `DACL` must **not** be reachable with `READ_CONTROL` on the write side (that would let
+    /// a reader rewrite the DACL), and `OWNER` must not need `WRITE_DAC` (that would refuse an
+    /// owner change to a caller who legitimately has `WRITE_OWNER` and no DACL right).
+    #[test]
+    fn each_security_information_part_costs_its_own_access() {
+        use crate::perform::{DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+        // Query: the DACL, owner and group are all read with READ_CONTROL.
+        for information in [
+            OWNER_SECURITY_INFORMATION,
+            GROUP_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        ] {
+            assert_eq!(
+                query_security_access(information),
+                READ_CONTROL,
+                "query of {information:#x} is a READ_CONTROL request"
+            );
+        }
+        // The SACL (and the label inside it) is ACCESS_SYSTEM_SECURITY, and READ_CONTROL does not
+        // imply it: a mask naming both parts must ask for both rights.
+        assert_eq!(query_security_access(SACL_SECURITY_INFORMATION), ACCESS_SYSTEM_SECURITY);
+        assert_eq!(query_security_access(LABEL_SECURITY_INFORMATION), ACCESS_SYSTEM_SECURITY);
+        assert_eq!(
+            query_security_access(DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION),
+            READ_CONTROL | ACCESS_SYSTEM_SECURITY,
+            "both parts named, both rights required"
+        );
+        assert_eq!(query_security_access(0), 0, "nothing named, nothing required");
+
+        // Set: the DACL is WRITE_DAC and nothing else.
+        assert_eq!(set_security_access(DACL_SECURITY_INFORMATION), WRITE_DAC);
+        assert_ne!(
+            set_security_access(DACL_SECURITY_INFORMATION),
+            READ_CONTROL,
+            "a DACL write is not a read right"
+        );
+        // The owner and the group are WRITE_OWNER, and a DACL right is not required for them.
+        assert_eq!(set_security_access(OWNER_SECURITY_INFORMATION), WRITE_OWNER);
+        assert_eq!(set_security_access(GROUP_SECURITY_INFORMATION), WRITE_OWNER);
+        assert_ne!(
+            set_security_access(OWNER_SECURITY_INFORMATION),
+            set_security_access(DACL_SECURITY_INFORMATION),
+            "an owner change and a DACL change are different rights"
+        );
+        // The three are independent: a mask naming all of them needs all three.
+        assert_eq!(
+            set_security_access(
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION
+            ),
+            WRITE_OWNER | WRITE_DAC | ACCESS_SYSTEM_SECURITY
+        );
+        // The label is an SACL ACE, so changing one is a WRITE_OWNER operation (the reference FSD's
+        // rule), not an ACCESS_SYSTEM_SECURITY one.
+        assert_eq!(set_security_access(LABEL_SECURITY_INFORMATION), WRITE_OWNER);
+        assert_eq!(set_security_access(0), 0);
+    }
+
+    /// A denial becomes `STATUS_ACCESS_DENIED` and never `STATUS_SUCCESS`.
+    ///
+    /// This is the test that would catch the failure that matters most: a handler that "simplifies"
+    /// the verdict to a status passthrough would turn a kernel refusal with a zero status into
+    /// success, and the security descriptor would be handed over anyway.
+    #[test]
+    fn a_refused_security_request_never_becomes_success() {
+        use crate::status::{STATUS_ACCESS_DENIED, STATUS_INVALID_SECURITY_DESCR, STATUS_SUCCESS};
+
+        assert_eq!(security_verdict(READ_CONTROL, true, STATUS_SUCCESS), Ok(()));
+        assert_eq!(
+            security_verdict(READ_CONTROL, false, STATUS_ACCESS_DENIED),
+            Err(STATUS_ACCESS_DENIED)
+        );
+        // The kernel's own reason is passed through rather than flattened, so a caller can tell
+        // *why* it was refused.  (The value used here is the crate's own pinned status; the point
+        // is only that a produced status is not replaced by a generic one.)
+        assert_eq!(
+            security_verdict(WRITE_DAC, false, STATUS_INVALID_SECURITY_DESCR),
+            Err(STATUS_INVALID_SECURITY_DESCR)
+        );
+        // A refusal with no status is a refusal, not a success.
+        assert_eq!(security_verdict(WRITE_DAC, false, STATUS_SUCCESS), Err(STATUS_ACCESS_DENIED));
+        // A request that names no part of the descriptor has nothing to check -- and must not be
+        // denied for a check that was never made.
+        assert_eq!(security_verdict(0, false, STATUS_ACCESS_DENIED), Ok(()));
+    }
+
+    /// A refused query reports the buffer size the caller needs, and a failed one reports nothing.
+    ///
+    /// This is the two-call protocol every caller of `GetFileSecurity` uses: the refusal must carry
+    /// the required length, because that is the only place it can come from.
+    #[test]
+    fn a_small_buffer_tells_the_caller_what_to_allocate() {
+        use crate::status::{STATUS_BUFFER_TOO_SMALL, STATUS_OBJECT_NAME_NOT_FOUND};
+
+        assert_eq!(
+            query_security_failure_information(STATUS_BUFFER_TOO_SMALL, 132),
+            132,
+            "the size the gate measured travels in the byte count"
+        );
+        assert_eq!(
+            query_security_failure_information(STATUS_OBJECT_NAME_NOT_FOUND, 132),
+            0,
+            "a failure that is not about the buffer transfers nothing"
+        );
+    }
+
+    /// The offsets the two security handlers read, measured, and *not* the ones they used to read.
+    ///
+    /// Measured by compiling a probe against mingw-w64's `ddk/ntddk.h` for both architectures --
+    /// the `tools/nt-offsets` method -- and cross-checked here against two numbers the crate already
+    /// measured independently: `IOSL_PARAMS` (where `Parameters` begins) and the pointer width.
+    /// `IO_SECURITY_CONTEXT`, `IRP` and `SECURITY_SUBJECT_CONTEXT` were measured by the same probe.
+    ///
+    /// The `assert_ne!` is the bug this pins.  `Parameters.QuerySecurity` is
+    /// `{ SECURITY_INFORMATION SecurityInformation; ULONG POINTER_ALIGNMENT Length; }`, so its first
+    /// member is the *mask*, not the length -- and the handler used the `QueryDirectory` length
+    /// offset, which is that first member.  A query therefore asked `perform::query_security` for a
+    /// one-to-fifteen-byte buffer and always failed `STATUS_BUFFER_TOO_SMALL`; the same mistake on
+    /// the set side made a mask look like a `SECURITY_DESCRIPTOR *`.
+    #[test]
+    fn the_measured_security_layout_is_the_compilers() {
+        use core::mem::size_of;
+
+        let pointer = size_of::<usize>();
+        // Parameters begins at IOSL_PARAMS; both security arms put the information mask first.
+        assert_eq!(QUERY_SECURITY_INFORMATION, crate::measured::IOSL_PARAMS);
+        assert_eq!(SET_SECURITY_INFORMATION, crate::measured::IOSL_PARAMS);
+        // Length is pointer-aligned behind the mask, and the descriptor is one pointer behind it.
+        // Both `Parameters` arms begin on a pointer boundary (`IOSL_PARAMS` is 8 on x86-64 and 4 on
+        // i386), so "four bytes, then round up to the pointer width" is exactly one pointer width --
+        // which is why these two offsets are pointer-sized steps rather than the four bytes the
+        // neighbouring `QueryDirectory` arm uses for its length.
+        assert_eq!(QUERY_SECURITY_LENGTH, crate::measured::IOSL_PARAMS + pointer);
+        assert_eq!(SET_SECURITY_DESCRIPTOR, crate::measured::IOSL_PARAMS + pointer);
+        // The accessors this replaced read these slots.  If someone reintroduces
+        // `security_length()` or `set_security_descriptor()` in a security handler, one of these
+        // two equalities holds again and this test still passes -- so the *source* check in
+        // `the_security_handlers_ask_the_kernel_before_they_touch_anything` is what catches that.
+        assert_ne!(
+            QUERY_SECURITY_LENGTH, crate::measured::QD_LENGTH,
+            "QuerySecurity.Length is *not* the QueryDirectory length offset: the mask comes first"
+        );
+        assert_ne!(SET_SECURITY_DESCRIPTOR, crate::measured::CREATE_SECURITY, "nor is the descriptor the first slot");
+        assert_ne!(SET_SECURITY_INFORMATION, SET_SECURITY_DESCRIPTOR, "mask and descriptor are different slots");
+
+        // RequestorMode lives inside the IRP, before the current stack location.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(IRP_REQUESTOR_MODE, 64, "measured on x86-64");
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(IRP_REQUESTOR_MODE, 32, "measured on i386");
+        // Constant folds, and is checked as one: RequestorMode sits inside the IRP, before the
+        // stack pointer it hands out.
+        const _: () = assert!(IRP_REQUESTOR_MODE < crate::measured::IRP_STACK);
+        const _: () = assert!(IRP_REQUESTOR_MODE < crate::measured::IRP_SIZE);
+
+        // SECURITY_SUBJECT_CONTEXT is four pointer-width slots -- two tokens, the impersonation
+        // level and the process audit id -- and the driver only ever passes its address.
+        assert_eq!(SECURITY_SUBJECT_CONTEXT_SIZE, pointer * 4);
+    }
+
+    /// The buffer the security handlers use is large enough for the widest descriptor the driver
+    /// can emit -- and the check is against the builder, not against arithmetic.
+    #[test]
+    fn the_security_buffer_holds_what_the_mapping_writes() {
+        use crate::security::Descriptor;
+
+        // Every class set, a two-subauthority SID on each side, inheritance on: the widest thing
+        // `from_mode` can produce.
+        for (mode, uid, gid, inheritable) in [
+            (0o777u16, u32::MAX, u32::MAX, true),
+            (0o000, 0, 0, false),
+            (0o644, 1000, 1000, true),
+            (0o755, 0, 0, true),
+        ] {
+            let (bytes, _) = Descriptor::from_mode(mode, uid, gid, inheritable).encode();
+            assert!(
+                bytes.len() <= SECURITY_DESCRIPTOR_MAX,
+                "mode {mode:o} encodes to {} bytes, over the {SECURITY_DESCRIPTOR_MAX}-byte buffer",
+                bytes.len()
+            );
+        }
+    }
+
+    /// The source-level half: both handlers ask the kernel's access check before they touch a
+    /// descriptor, and neither reads the layout slots that were wrong.
+    ///
+    /// This is a weak oracle and it says so: the handlers are `#[cfg(windows)]`, so no test on this
+    /// host can execute one.  What it *can* do is fail when a handler is reverted to a stub (the
+    /// call disappears), when the capture/release pair is dropped, or when the measured offsets are
+    /// swapped back for the accessors that read the wrong slots -- which is exactly the regression
+    /// that shipped, since `perform`'s own tests cannot see the IRP at all.
+    #[test]
+    fn the_security_handlers_ask_the_kernel_before_they_touch_anything() {
+        let source = include_str!("dispatch.rs");
+
+        // The call into `ntoskrnl`, its subject-context capture and release, and the mapping the
+        // access check needs.
+        assert!(source.contains("ffi::SeAccessCheck("), "the gate must reach the kernel's SeAccessCheck");
+        assert!(
+            source.contains("ffi::SeCaptureSubjectContext("),
+            "a request has no subject context of its own; it must be captured"
+        );
+        assert!(
+            source.contains("ffi::SeReleaseSubjectContext("),
+            "every capture is released, or the token is leaked for the thread's lifetime"
+        );
+        assert!(
+            source.contains("ffi::IoGetFileObjectGenericMapping("),
+            "generic rights are mapped through the kernel's file-object mapping, not a local copy"
+        );
+
+        // Both handlers call the gate, and call it before handing anything to `perform`.
+        for handler in ["fn query_security(", "fn set_security("] {
+            let after = source
+                .split(handler)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{handler} is gone from dispatch.rs"));
+            let body = after.split("unsafe extern \"system\" fn ").next().unwrap_or(after);
+            assert!(
+                body.contains("authorize_security("),
+                "{handler} does not call the access-check gate: a stub would pass this test's \
+                 absence, which is why the assertion exists"
+            );
+        }
+
+        // And the wrong slots stay gone: these accessors read the arm's first member, which is the
+        // information mask, not the length or the descriptor.
+        for broken in ["security_length()", "set_security_descriptor()", "set_security_information()"] {
+            assert!(
+                !source.contains(broken),
+                "{broken} reads the wrong slot of its Parameters arm; use the measured offset"
+            );
+        }
+        // The *reads*, not merely a mention of the constant: a doc comment names these too, so a
+        // bare `contains` would pass while the handler read the wrong slot.
+        for read in [
+            "stack_u32(stack, majors::QUERY_SECURITY_INFORMATION)",
+            "stack_u32(stack, majors::QUERY_SECURITY_LENGTH)",
+            "stack_u32(stack, majors::SET_SECURITY_INFORMATION)",
+            "stack_pointer(stack, majors::SET_SECURITY_DESCRIPTOR)",
+        ] {
+            assert!(source.contains(read), "the handler must contain `{read}`");
+        }
+        // The refusal carries the size the caller has to allocate, or the two-call protocol stalls.
+        assert!(
+            source.contains("query_security_failure_information(status, checked)"),
+            "a refused query must report the required buffer size in the byte count"
+        );
+    }
+
+    /// The volume does not advertise a capability the driver does not honour.
+    ///
+    /// `FILE_PERSISTENT_ACLS` (0x0000_0008) is Windows' promise that a file system **preserves and
+    /// enforces** ACLs.  This driver does neither completely: `IRP_MJ_SET_SECURITY` reduces a DACL
+    /// to `i_mode` and the descriptor a query returns is re-derived from those bits, so a DACL is
+    /// preserved only as far as a POSIX mode can express it; and no path but the two security majors
+    /// consults a descriptor, so an open, a read or a write is never refused by one.  The attribute
+    /// is how an application discovers the capability, so claiming it would be worse than omitting
+    /// it.  When enforcement and preservation both exist, this test changes with them.
+    #[test]
+    fn the_volume_does_not_claim_persistent_acls() {
+        use f2fs_core::blockdev::VecDevice;
+
+        // `FILE_PERSISTENT_ACLS`, measured against `winnt.h` on both sides: LiberNT's and ReactOS's
+        // `setypes.h` and mingw-w64's `winnt.h` all say 0x00000008.
+        const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+
+        let device = VecDevice::zeroed(16384);
+        f2fs_core::format(&device, &f2fs_core::FormatOptions::default()).expect("format");
+        let facts = crate::perform::facts_of(&device).expect("the volume's facts");
+
+        assert_eq!(
+            facts.attributes & FILE_PERSISTENT_ACLS,
+            0,
+            "the driver must not advertise persistent ACLs while its only enforcement is in the two \
+             security majors and its only storage is the mode"
+        );
+        // And the flags it does advertise are still the ones the volume has: case-sensitive search,
+        // case-preserving names, and open-by-file-id.
+        assert_eq!(facts.attributes, 0x0080_0003, "the volume's attribute word");
+    }
 }

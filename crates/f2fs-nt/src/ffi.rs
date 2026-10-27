@@ -26,6 +26,11 @@ pub type ULONG = u32;
 pub type USHORT = u16;
 /// `POOL_TYPE`.
 pub type POOL_TYPE = u32;
+/// `BOOLEAN`, which is one byte and widens to a stack word as an argument.
+pub type BOOLEAN = u8;
+/// `KPROCESSOR_MODE`, a four-byte enum (`KernelMode` 0, `UserMode` 1).  `IRP.RequestorMode` holds
+/// the same values in one byte.
+pub type KPROCESSOR_MODE = u32;
 
 
 /// `NonPagedPool`: safe to touch at any IRQL, which driver metadata must be.
@@ -111,6 +116,53 @@ unsafe extern "system" {
         Exclusive: bool,
         DeviceObject: *mut PVOID,
     ) -> NTSTATUS;
+
+    /// Asks the kernel whether a security context may have the access it wants to an object.
+    ///
+    /// The ten arguments are measured twice over.  LiberNT's `ntoskrnl/ntoskrnl.spec:1481` and
+    /// ReactOS master's `ntoskrnl/ntoskrnl.spec` (the same line, `@ stdcall SeAccessCheck(ptr ptr
+    /// ptr long long ptr ptr long ptr ptr)`) both declare ten stack words, and both kernels'
+    /// `sdk/include/xdk/sefuncs.h` spell the same ten parameters out: descriptor, subject context,
+    /// whether that context is already locked, the desired and previously granted access, the
+    /// privilege set, the generic mapping, the access mode, and the two out-parameters.  The
+    /// compiler agrees: calling it from a probe against mingw-w64's `ddk/ntddk.h` produces the
+    /// undefined symbol `__imp__SeAccessCheck@40` on i686 -- 10 words, stdcall -- and the
+    /// undecorated `SeAccessCheck` on x86-64, which is what `scripts/make-ntoskrnl-def.py` turns
+    /// into an import.
+    ///
+    /// `Privileges` is **optional and passed as null**, the way the two in-tree reference FSDs pass
+    /// it (`drivers/filesystems/ntfs_new/create.c` and `btrfs/create.c`): the kernel only
+    /// dereferences it in the zero-desired-access branch, and the caller here never asks for zero
+    /// (an empty `SECURITY_INFORMATION` mask is not gated at all).  Passing a non-null out-pointer
+    /// would make the caller responsible for `SeFreePrivileges`, which this driver does not need.
+    pub fn SeAccessCheck(
+        SecurityDescriptor: PVOID,
+        SubjectSecurityContext: PVOID,
+        SubjectContextLocked: BOOLEAN,
+        DesiredAccess: ULONG,
+        PreviouslyGrantedAccess: ULONG,
+        Privileges: *mut PVOID,
+        GenericMapping: PVOID,
+        AccessMode: KPROCESSOR_MODE,
+        GrantedAccess: *mut ULONG,
+        AccessStatus: *mut NTSTATUS,
+    ) -> BOOLEAN;
+    /// Captures the calling thread's security context into the caller's
+    /// `SECURITY_SUBJECT_CONTEXT`, which is the input `SeAccessCheck` needs for a request that was
+    /// not a create (a create is handed one by the I/O manager).
+    ///
+    /// One argument, so `SeCaptureSubjectContext@4` on i386 -- measured the same way as
+    /// `SeAccessCheck`, and exported by both kernels (`ntoskrnl.spec:1492` in LiberNT,
+    /// `:1371` in ReactOS master).
+    pub fn SeCaptureSubjectContext(SubjectSecurityContext: PVOID);
+    /// Releases what [`SeCaptureSubjectContext`] captured.  Every capture is released: the context
+    /// holds references to the thread's tokens.
+    pub fn SeReleaseSubjectContext(SubjectSecurityContext: PVOID);
+    /// The generic-rights mapping for file objects, which an access check needs to turn
+    /// `GENERIC_READ` into the specific bits a DACL grants.
+    ///
+    /// Exported with no arguments (`IoGetFileObjectGenericMapping@0` on i386).
+    pub fn IoGetFileObjectGenericMapping() -> PVOID;
 }
 
 // The values are re-exported so the kernel-facing code keeps reading `ffi::STATUS_*`; they

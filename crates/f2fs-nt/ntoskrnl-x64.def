@@ -10,8 +10,12 @@ EXPORTS
     IoCompleteRequest
     IoCreateDevice
     IoFreeIrp
+    IoGetFileObjectGenericMapping
     IoRegisterFileSystem
     IoRegisterShutdownNotification
     KeInitializeEvent
     KeSetEvent
     KeWaitForSingleObject
+    SeAccessCheck
+    SeCaptureSubjectContext
+    SeReleaseSubjectContext
