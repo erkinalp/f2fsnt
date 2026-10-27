@@ -42,7 +42,16 @@ lands with it green.
   name_bytes)`, so `"."` is 96, `".."` is 104 and `"hello.txt"` is 112 -- and 96 + 104 + 112 = **312**,
   which is both what `place` says it wrote and what the serial trace prints as `IoStatus.Information`.  So
   the record builder and the reported length agree with each other and with the `BOTH_DIR` layout; the
-  disagreement is in how the caller walks the buffer, not in what was written.  **This bullet twice had the wrong shape**: it first said the record layout was
+  disagreement is in how the caller walks the buffer, not in what was written.
+
+  **A single cause may explain this, the listing names and the read bytes together.**  Every one of those
+  handlers took its buffer from `irp::buffer_of`, which preferred `UserBuffer` on a device created with
+  `DO_BUFFERED_IO` -- so what the driver filled and what the I/O manager handed to the caller were two
+  different buffers, and the caller received uninitialised pool.  That is a wrong length of bytes, a name
+  that is not there, and a `NextEntryOffset` that is not zero, all at once.  Fixed in `4475d87`; whether it
+  removes all three is exactly what a guest run has to say, and this bullet stays until one does.  The
+  "listing's entries have no names" bullet above is the same candidate and should be read together with
+  this one.  **This bullet twice had the wrong shape**: it first said the record layout was
   proven and the defect must be in ReactOS's display, then it blamed a possible information-class mismatch
   on my reading rather than on a measurement.  What is actually measured is the line above -- 312 bytes,
   three entries, no terminator seen -- and the candidates (what `IoStatus.Information` reports versus what
