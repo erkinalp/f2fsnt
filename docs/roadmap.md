@@ -93,6 +93,33 @@ deliberate and worth knowing: the writer cannot live in `VolumeContext` because 
 `PartialEq` + `Eq` and a `Writer` is neither; and `IRP_MJ_CLEANUP` commits on **every** handle close rather
 than only the last, which is more conservative than the design asked for.
 
+### The write path could not open the volume its own mount had dirtied
+
+Found on ReactOS on 2026-10-27, fixed the same night (`683158e`), and worth a section because the shape of
+the mistake is one this project keeps making: two correct decisions that are wrong together.
+
+`repair_at_mount` writes `checkpoint(false)` on every mount, so a mounted volume stops claiming to be
+cleanly unmounted -- which is the whole point of the dirty flag, and the previous round added it
+deliberately.  Every write path then called `Writer::open`, which refuses a volume that is not cleanly
+unmounted -- also deliberate, and the entry point that keeps a writer from committing over a crash it has
+not replayed.  Together: **the driver dirtied the volume on the way in and its own write path refused it on
+the way out.**  Every `CreateFile`, `WriteFile` and `CreateDirectory` answered `STATUS_NOT_IMPLEMENTED`,
+because `Error::Unsupported` maps to that status, so it read like a missing handler rather than a refusal.
+
+The test suite was green throughout, and the reason is the part to remember: each half was **pinned by a
+test and never joined**.  One test asserts the mount marks the volume dirty (and that `Writer::open` then
+fails); the write-path tests run on freshly formatted volumes, where the strict open succeeds.  Nothing
+asserted the state every real request is in.
+
+The fix is one helper -- `open_writer` opens through `Writer::open_repairing`, the entry point the mount
+uses, and the six production call sites go through it, while tests keep the strict open because a clean
+volume is the right subject there.  The new test walks the driver's actual chain (format, mount, write,
+commit, clean shutdown, remount, read back) and fails on the old behaviour with the guest's own error text,
+which is what makes it evidence rather than a description.
+
+The rule this earns, in one line: **when two components make opposite assumptions about a shared state, the
+test that matters is the one that puts them in the same room.**
+
 ### Which tree the driver is aimed at
 
 **LiberNT first, ReactOS buildability kept.**  Decided 2026-10-27.  The boot-stage reader went to
