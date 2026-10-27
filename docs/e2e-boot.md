@@ -508,4 +508,11 @@ would be circular).  Release went from **1 passed** here to **9**, and the inter
 recorded in "What changed once the driver spoke on the screen" predates the screen-level oracle, which is what
 converted journeys 12 and 13.
 
+Both numbers were re-measured on 2026-10-27 by building **both** configurations from the PR branch and running
+the whole suite against each -- `all` reports exactly those two lines.  The release binary was also asked
+directly, because a count does not show *why* it can pass: `strings -a freeldr.sys | grep -c "F2FS:"` is
+**0** (the TRACE channel really is compiled out) and `grep -c "f2fs: mounted"` is **1** (the `printf`
+channel really is there).  That pair is the load-bearing measurement behind "9 in release", and it is cheap
+enough for anyone doubting the number to repeat on any build.
+
 
