@@ -178,15 +178,27 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
 /// case-sensitive filesystem and the volume advertises `FILE_CASE_SENSITIVE_SEARCH`, so matching
 /// loosely here would return files the caller's own name lookups cannot open.
 ///
-/// The three legacy wildcards NT allows below `0x20` (`<`, `>`, `"`, which mean the same as `*`,
-/// `?` and `.`) are not implemented, and a pattern containing one matches literally.  That is a
-/// deliberate gap rather than an oversight: they exist for the 8.3 names this driver does not
-/// generate.
+/// The three legacy wildcard codes NT uses instead of the characters above are translated first:
+/// `<` is `*`, `>` is `?` and `"` is `.`.  They are **not** an 8.3 curiosity that can be skipped --
+/// an earlier version of this comment said they were, and called matching them literally a
+/// deliberate gap.  Measured on ReactOS: its `find.c` rewrites *every* pattern into this form
+/// (`*.*` becomes `*`, `*` before a dot becomes `<`, `?` becomes `>`, a dot becomes `"`), so a
+/// `dir` arrives as `<` and matched nothing at all -- zero records, `STATUS_NO_SUCH_FILE`, while a
+/// direct enumeration of the same directory was correct.  Translating them is what makes `dir` list
+/// the volume.
 #[must_use]
 pub fn matches(pattern: &str, name: &str) -> bool {
     // Iterative backtracking rather than recursion: a pattern of many `*`s against a long name is
     // a stack the caller controls, and this is a kernel-resident path.
-    let pattern: Vec<char> = pattern.chars().collect();
+    let pattern: Vec<char> = pattern
+        .chars()
+        .map(|c| match c {
+            '<' => '*',
+            '>' => '?',
+            '"' => '.',
+            other => other,
+        })
+        .collect();
     let name: Vec<char> = name.chars().collect();
     let (mut p, mut n) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
@@ -240,6 +252,7 @@ pub fn read_directory(
     from: u32,
     pattern: Option<&str>,
     buffer: &mut [u8],
+    single: bool,
 ) -> core::result::Result<Listing, i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
@@ -283,6 +296,14 @@ pub fn read_directory(
         }
         let inode = fs.inode(*entry_ino).map_err(map_error)?;
         records.push(crate::info::BothDirInformation::from_inode(&inode, *entry_ino, name));
+        // `ReturnSingleEntry` -- what `FindFirstFile` sets, and the caller gets one record and a chain
+        // that terminates on it (`dirquery::place` zeroes the last offset).  Answering with the whole
+        // directory anyway is not a wrong list, it is a protocol violation: ReactOS asserts
+        // `DirInfo.FullDirInfo->NextEntryOffset == 0` and kills the caller, which is exactly what `dir`
+        // did on this volume while a direct enumeration returned correct records.
+        if single {
+            break;
+        }
     }
     trace("rd: placing");
     let placed = crate::dirquery::place(&records, buffer);
@@ -1274,7 +1295,8 @@ mod tests {
     fn the_listing_records_carry_name_inode_and_type() {
         let mut state = state();
         let mut buffer = alloc::vec![0u8; 16384];
-        let listing = read_directory(&state, 3, 0, None, &mut buffer).expect("list the root");
+        let listing =
+            read_directory(&state, 3, 0, None, &mut buffer, false).expect("list the root");
         assert!(listing.information > 0, "the root has entries");
         let record = &buffer[..listing.information];
         let at = |i: usize, r: &[u8]| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
@@ -1301,6 +1323,43 @@ mod tests {
         assert_eq!(name, "dir");
         assert_ne!(ino, 3, "the child, not the root");
         assert_eq!(attributes & 0x10, 0x10, "FILE_ATTRIBUTE_DIRECTORY");
+    }
+
+    /// `ReturnSingleEntry` gets exactly one record, and its chain terminates there.
+    ///
+    /// `FindFirstFile` sets the flag, and a driver that returns the whole directory anyway is not
+    /// returning a wrong list -- it is breaking the protocol: ReactOS asserts
+    /// `DirInfo.FullDirInfo->NextEntryOffset == 0` on the buffer it got and kills the caller.  That is
+    /// what `dir D:\` did on this volume, while a direct enumeration of the same directory returned five
+    /// correct records.
+    #[test]
+    fn a_single_entry_query_gets_one_record_and_a_terminated_chain() {
+        let state = state();
+        let at = |i: usize, r: &[u8]| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
+
+        // The whole directory first, so the comparison below is against a real listing.
+        let mut all = alloc::vec![0u8; 16384];
+        let listed = read_directory(&state, 3, 0, None, &mut all, false).expect("list everything");
+        assert_ne!(at(0, &all), 0, "a multi-record chain continues past its first record");
+
+        // And now one record.
+        let mut one = alloc::vec![0u8; 16384];
+        let single = read_directory(&state, 3, 0, None, &mut one, true).expect("list one");
+        assert!(single.information > 0, "one entry is returned, not none");
+        assert_eq!(
+            at(0, &one),
+            0,
+            "a single-entry answer is one record with a zero terminator, which is what the caller asserts"
+        );
+        // One record's bytes, and no second record beyond it: the terminator is at offset 0, so anything
+        // past this record is not part of the chain.
+        assert!(
+            single.information < listed.information,
+            "the single answer is smaller than the full listing ({} vs {})",
+            single.information,
+            listed.information
+        );
+        assert_eq!(single.next_cursor, 1, "and the cursor moves by the one record written");
     }
 
     /// The descriptor a query returns is built from the inode, not from a default.
@@ -1680,6 +1739,20 @@ mod tests {
         // A pattern that is not a wildcard is an ordinary comparison.
         assert!(matches("name", "name"));
         assert!(!matches("name", "name2"));
+
+        // The legacy codes NT actually sends.  ReactOS's `find.c` rewrites every pattern into these, so a
+        // `dir` arrives as `<` -- and matching it literally matched nothing (zero records,
+        // STATUS_NO_SUCH_FILE), which is why `dir` died on a directory that enumerated correctly.
+        assert!(matches("<", "anything"), "`<` is `*`");
+        assert!(matches("<", ""));
+        assert!(matches("<\"txt", "hello.txt"), "`*.txt` arrives as `<` + `\"` + `txt`");
+        assert!(!matches("<\"txt", "hello.txt.bak"));
+        assert!(matches(">", "a"), "`>` is `?`, one character");
+        assert!(!matches(">", "ab"));
+        assert!(matches("h>.txt", "h1.txt"));
+        assert!(matches("\"txt", ".txt"), "`\"` is a dot");
+        // And the codes compose with the real wildcards.
+        assert!(matches("h<.txt", "hello.txt"));
     }
 
     /// Reading a file: the whole thing, a window into it, past its end, and the two refusals.

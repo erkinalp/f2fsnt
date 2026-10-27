@@ -12,6 +12,27 @@ EMIT(qv_class, offsetof(IO_STACK_LOCATION, Parameters.QueryVolume.FsInformationC
 EMIT(qd_length, offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory.Length))
 EMIT(qd_name, offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory.FileName))
 EMIT(qd_class, offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory.FileInformationClass))
+/* mingw's `IO_STACK_LOCATION.Parameters.QueryDirectory` stops at `FileIndex`; the NT struct continues
+   with two BOOLEANs.  The mirror below carries them, and the static assertions prove its first four
+   fields sit exactly where the header says -- so the two extras are a layout measurement rather than a
+   remembered offset. */
+struct qd_full {
+    ULONG Length;
+    PUNICODE_STRING FileName;
+    FILE_INFORMATION_CLASS FileInformationClass;
+    ULONG POINTER_ALIGNMENT FileIndex;   /* the header's alignment, or x86-64 disagrees */
+    BOOLEAN ReturnSingleEntry;
+    BOOLEAN RestartScan;
+};
+/* The header's offsets are absolute within IO_STACK_LOCATION; the mirror's are relative to itself. */
+#define QD_BASE ((unsigned long long)offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory))
+#define QD_REL(m) ((unsigned long long)offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory.m) - QD_BASE)
+_Static_assert(offsetof(struct qd_full, Length) == QD_REL(Length), "prefix");
+_Static_assert(offsetof(struct qd_full, FileName) == QD_REL(FileName), "prefix");
+_Static_assert(offsetof(struct qd_full, FileInformationClass) == QD_REL(FileInformationClass), "prefix");
+_Static_assert(offsetof(struct qd_full, FileIndex) == QD_REL(FileIndex), "prefix");
+EMIT(qd_single, offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory) + offsetof(struct qd_full, ReturnSingleEntry))
+EMIT(qd_restart, offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory) + offsetof(struct qd_full, RestartScan))
 EMIT(qd_index, offsetof(IO_STACK_LOCATION, Parameters.QueryDirectory.FileIndex))
 EMIT(dio_outlen, offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.OutputBufferLength))
 EMIT(dio_inlen, offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.InputBufferLength))

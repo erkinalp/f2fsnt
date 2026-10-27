@@ -49,6 +49,14 @@ off_qd_name:
 	.align 8
 off_qd_class:
 	.quad	24
+	.globl	off_qd_single
+	.align 8
+off_qd_single:
+	.quad	36
+	.globl	off_qd_restart
+	.align 8
+off_qd_restart:
+	.quad	37
 	.globl	off_qd_index
 	.align 8
 off_qd_index:

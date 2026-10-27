@@ -71,6 +71,20 @@ impl IoStackLocation {
         self.bytes[..4].try_into().expect("four bytes")
     }
 
+    /// `Parameters.QueryDirectory.ReturnSingleEntry`: the caller will accept one record.
+    ///
+    /// mingw's `IO_STACK_LOCATION` stops `QueryDirectory` at `FileIndex`, so this byte is not declared in
+    /// the header this project measures against; `tools/nt-offsets` measures it through a mirror struct
+    /// whose first four fields are `_Static_assert`ed against the header's.  `FindFirstFile` sets it, and a
+    /// driver that returns a whole directory anyway trips ReactOS's own
+    /// `DirInfo.FullDirInfo->NextEntryOffset == 0` assertion -- measured, and the whole reason `dir` died
+    /// on this volume while a direct enumeration was correct.
+    #[must_use]
+    pub unsafe fn return_single_entry(&self) -> bool {
+        // SAFETY: the caller guarantees `self` points at a live stack location for `self`'s request.
+        unsafe { *self.bytes.as_ptr().add(crate::measured::QD_SINGLE) != 0 }
+    }
+
     /// The whole stack location, for reading a `Parameters` layout off a live request.
     ///
     /// `leading_bytes` is deliberately only the four leading fields; this is the rest, and it exists
@@ -471,12 +485,35 @@ impl UnicodeString {
     /// request is being handled.
     #[must_use]
     pub unsafe fn as_units(&self) -> &[u16] {
+        // A kernel driver must not panic on what a caller hands it, so a bad `Buffer` is an empty name
+        // here rather than the `from_raw_parts` panic.  Callers that must *refuse* the name use
+        // [`Self::units_checked`].
+        unsafe { self.units_checked().unwrap_or(&[]) }
+    }
+
+    /// The name as UTF-16 units, or `None` if `Buffer` is null or not two-byte aligned.
+    ///
+    /// `from_raw_parts` panics on exactly those two cases, and this is kernel code: one directory query
+    /// took the driver down that way (`slice::from_raw_parts requires the pointer to be aligned and
+    /// non-null`, at the old `as_units`), **after** a plausibility check on `Length` had already passed --
+    /// which is the lesson, because a plausible length says nothing at all about the pointer.  The check
+    /// lives here now, next to the read it protects.
+    ///
+    /// # Safety
+    /// `Buffer` must hold `Length` readable bytes when it is non-null and aligned.
+    #[must_use]
+    pub unsafe fn units_checked(&self) -> Option<&[u16]> {
         let units = self.byte_length() / 2;
         if units == 0 {
-            return &[];
+            return Some(&[]);
         }
-        // SAFETY: the caller guarantees `Length` readable bytes at `Buffer`.
-        unsafe { core::slice::from_raw_parts(self.buffer(), units) }
+        let raw = self.buffer();
+        if raw.is_null() || (raw as usize) % core::mem::align_of::<u16>() != 0 {
+            return None;
+        }
+        // SAFETY: the caller guarantees `Length` readable bytes at `Buffer`, and the pointer is now known
+        // to be non-null and aligned.
+        Some(unsafe { core::slice::from_raw_parts(raw, units) })
     }
 }
 
@@ -731,6 +768,29 @@ mod tests {
         assert_eq!(name.byte_length(), 8, "four units are eight bytes");
         // SAFETY: `units` is live and holds the eight bytes `Length` claims.
         assert_eq!(unsafe { name.as_units() }, &units);
+
+        // A **null or odd `Buffer` must not panic**, which is what `from_raw_parts` does and what took
+        // the driver down once: a directory query arrived with a plausible `Length` over a junk
+        // pointer, and the guest died in `as_units`.  Both cases are now a refusal, not a bugcheck.
+        let mut null_buffer = UnicodeString { bytes: name.bytes };
+        null_buffer.bytes[at..at + core::mem::size_of::<usize>()].fill(0);
+        // SAFETY: the length is claimed but the buffer is null, which is the case under test.
+        assert!(unsafe { null_buffer.units_checked() }.is_none(), "a null Buffer is refused");
+        assert_eq!(unsafe { null_buffer.as_units() }, &[], "and does not panic");
+        let mut odd = UnicodeString { bytes: name.bytes };
+        odd.bytes[at..at + core::mem::size_of::<usize>()].copy_from_slice(
+            &((units.as_ptr() as usize) | 1).to_le_bytes(),
+        );
+        // SAFETY: an odd pointer is never dereferenced -- that is the point of the check.
+        assert!(unsafe { odd.units_checked() }.is_none(), "an unaligned Buffer is refused");
+        assert_eq!(unsafe { odd.as_units() }, &[], "and does not panic either");
+        // An empty name is a *valid* empty name, not a bad pointer.
+        let mut empty = UnicodeString { bytes: [0u8; 16] };
+        empty.bytes[at..at + core::mem::size_of::<usize>()].copy_from_slice(
+            &(units.as_ptr() as usize).to_le_bytes(),
+        );
+        // SAFETY: zero length, so nothing is read.
+        assert_eq!(unsafe { empty.units_checked() }, Some(&[][..]), "zero length is fine");
 
         // The leading four bytes are `MajorFunction`, `MinorFunction`, `Flags` and `Control`,
         // and the parameter block starts after them.

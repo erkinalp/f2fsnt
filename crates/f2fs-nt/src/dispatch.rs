@@ -181,7 +181,11 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     }
     // SAFETY: a `FILE_OBJECT`'s name buffer holds `Length` readable bytes while its request is
     // being handled, and `Length` has just been checked against `MaximumLength` and a page.
-    let units = unsafe { (*name).as_units() };
+    let Some(units) = (unsafe { (*name).units_checked() }) else {
+        // A plausible length over a null or odd `Buffer`.  Refusing is the only safe answer: the
+        // alternative is what took the driver down on a directory query.
+        return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+    };
     {
         use core::fmt::Write;
         let mut line = crate::allocator::PanicBuffer::new();
@@ -1016,7 +1020,10 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         let embedded = unsafe { &*pattern_pointer.cast::<irp::UnicodeString>() };
         let plausible = |string: &irp::UnicodeString| {
             let (length, maximum) = unsafe { (string.byte_length(), string.maximum_length()) };
+            // The lengths **and** the pointer: a plausible `Length` over a junk `Buffer` is exactly how
+            // this took the driver down once, so the pointer is part of what makes a layout plausible.
             crate::create::name_length_is_plausible(length, maximum)
+                && unsafe { string.units_checked() }.is_some()
         };
         let pattern_name = if plausible(embedded) {
             embedded
@@ -1036,15 +1043,20 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
             return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
         }
         // SAFETY: `Length` has just been checked against `MaximumLength` and a page.
-        let units = unsafe { pattern_name.as_units() };
+        let Some(units) = (unsafe { pattern_name.units_checked() }) else {
+            return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+        };
         Some(String::from_utf16_lossy(units))
     };
+    // SAFETY: `stack` is this request's live stack location.
+    let single = unsafe { stack.return_single_entry() };
     let listing = match crate::perform::read_directory(
         volume,
         context.ino,
         context.directory_cursor,
         pattern.as_deref(),
         buffer,
+        single,
     ) {
         Ok(listing) => listing,
         Err(status) => return unsafe { fail(irp, status) },
@@ -1054,10 +1066,11 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(
             line,
-            "f2fs.sys: cursor from={} bytes={} next={}\n",
+            "f2fs.sys: cursor from={} bytes={} next={} single={}\n",
             context.directory_cursor,
             listing.information,
-            listing.next_cursor
+            listing.next_cursor,
+            single
         );
         // SAFETY: NUL-terminated by `as_c_str`.  Printed before the completion, which is the rule this
         // project learned the hard way.
