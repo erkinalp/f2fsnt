@@ -2844,120 +2844,34 @@ filesystem is at 100 %).
 
 ## What this evidence does *not* cover
 
-* File **contents**: no longer a gap -- a read IRP completes and delivers the image's bytes (17 bytes
-  summing to 1256, 6400 summing to 372000, both the host's sums; see the 2026-10-28 sections).  What is
-  still uncovered is *size*: the largest file read through the driver on the guest so far is 6400 bytes,
-  so a read that spans many blocks, or one past a single buffer, is unmeasured.
-* The security handlers, `SET_SECURITY` included, are untested on the target.
-* Writes through the driver (`IRP_MJ_WRITE`, create-with-content, delete): the `STATUS_NOT_IMPLEMENTED`
-  refusal this bullet used to describe was measured on `18564fc` and is gone in `683158e`; the inconsistent
-  volume that followed was fixed in `ffe1241` and confirmed on the guest; and `DeleteFile` works as of
-  `7fd323a` (the 2026-10-28 *third* section: two `entry major=6`, the name gone from the extracted
-  partition, the volume clean).  What is *not* covered is a volume that has taken both a
-  create-with-content and an in-place overwrite in one session and is then handed to `fsck.f2fs` -- the
-  third section's clean `fsck` is a volume with one 24-byte overwrite and no created file -- nor a delete
-  of a non-empty directory, a read-only file, or a file another handle holds open.
-* `WriteMode::WriteBack`: implemented and tested on the host, never selected in a VM -- `dispatch.rs:1407`
-  builds the volume with the default, `WriteThrough`, and nothing outside `perform.rs`'s tests assigns the
-  other.
+**This file is a log, not a summary.**  Each dated section describes one round and is written in that round's
+present tense, so a defect it calls open may have been fixed by a later section.  Where a fix landed after the
+evidence, the section says so; where a claim was refuted, the refutation is next to it.  Read the last section
+first if you want the current state, and `STATUS.md` if you want the state rather than the history.
 
-**The inconsistent volume was fixed after this evidence was taken (`ffe1241`), and this section is the
-state before that fix.**  The cause is the writer lifetime, not the write path: `perform::write` cached one
-writer on the device state while every other mutating path opened its own, so the cached writer's next
-commit published a checkpoint that omitted the create's entries -- and the commit *succeeded*, which is what
-made it silent.  In `WriteThrough`, the only selectable mode, each write now opens, commits and drops its
-own writer, so there is one writer at a time; a host test walks write -> create -> write -> remount and
-fails on the old code (the second write returns `STATUS_FILE_CORRUPT_ERROR`, so the sequence could not even
-complete).  The host reproducer that isolated it is `hostrepro/faithful` in this directory.
+What is open **as of the fifth round (2026-10-28)**:
 
-Whether the volume now survives the same session still needs a guest run -- the reason to believe it does is
-the host test, not a boot.  The read-bytes defect is unrelated to that fix: `4475d87` changed which buffer the
-handler writes into, and this section's image predates it, so a read after it still has to be measured.
-
-The **`nat_bits`** complaint that recurs in this section's transcripts is now understood and fixed
-(`1ed1771`), and it is not a volume-consistency problem: this writer never rewrites the `nat_bits` summary,
-so the checkpoint should never have claimed one -- `CP_NAT_BITS_FLAG` was telling `fsck.f2fs` to trust a
-bitmap that no longer described the volume, so fsck repaired a volume whose only fault was being mounted.
-It reproduces with no driver in the loop (an `mkfs.f2fs` + `sload.f2fs` image, our writer's mount and clean
-checkpoint, then fsck's own verdict), which is how it was fixed without a VM; the same test also found that
-`mkfs.f2fs` alone is not a valid control on this f2fs-tools, because its own nat_bits already read stale.
-
-**The two fixes have now been confirmed on a guest, and the section above is that run.**  `4475d87` holds:
-the same 6400-byte read that summed to 15469/16529 sums to 372000, and the 17-byte inline file to 1256.
-`ffe1241` holds: `f2fsnt check` on the partition extracted after a clean shutdown reports no problems, the
-volume takes a second write session without losing its root inode, and it still serves every file after a
-remount.  Two things this file recorded as open are closed differently: the `nat_bits` complaint is not a
-consequence of the writer lifetime (a bare `mkfs` image carries it too, and `1ed1771` removes the claim),
-and `DeleteFile`'s refusal is **not** a disposition class the driver fails to serve -- the guest never
-sends `IRP_MJ_SET_INFORMATION` for it, because `DeleteFileW` first asks `FileAttributeTagInformation` (35)
-and returns the driver's `STATUS_INVALID_INFO_CLASS` before any delete happens.  Serving class 64
-(`a914c1f`) therefore cannot fix it, and that commit was guest-tested here and changed nothing.
-
-**Class 35 is served now (`7fd323a`)**, so the delete probe is worth re-running: the expectation is
-`entry major=6` followed by an `IRP_MJ_SET_INFORMATION` for the first time, and then the disposition path
-that this round showed already works.  `DeleteFileW` may ask further classes before it sets one, in which
-case the trace will say which, and the fix will be another arm rather than another theory -- which is the
-lesson this round paid for: a class list read off the header is not evidence about what a caller asks.
-
-**That run is the third 2026-10-28 section, and the expectation held**: class 35 answers in eight bytes,
-two `entry major=6` arrive (one per delete), and both deleted names leave the medium with the volume
-clean -- so the query, not the disposition, was the whole of it.  The same run found two things nobody had
-asked about: `FindFirstFile` asserts because the driver ignores `ReturnSingleEntry`, and the DOS wildcards
-ReactOS rewrites every pattern into are not implemented by the matcher, so the assert is necessary and not
-sufficient for `dir`.
-
-**All three defects this section found are fixed (`16c8425`) and none is confirmed on a guest yet.**  The
-flag is read from an offset mingw's header does not declare (measured 36 on x86-64, 20 on i386, through a
-mirror struct whose shared prefix is `_Static_assert`ed against the header); `<`, `>` and `"` are
-translated to `*`, `?` and `.` before matching; and `UnicodeString` reads no longer panic, because a
-directory query took the driver down in `as_units` after a plausibility check had passed on the *length*
-of a name whose *pointer* was junk.  What the next boot should show is `recs=1` in the trace for a
-`FindFirstFile`, and a `dir D:\*.*` that lists names instead of asserting.
-
-**The completion change has now been measured on a guest, and the fourth `2026-10-28` section is that
-run.**  `2bd0864`'s form -- complete once in `through_big_stack`, unless the handler returned
-`STATUS_PENDING` -- was built at `89c1d5b` into an image with one `IoCompleteRequest` call site, and on it
-the driver mounts, creates, writes, overwrites, deletes and reads with no bugcheck, the volume is clean
-after one and after two write sessions (`f2fsnt check` no problems, `fsck` exit 0, state 105, no
-`wrong ext`), and **the symptom this file blamed on it is gone**: `VMPROBE4.EXE` returns to the prompt and
-is absent from the shutdown report where four earlier rounds recorded it `still RUNNING`.  Two things need
-keeping together with that result.  The same boots confirmed `7fd323a` and `03ef3ad` as a by-product
-(`DeleteFile: ok`, no extent assert) without isolating them.  And the completion rule itself was rewritten
-twice *after* that image (`7c84db7`, `19bb95d`: ReactOS completes deferred requests itself, so completion
-now skips `IRP_DEFER_IO_COMPLETION`), so this is evidence for `89c1d5b` and **not** for `HEAD` -- the
-`should_complete` branch is still owed a boot, with the same two signals.  The same round measured two
-older defects it did not fix: `type D:\hello.txt` never terminates because every read IRP carries
-`offset=0` (the previous image loops identically, so it is not this change's), and `FindFirstFile` still
-asserts at `89c1d5b` with 7 records and 776 bytes -- the "before" of `16c8425`.
-
-**The three items this list called owed have now had their guest round, and the fifth `2026-10-28`
-section is it.**  `ReturnSingleEntry` and the legacy codes are confirmed: `dir D:\` lists seven records
-where the third round listed none, and `<`, `<.txt`, `>` and `"txt` each answer as `*`, `*.txt`, `?` and
-a literal dot.  The `UnicodeString` panic **could not be provoked** -- 66 queries, 32 of them on the
-branch that panicked, none killed the guest, and the unaligned caller `Buffer` that should have hit the
-guard is normalised by ReactOS before the driver sees it -- so the guard is bounded, not confirmed.  And
-`should_complete`'s deferred branch has now run: the driver behaves and the probe exits -- though this
-run still cannot say which branch any individual request took.  `type D:\hello.txt` terminates.
-
-What that round leaves open is sharper than what it closed.  `dir D:\*.txt` returns seven records where
-three match, because the enumeration's cursor is advanced by records written while it is compared
-against entries iterated, and the filter is dropped once the cursor moves.  And the byte the driver reads
-as `ReturnSingleEntry` is not the caller's argument -- it is a per-boot address whose low byte happens to
-be nonzero -- so **a whole-directory query is impossible today** and `dir` works for a reason nobody
-chose.  Both are measured in that section with the trace lines that show them.
-
-**Both are fixed (`e709304`), and the flag one is worth reading in the code rather than here.**  The
-byte was not `ReturnSingleEntry` at all: the directory-scan flags live in `IO_STACK_LOCATION.Flags`
-(offset 2, measured), written there by `IopQueryDirectoryFile` (`iofunc.c:2239-2240`) and read from
-there by ReactOS's own fastfat (`dirctrl.c:328-329`), so the fix is to read the byte the reference
-reads and to delete the constants and the probe that measured the wrong field.  The filter fix makes
-`from` a position in the *filtered* sequence and keeps the pattern on the handle, so a continuation --
-which passes the last entry's name, not the pattern -- keeps filtering.  Reverted, the unit test
-reproduces this round's symptom exactly: `["alpha.log", "alpha.log", "alpha.log"]` where the answer
-is `["alpha.log", "beta.log"]`.
-
-The round's own residual risk stands and should not be lost in that: `plausible()` checks that the
-pattern's `Buffer` is non-null and aligned, not that it is *valid*, so an aligned-but-unmapped misread
-would still fault in kernel mode.  It could not be provoked here, which is what "bounded, not
-confirmed" means; the complete answer is a probe with an exception frame, the same class as
-`SET_SECURITY`'s missing one in `STATUS.md`.
+* **Windows.**  ReactOS is the only NT-family kernel this driver has ever run on.  No Windows kernel has
+  loaded it, and the `IRP_DEFER_IO_COMPLETION` behaviour that completion depends on is measured on ReactOS
+  and inferred -- not verified -- for Windows.
+* **A probe with an exception frame.**  Two places dereference a caller-supplied pointer with no handler
+  around it: `SET_SECURITY`'s descriptor (measured: ReactOS passes the raw user pointer in
+  `Parameters.SetSecurity.SecurityDescriptor`, `file.c:1837`) and the directory pattern's `Buffer`, whose
+  guard proves only that the pointer is non-null and aligned.  An aligned-but-unmapped misread still faults
+  in kernel mode.  `ProbeForRead` alone does not help -- it raises, and an unhandled raise is the same
+  bugcheck -- so the answer is a `__try`/`__except` frame, which is a shim and a decision rather than a line.
+* **The security handlers on a guest.**  `QUERY_SECURITY`/`SET_SECURITY` call `SeAccessCheck` and the
+  descriptor round-trips on the host; the handlers themselves have never been exercised on ReactOS.
+* **Write-back.**  Implemented and tested, and **not selectable**, because it needs one writer shared by
+  every mutating path and the create path still opens its own.  `docs/roadmap.md` names the refactor.
+* **Reads larger than one buffer.**  The largest file read through the driver on a guest is 6050 bytes; a
+  read that crosses a 64 KiB boundary or spans many blocks is unmeasured.
+* **Deletes that are hard.**  A non-empty directory, a read-only file, and a file another handle holds open
+  are all untested.  So is `FileRenameInformation`, which is **refused** because
+  `FILE_RENAME_INFORMATION` is not declared in the headers this project measures against.
+* **A volume that takes a create-with-content and an in-place overwrite in one session** and is then handed
+  to `fsck.f2fs`.  Each has been done separately and each left the volume clean; the combination is the
+  round nobody has run.
+* **The core's own gaps**, which no amount of guest testing closes: roll-forward recovery (an in-place
+  dentry whose node id the surviving checkpoint no longer maps is not reconciled) and a third level of
+  indirect nodes (refused rather than approximated, which puts the ceiling at 4 GiB).
