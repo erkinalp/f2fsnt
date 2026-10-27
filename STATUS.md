@@ -100,12 +100,19 @@ lands with it green.
   through the driver does not, because no user file can be written at all** (see the
   `STATUS_NOT_IMPLEMENTED` bullet).  The distinction is the whole point -- the first half is evidence, the
   second half is the bug.
-* **`uf2fs.dll` exists and links, but is not yet a `fmifs` provider.**  The kernel driver is what mounts a
-  volume; `nt-shim/` is the user-mode DLL that `fmifs.dll` would load, and it is verified under Wine 9.0: a
-  host exe loads it and gets correct verdicts (counts equal to the Linux CLI's) on five images, including a
-  corrupt one.  What it is *not* is a provider: the real `Format`/`FormatEx`/`Chkdsk`/`ChkdskEx` contract and
-  the `PFMIFSCALLBACK` protocol are still being written, which is why the exports are currently this crate's
-  own names.  No Windows `fmifs.dll` has ever loaded it.
+* **`uf2fs.dll` is a `fmifs` provider, and no `fmifs.dll` has ever loaded it.**  Two separate statements, and
+  the gap between them is the honest state.  It exports `Format` and `Chkdsk` in the **provider** ABI
+  (`PULIB_FORMAT`, 7 arguments; `PULIB_CHKDSK`, 11), which is what ReactOS's `fmifs.dll` actually calls on a
+  provider -- measured from four places, including `init.c:51,54`'s casts and the argument counts pushed at
+  `format.c:120-126`/`chkdsk.c:74-84`.  `fmifs.dll`'s *own* API shapes are exported beside them as
+  `f2fs_uf2fs_fmifs_*`, and `FormatEx`/`ChkdskEx` are deliberately not exported at all, because their
+  provider-side shape is a `// FIXME:` in the header and a guessed stamp is worse than absence.  What that
+  buys, measured under Wine 9.0: `classify` reports `ProcCount=2` (fmifs would recognise it), `Format` writes
+  a volume both `f2fsnt check` and `fsck.f2fs` accept, `Chkdsk` reports 0/1/2 for clean/corrupt/uncheckable,
+  and a 4 MiB image and a 8192-byte cluster are both refused through the callback.  What it does *not* mean:
+  no drive letter was ever formatted, no raw volume (`\\.\X:`) was ever passed, real Windows NT never touched
+  it, and the `PROGRESS`/`TEXTOUTPUT` payload conventions are our reading of the header rather than a
+  measurement.
 * **VSS shadow copies, the property page, the libparted plugin** are design-only, deliberately: shadow copy
   needs an F2FS `FEATURE_*` bit and the decision recorded in `docs/roadmap.md` section 5 is that inventing one
   is acceptable only if `ALLOWED_WRITE_FEATURES` gates it *and* a stock tool provably refuses the volume --
