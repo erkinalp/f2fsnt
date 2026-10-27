@@ -527,11 +527,18 @@ unsafe extern "system" fn flush_buffers(device: Pvoid, irp_ptr: Pvoid) -> NTSTAT
 
 /// Serves `IRP_MJ_SET_INFORMATION`.
 ///
-/// Two classes are served.  `FileEndOfFileInformation` is the core's `truncate` when it shrinks, and a
-/// real zero-write when it grows -- because "allocate this much" on a filesystem with no reservation
-/// concept means writing the blocks.  `FileDispositionInformation` with the byte set is `unlink`: NT
-/// lets a caller delete a *name* while its own handle stays open, and deleting immediately is exactly
-/// that, because the handle holds the inode rather than the dentry.
+/// Four classes are served, and each is a different shape rather than a case of one:
+///
+/// * `FileEndOfFileInformation` -- the core's `truncate` when it shrinks, and a real zero-write when it
+///   grows, because "allocate this much" on a filesystem with no reservation concept means writing the
+///   blocks;
+/// * `FilePositionInformation` -- `SetFilePointer`'s class, written to the live `FILE_OBJECT`, whose
+///   position the read and write paths maintain;
+/// * `FileDispositionInformation` -- a byte, and set means `unlink`: NT lets a caller delete a *name*
+///   while its own handle stays open, and deleting immediately is exactly that, because the handle holds
+///   the inode rather than the dentry;
+/// * `FileDispositionInformationEx` -- a dword of flags, which is a different payload from the byte above
+///   and is why they are separate arms.
 ///
 /// `FileRenameInformation` is **refused with a reason**: its structure, `FILE_RENAME_INFORMATION`, is
 /// not declared in the mingw DDK headers this project measures against, and every structure here is
