@@ -122,19 +122,36 @@ it is a claim.
   correct records -- right names, attributes, timestamps, a 528-byte chain -- so the read-buffer fix
   (`4475d87`) did cure the blank names, and the record builder was consistent all along (`align8(94 +
   name_bytes)` gives 96 + 104 + 112 = **312**, which is what `place` wrote and what
-  `IoStatus.Information` reported).  Two separate defects remained, both fixed in `16c8425` and **not yet
-  confirmed on a guest**:
-  * `FindFirstFile` sets `Parameters.QueryDirectory.ReturnSingleEntry` and the driver answered with the
-    whole directory; ReactOS asserts `DirInfo.FullDirInfo->NextEntryOffset == 0` on what it got and kills
-    the caller.  The flag is now read -- from an offset mingw's header does not declare, measured through
-    a mirror struct whose shared prefix is `_Static_assert`ed against the header;
+  `IoStatus.Information` reported).  Three more defects had to go before `dir` worked, and the middle one
+  is the cautionary tale:
+  * `FindFirstFile` asked for one record and got the whole directory; ReactOS asserts
+    `DirInfo.FullDirInfo->NextEntryOffset == 0` on what it got and kills the caller.  **The first version of
+    this fix read the flag from the wrong place.**  `SL_RETURN_SINGLE_ENTRY` and `SL_RESTART_SCAN` live in
+    `IO_STACK_LOCATION.Flags` (offset 2, measured), written there by `IopQueryDirectoryFile`
+    (`iofunc.c:2239-2240`) and read from there by ReactOS's own fastfat (`dirctrl.c:328-329`) -- not in
+    `Parameters.QueryDirectory`, where the previous version looked.  The guest showed what that read: the
+    dword at that offset was a **per-boot address**, identical for all 66 queries of the round *including
+    six that had cleared the flag*, so `single` was always true and `dir` worked **by luck**.  A boot
+    leaving a zero byte there would have handed a whole page to a caller that asked for one record and
+    brought the dead console back (`e709304`);
   * ReactOS rewrites every pattern into the legacy codes `<` `>` `"` (for `*` `?` and a dot), so a `dir`
-    arrives as `<` and the matcher, which treated them literally, matched nothing at all.
+    arrives as `<` and the matcher, which treated them literally, matched nothing at all;
+  * `dir D:\*.txt` then returned **seven** records on four matches, `big.txt` twice: the cursor was
+    compared against entries *iterated* while it advanced by records *written*, and the filter was dropped
+    once the cursor moved.  `from` is now a position in the **filtered** sequence and the pattern is handle
+    state (`e709304`).  A unit test reproduces the guest's symptom exactly when the fix is reverted --
+    `["alpha.log", "alpha.log", "alpha.log"]` -- which is how it should have been caught the first time;
+    my first falsification passed because it reverted only half the bug, which is the lesson worth keeping.
 * **A directory query could panic the driver.**  `UnicodeString::as_units` built a slice from `Buffer`, and
   `from_raw_parts` panics on a null or unaligned pointer -- one query took the guest down that way after a
   plausibility check on the *length* had passed.  The check now includes the pointer, `units_checked`
-  returns `Option`, and both call sites refuse with `STATUS_OBJECT_NAME_INVALID` (`16c8425`).  **Guest
-  confirmation owed**; the fix's own guarantee is that a bad pointer is an error rather than a bugcheck.
+  returns `Option`, and both call sites refuse with `STATUS_OBJECT_NAME_INVALID` (`16c8425`).  The guest
+  could **not** provoke it afterwards -- 32 queries took the branch that had panicked, and the unaligned
+  caller buffer that should have hit the guard is normalised by ReactOS before the driver sees it -- so the
+  guard is **bounded, not confirmed**.  Its residual risk is stated rather than hidden: the check proves the
+  pointer is non-null and aligned, not that it is *valid*, so an aligned-but-unmapped misread would still
+  fault in kernel mode.  The complete answer is a probe with an exception frame, the same class of gap as
+  `SET_SECURITY`'s.
 * **The reported free space was absurd** (`dir` printed ~1.4e19 bytes), and the guess here was wrong: the
   units are blocks, bounded by `total_units`, so the `u64` -> `i64` cast cannot overflow.  Free space comes
   from `FileFsFullSizeInformation` (**class 7**), which `volume_query_for` did not serve -- a refused query
