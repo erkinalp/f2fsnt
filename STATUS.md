@@ -38,7 +38,11 @@ lands with it green.
   -- the assert is in ReactOS's own `dll/win32/kernel32/client/file/find.c:902`, i.e. the *caller* believes
   the chain should end and does not find the terminator.  `dirquery::place` does zero the last record's
   `NextEntryOffset` and a host test checks that, so the driver and the caller disagree about something the
-  host tests do not model.  **This bullet twice had the wrong shape**: it first said the record layout was
+  host tests do not model.  **The arithmetic narrows it usefully**: `record_len` is `align8(94 +
+  name_bytes)`, so `"."` is 96, `".."` is 104 and `"hello.txt"` is 112 -- and 96 + 104 + 112 = **312**,
+  which is both what `place` says it wrote and what the serial trace prints as `IoStatus.Information`.  So
+  the record builder and the reported length agree with each other and with the `BOTH_DIR` layout; the
+  disagreement is in how the caller walks the buffer, not in what was written.  **This bullet twice had the wrong shape**: it first said the record layout was
   proven and the defect must be in ReactOS's display, then it blamed a possible information-class mismatch
   on my reading rather than on a measurement.  What is actually measured is the line above -- 312 bytes,
   three entries, no terminator seen -- and the candidates (what `IoStatus.Information` reports versus what
