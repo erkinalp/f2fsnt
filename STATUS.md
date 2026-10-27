@@ -61,6 +61,15 @@ lands with it green.
   double-completion bug, fixed) and once as "the first character is the last of the file and the rest is
   NUL-ish" (an inference from a screenshot, which the probe contradicts).  Measurements:
   `/var/tmp/vm-work/run3/`.
+
+  **The cause is now known, and it was one line's precedence.**  The volume device is created with
+  `DO_BUFFERED_IO`, and for a buffered request the I/O manager sets *both* `UserBuffer` and
+  `AssociatedIrp.SystemBuffer` (`reactos ntoskrnl/io/iomgr/iofunc.c:542-548`) and copies `SystemBuffer`
+  back on completion.  `irp::buffer_of` preferred `UserBuffer`, so the driver filled the caller's address
+  while the caller received the never-written system buffer -- the right length of uninitialised pool,
+  which is exactly "zeros with a few varying bytes, different each boot".  Fixed in `4475d87` (choose by
+  `IRP_BUFFERED_IO`, measured `0x10`), and a second copy of the same function in `dispatch.rs` was removed
+  with it.  **Not yet confirmed on the guest**: the run that found it predates the fix.
 * **Every write-intent operation fails, with `STATUS_NOT_IMPLEMENTED` -- and the cause is ours.**  In-guest,
   by a probe program rather than through `cmd`:
 
