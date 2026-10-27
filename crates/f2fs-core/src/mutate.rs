@@ -2256,6 +2256,18 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// I/O errors, or corruption if the in-memory state is inconsistent.
     pub fn commit(&mut self) -> Result<()> {
+        // **Stop claiming the NAT integrity bitmap.**  `CP_NAT_BITS_FLAG` tells `fsck.f2fs` it may trust
+        // `nat_bits` instead of re-deriving them from the SIT, and this writer never rewrites them: it
+        // flips NAT copy bits and writes NAT and SIT blocks directly.  Leaving the flag set means a volume
+        // that this driver merely *mounted* fails `fsck.f2fs` with
+        //
+        //     Info: Corrupted valid nat_bits in checkpoint
+        //
+        // and is repaired for it -- measured on ReactOS after a clean shutdown, and reproduced with no
+        // driver in the loop by `a_checkpoint_does_not_claim_a_nat_bitmap_it_did_not_update`, from an
+        // `mkfs.f2fs` + `sload.f2fs` image whose nat_bits `fsck.f2fs` had just called valid.  Clearing the
+        // claim is the honest state and costs only the optimisation the flag names, which was never taken.
+        self.ck.raw.ckpt_flags &= !crate::layout::CP_NAT_BITS_FLAG;
         // Before anything reads the SSA area to build the pack: a segment that was already
         // current when this session opened keeps its summaries in the *pack*, not in its
         // SSA block, so they have to be put there first or the pack publishes them wrong.

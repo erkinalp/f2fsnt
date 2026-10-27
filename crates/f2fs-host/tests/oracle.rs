@@ -3372,3 +3372,80 @@ fn fsck_f2fs_accepts_a_write_through_a_direct_node() {
     );
     assert!(text.contains("[Ok..]"), "fsck never reached its verdict:\n{text}");
 }
+
+/// A checkpoint must not claim a NAT integrity bitmap it did not update.
+///
+/// `nat_bits` is a summary of which NAT blocks are in use, and `CP_NAT_BITS_FLAG` tells `fsck.f2fs`
+/// it may trust it instead of re-deriving it.  `mkfs.f2fs` writes a valid bitmap, so the flag starts
+/// set; this writer never maintains it, so a checkpoint written after allocation has changed leaves it
+/// stale **while still claiming it is valid**.  `fsck.f2fs` then prints
+///
+///     Info: Corrupted valid nat_bits in checkpoint
+///     Info: Write valid nat_bits
+///
+/// and repairs the volume -- on a volume whose only fault was being mounted by this driver.  The fix
+/// is to stop claiming it; the cost is the optimisation the flag names, which this writer never had.
+///
+/// The "before" assertion is what keeps this from passing vacuously: if `mkfs.f2fs` did not write
+/// valid nat_bits for an image this size, there is nothing to go stale and the test says so.
+#[test]
+fn a_checkpoint_does_not_claim_a_nat_bitmap_it_did_not_update() {
+    let img_dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&img_dir).expect("img dir");
+    let image = img_dir.join("f2fs-natbits.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        // 256 MiB: the size of the pristine control the ReactOS round used.  A 64 MiB image is small
+        // enough that `mkfs.f2fs`'s own nat_bits already read as stale, which is a different defect and
+        // would make this test measure the wrong thing.
+        f.set_len(256 << 20).expect("size the image");
+    }
+    let Ok(mkfs) = Command::new("mkfs.f2fs").arg("-f").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    };
+    assert!(mkfs.status.success(), "mkfs.f2fs failed");
+    // `mkfs.f2fs` alone is **not** a valid control here: on this f2fs-tools the image it leaves has a
+    // checkpoint state of 185 (trimmed|nat_bits|compacted_summary|unmount) whose nat_bits `fsck.f2fs`
+    // already calls corrupted, before this driver has touched anything.  `sload.f2fs` rewrites the
+    // checkpoint and produces the state 181 (trimmed|nat_bits|unmount) whose nat_bits are valid -- so
+    // the fixture has to be loaded, or the test would measure the wrong defect.
+    let tree = img_dir.join("natbits-tree");
+    std::fs::create_dir_all(&tree).expect("tree dir");
+    std::fs::write(tree.join("seed.txt"), b"one file, so sload rewrites the checkpoint\n")
+        .expect("write the seed");
+    let sload = Command::new("sload.f2fs").arg("-f").arg(&tree).arg(&image).output().expect("sload.f2fs");
+    assert!(sload.status.success(), "sload.f2fs failed: {:?}", String::from_utf8_lossy(&sload.stderr));
+
+    let fsck_text = || {
+        let out = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("run fsck.f2fs");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+
+    // (1) `mkfs.f2fs`'s own checkpoint really does carry a valid bitmap.
+    let before = fsck_text();
+    if !before.contains("Checked valid nat_bits") {
+        eprintln!(
+            "SKIP: mkfs.f2fs did not write valid nat_bits for a 256 MiB image, so there is nothing to \
+             go stale.\n--- fsck.f2fs before ---\n{before}"
+        );
+        return;
+    }
+
+    // (2) Mount it the way the driver does -- which writes a checkpoint and dirties the volume -- then
+    //     shut down cleanly, which writes another.  No file is created: the mount alone is the change.
+    {
+        let dev = FileDevice::open(&image, true).expect("open writable");
+        let (mut writer, _report) =
+            f2fs_core::Writer::open_repairing(&dev).expect("the repairing open the driver uses");
+        writer.checkpoint(true).expect("the clean-shutdown checkpoint");
+    }
+
+    // (3) The volume must not claim the bitmap any more.
+    let after = fsck_text();
+    assert!(
+        !after.contains("Corrupted valid nat_bits"),
+        "the checkpoint still claims a NAT bitmap it did not update, and fsck.f2fs had to repair it:\n{after}"
+    );
+    eprintln!("--- fsck.f2fs after mount + clean shutdown ---\n{after}");
+}
