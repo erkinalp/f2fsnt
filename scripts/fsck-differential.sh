@@ -129,6 +129,33 @@ for cls in "${CLASSES[@]}"; do
     printf '%-20s %-8s %-8s %s\n' "$cls" "$ours" "$theirs" "$verdict"
 done
 
+# **The repair path's safety property.**  A checker may say "I do not know"; a repairer that guesses destroys
+# the evidence it was asked to preserve.  So every structural corruption above must be *refused* by `repair`,
+# and a clean volume must come back clean rather than "repaired" into something else.  This is the half of the
+# facility the differential comparison does not touch: fsck.f2fs fixes, and we deliberately do not.
+printf '\n%-20s %-8s %s\n' repair-class result note
+repair_bad=0
+for cls in "${CLASSES[@]}"; do
+    img=$WORK/repair-$cls.img
+    cp "$BASE" "$img"
+    corrupt "$cls" "$img" || { printf '%-20s %-8s %s\n' "$cls" "-" "CORRUPT-FAILED"; repair_bad=$((repair_bad+1)); continue; }
+    if "$CLI" repair "$img" >/dev/null 2>&1; then
+        printf '%-20s %-8s %s\n' "$cls" "repaired" "REPAIRED A STRUCTURAL FAULT"
+        repair_bad=$((repair_bad+1))
+    else
+        printf '%-20s %-8s %s\n' "$cls" "refused" "correct: no guessing"
+    fi
+done
+img=$WORK/repair-clean.img; cp "$BASE" "$img"
+if "$CLI" repair "$img" >/dev/null 2>&1 && "$CLI" fsck "$img" >/dev/null 2>&1; then
+    printf '%-20s %-8s %s\n' "clean" "no-op" "correct: still clean"
+else
+    printf '%-20s %-8s %s\n' "clean" "CHANGED" "repairing a clean volume broke or unsettled it"
+    repair_bad=$((repair_bad+1))
+fi
+(( repair_bad == 0 )) || { printf '\nfsck-differential: FAIL -- the repair path guessed\n'; exit 1; }
+printf 'repair: %s class(es) refused, clean volume untouched\n\n' "${#CLASSES[@]}"
+
 printf '\n%s case(s): %s explained divergence(s), %s disagreement(s), %s failed corruption(s)\n' \
     "$total" "$explained" "$disagree" "$corrupt_failed"
 for cls in "${!EXPLAINED[@]}"; do

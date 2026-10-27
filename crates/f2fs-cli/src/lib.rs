@@ -328,6 +328,28 @@ pub fn xattr(dev: &dyn BlockDevice, path: &str, out: &mut dyn Write) -> CliResul
 /// [`f2fs_core::Error::Corrupt`] when the contradiction is structural rather than in derived counters,
 /// plus I/O errors.
 pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
+    // **Refuse to repair what the check cannot vouch for.**  `open_repairing` fixes derived state -- the
+    // journal, the counters -- and is safe on a volume whose *structure* is sound.  On one whose tree contains
+    // an inode with no file type, or a name nothing can find, it does something worse than fail: it writes a
+    // fresh checkpoint that makes the damage permanent and consistent-looking.  A repairer that guesses destroys
+    // the evidence it was asked to preserve, so the structural check gates it.
+    {
+        let probe = f2fs_host::FileDevice::open(path, false)?;
+        let mut problems = 0usize;
+        match check(&probe, &mut std::io::sink()) {
+            Ok(n) => problems = n,
+            Err(e) => {
+                return Err(format!("repair: the volume cannot be checked, so it will not be repaired: {e}").into());
+            }
+        }
+        if problems != 0 {
+            return Err(format!(
+                "repair: {problems} structural problem(s); refusing to repair a volume whose structure is in \
+                 doubt (run `fsck` to see them)"
+            )
+            .into());
+        }
+    }
     let dev = f2fs_host::FileDevice::open(path, true)?;
     let (mut w, report) = f2fs_core::Writer::open_repairing(&dev)?;
     let _ = writeln!(
