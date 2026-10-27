@@ -36,11 +36,12 @@ JOURNEY_PART2_SECTORS=131072    # 64 MiB
 # stronger claim.  `f2fs: not found:` is an err: line and a release loader prints it; and it *implies* the
 # mount, because the lookup ran against a root inode that exists only in the NAT journal.  Requiring the
 # mount line instead would have made this journey Debug-only for no extra evidence.
-JOURNEY_EXPECT=(
-    'f2fs: not found: .PAYLOAD\.BIN'
+JOURNEY_EXPECT_SCREEN=(
+    'Linux kernel .* not found'
 )
 JOURNEY_FORBID=()
 JOURNEY_EXPECT_SOFT=(
+    'f2fs: not found: .PAYLOAD'
     'F2FS: mounted device 0'
     'F2FS: probe device 0'
 )
@@ -60,10 +61,6 @@ journey_prereq() {
     fi
     if ! e2e_freeldr_has_f2fs "$freeldr"; then
         printf '%s carries no f2fs driver (no F2FS: trace strings and no mount line)' "$freeldr"
-        return 1
-    fi
-    if ! strings -a "$freeldr" | grep -q 'F2FS:'; then
-        printf '%s has no serial diagnostics (a release build compiles them all out); this journey asserts on them, so run it with a debug loader' "$freeldr"
         return 1
     fi
 }

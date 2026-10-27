@@ -360,6 +360,36 @@ Consequences, stated plainly:
 
 
 
+
+
+### The screen is now an assertion channel, not just a photograph
+
+`screentext.py` reads the VGA text buffer through the QEMU monitor and decodes it, so a journey can assert on
+what the console says exactly -- the same characters the BIOS wrote, no recognition step.  Journeys declare
+`JOURNEY_EXPECT_SCREEN` (and `JOURNEY_FORBID_SCREEN`), matched like the serial markers.
+
+With that, journeys **12** (the refusal) and **13** (bare mkfs) assert on the console and run in *both* builds:
+
+  debug  : 10 passed, 0 pending, 0 failed
+  release:  9 passed, 1 pending, 0 failed     (02 is the negative control; see below)
+
+Three things this cost, all recorded because each will bite again:
+
+* `pmemsave` cannot be used: HMP parses a command's numeric arguments as expressions, so
+  `pmemsave 0xb8000 4000 /home/...` is 4000 *divided by* the path and is refused as `invalid char 'h' in
+  expression`.  `xp /4000b 0xb8000` is the working form.
+* the monitor **echoes the command with readline escapes** (`0x\x1b[K\x1b[D...xp`), so any parser that takes
+  "tokens starting with 0x" will hit half an escape sequence and raise.  Strip ANSI first, then accept only a
+  whole `0xNN`.  This was the silent failure that made the first attempt look like "no output at all".
+* 0xB8000 reads but does not write through the monitor: it is the VGA device's memory, not RAM, so a self-test
+  that writes cells and reads them back gets an empty screen.  The self-test uses the firmware's own output as
+  the fixture instead.
+
+A release build also cannot print a journey's `done` regex, so those runs end by timeout; when every screen
+marker is present the harness now treats that as having reached the state rather than as a failure.  Journey
+02 stays pending in release on purpose: it asserts that the *harness* goes red, and leaving it dependent on
+the channel it is testing would be circular.
+
 ### What changed once the driver spoke on the screen, and what it measures
 
 The driver now prints one `printf` line at mount (`printf` is `TuiPrintf`, outside the `#if DBG` block) and

@@ -27,9 +27,11 @@ JOURNEY_PART2_SECTORS=131072
 E2E_MARKER_ALIVE=${E2E_MARKER_ALIVE:-'E2E:F2FS:PAYLOAD:ALIVE'}
 E2E_MARKER_CHECKSUM=${E2E_MARKER_CHECKSUM:-'E2E:F2FS:PAYLOAD:CHECKSUM:OK'}
 JOURNEY_DONE='f2fs: unsupported feature'
-JOURNEY_EXPECT=('f2fs: unsupported feature')
+JOURNEY_EXPECT_SCREEN=(
+    'f2fs: unsupported feature'
+)
 JOURNEY_FORBID=("$E2E_MARKER_ALIVE" "$E2E_MARKER_CHECKSUM")
-JOURNEY_EXPECT_SOFT=('F2FS: probe device 0')
+JOURNEY_EXPECT_SOFT=('F2FS: probe device 0' 'f2fs: unsupported feature')
 
 journey_prereq() {
     local bootfiles=${BOOT_FILES_DIR:-${BOOT_FILES_ARG:-$E2E_CACHE/bootfiles}}
@@ -45,10 +47,6 @@ journey_prereq() {
     fi
     if ! e2e_freeldr_has_f2fs "$freeldr"; then
         printf '%s carries no f2fs driver (no F2FS: trace strings and no mount line)' "$freeldr"
-        return 1
-    fi
-    if ! strings -a "$freeldr" | grep -q 'F2FS:'; then
-        printf '%s has no serial diagnostics (a release build compiles them all out); this journey asserts on them, so run it with a debug loader' "$freeldr"
         return 1
     fi
 }

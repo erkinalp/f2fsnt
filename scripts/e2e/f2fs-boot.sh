@@ -262,6 +262,8 @@ load_journey() {
     JOURNEY_MEM_MIB=$DEFAULT_MEM_MIB
     JOURNEY_EXPECT=()
     JOURNEY_EXPECT_SOFT=()
+    JOURNEY_EXPECT_SCREEN=()
+    JOURNEY_FORBID_SCREEN=()
     JOURNEY_EXPECT_FAILURE=""
     JOURNEY_EXPECT_HARNESS_FAILURE=0
     JOURNEY_MUST_NOT_APPEAR=()
@@ -474,6 +476,11 @@ step_boot_and_assert() {
     local have_screen=0
     if [[ -S "$work/monitor.sock" ]]; then
         python3 "$E2E_DIR/screendump.py" "$work/monitor.sock" "$screen_ppm" 8 >/dev/null 2>&1 && have_screen=1
+        # The console *text*, which is exact rather than recognised.  A release loader's only output is the
+        # screen, so this is what lets a journey assert on it the way it asserts on the serial log.
+        if ! python3 "$E2E_DIR/screentext.py" "$work/monitor.sock" "$work/screen.txt" 8 >>"$work/screentext.log" 2>&1; then
+            printf 'screentext: %s\n' "$(tail -1 "$work/screentext.log" 2>/dev/null)" >&2
+        fi
     fi
 
     STOP_RC=0
@@ -501,11 +508,34 @@ step_boot_and_assert() {
     for pat in "${all_expect[@]}"; do
         grep -qE -- "$pat" "$log_file" 2>/dev/null || missing+=("$pat")
     done
+    # Screen markers.  A release loader compiles every serial diagnostic out (debug.h is one #if DBG block),
+    # so the console is the only channel left; `screentext.py` reads the VGA text buffer exactly, and these
+    # patterns are matched against it.  Failures say which channel missed which pattern.
+    local screen_file="$work/screen.txt"
+    for pat in "${JOURNEY_EXPECT_SCREEN[@]}"; do
+        grep -qE -- "$pat" "$screen_file" 2>/dev/null || missing+=("screen:/$pat/")
+    done
+    # A release build cannot print the journey's "done" regex, so the run ends by timeout even though the
+    # guest reached exactly the state the journey is about -- the console says so.  When every screen marker
+    # is present, a timeout is the expected outcome rather than a failure; nothing else changes.
+    if [[ "$outcome" == "timeout" ]] && (( ${#JOURNEY_EXPECT_SCREEN[@]} > 0 )); then
+        local screen_ok=1
+        for pat in "${JOURNEY_EXPECT_SCREEN[@]}"; do
+            grep -qE -- "$pat" "$screen_file" 2>/dev/null || screen_ok=0
+        done
+        if (( screen_ok )); then
+            outcome=marker
+            printf '[e2e]   note     : console shows the expected state (this build has no serial diagnostics)\n' >&2
+        fi
+    fi
 
     local verdict=fail reason=""
     local -a leaked=()
     for pat in "${JOURNEY_MUST_NOT_APPEAR[@]}"; do
         grep -qE -- "$pat" "$log_file" 2>/dev/null && leaked+=("$pat")
+    done
+    for pat in "${JOURNEY_FORBID_SCREEN[@]}"; do
+        grep -qE -- "$pat" "$screen_file" 2>/dev/null && leaked+=("screen:/$pat/")
     done
     if (( JOURNEY_EXPECT_HARNESS_FAILURE )); then
         # This journey asserts the harness's *detection* without needing a serial signature:
