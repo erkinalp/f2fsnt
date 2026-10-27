@@ -280,20 +280,23 @@ pub fn read_directory(
     trace("rd: readdir");
     trace_num("rd: entries", names.len() as u32);
 
-    let mut records = Vec::new();
-    let mut seen = 0u32;
+    // **Filter first, then index.**  `from` is a position in the sequence the caller has been shown, so
+    // it has to count *matching* entries: advancing it by the number of records written while comparing
+    // it against the number of entries iterated desynchronised the two as soon as the filter skipped
+    // anything -- `dir D:\*.txt` returned seven records with a duplicate, because the first match sat at
+    // entry 2 while the cursor said 1.
+    let mut matching: Vec<(&Vec<u8>, u32)> = Vec::new();
     for (name, entry_ino) in &names {
-        seen += 1;
-        if seen <= from {
-            // Already returned by an earlier enumeration on this handle.
-            continue;
-        }
-        let text = String::from_utf16_lossy(&crate::dirquery::name_utf16(name));
         if let Some(pattern) = pattern {
+            let text = String::from_utf16_lossy(&crate::dirquery::name_utf16(name));
             if !matches(pattern, &text) {
                 continue;
             }
         }
+        matching.push((name, *entry_ino));
+    }
+    let mut records = Vec::new();
+    for (name, entry_ino) in matching.iter().skip(usize::try_from(from).unwrap_or(usize::MAX)) {
         let inode = fs.inode(*entry_ino).map_err(map_error)?;
         records.push(crate::info::BothDirInformation::from_inode(&inode, *entry_ino, name));
         // `ReturnSingleEntry` -- what `FindFirstFile` sets, and the caller gets one record and a chain
@@ -2049,4 +2052,58 @@ mod tests {
         assert_eq!(flush(&mut bare), Err(status::STATUS_NOT_IMPLEMENTED));
     }
 
+    /// A filtered enumeration walks only the matches, and the cursor counts *them*.
+    ///
+    /// Measured on ReactOS: `dir D:\*.txt` on a root with four matching files returned **seven**
+    /// records with a duplicate, because `from` was compared against entries *iterated* while
+    /// `next_cursor` advanced by records *written* -- so a filter that skipped `.` and `..` left the
+    /// cursor one behind, and the entry at index 1 came back twice.  `from` is now a position in the
+    /// filtered sequence, which is the sequence the caller is being shown.
+    #[test]
+    fn a_filtered_enumeration_walks_only_the_matches_and_the_cursor_counts_them() {
+        let state = state();
+        // Three more names, two of which the pattern below matches.
+        for name in ["alpha.log", "beta.log", "gamma.dat"] {
+            let (action, step) =
+                crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, &format!("/{name}")).expect("resolve").0)
+                    .expect("a decision");
+            create(&state, &format!("/{name}"), action, step, 0).expect("create");
+        }
+
+        // The filtered list, one record at a time: exactly the two `.log` names, no duplicates, and the
+        // third call is the end of the enumeration rather than a repeat.
+        let mut seen_names = Vec::new();
+        let mut cursor = 0u32;
+        for _ in 0..3 {
+            let mut buffer = alloc::vec![0u8; 16384];
+            let listing = read_directory(&state, 3, cursor, Some("*.log"), &mut buffer, true)
+                .expect("filtered listing");
+            if listing.information == 0 {
+                assert_eq!(listing.status, status::STATUS_NO_MORE_FILES, "the end is a status, not silence");
+                break;
+            }
+            // The one record's name, which is what the caller sees.
+            let name_len = u32::from_le_bytes([buffer[60], buffer[61], buffer[62], buffer[63]]) as usize;
+            let name: alloc::vec::Vec<u16> = (0..name_len / 2)
+                .map(|k| u16::from_le_bytes([buffer[94 + 2 * k], buffer[94 + 2 * k + 1]]))
+                .collect();
+            seen_names.push(alloc::string::String::from_utf16(&name).expect("a name"));
+            cursor = listing.next_cursor;
+        }
+        assert_eq!(seen_names, alloc::vec!["alpha.log".to_string(), "beta.log".to_string()]);
+
+        // And the unfiltered listing still has everything, so the filter is not simply hiding entries.
+        let mut all = alloc::vec![0u8; 16384];
+        let listed = read_directory(&state, 3, 0, None, &mut all, false).expect("everything");
+        assert!(listed.information > 0);
+        let mut count = 0;
+        let mut offset = 0usize;
+        while offset + 94 <= listed.information as usize {
+            count += 1;
+            let next = u32::from_le_bytes([all[offset], all[offset + 1], all[offset + 2], all[offset + 3]]) as usize;
+            if next == 0 { break; }
+            offset += next;
+        }
+        assert!(count >= 5, "the unfiltered listing has the whole root, got {count}");
+    }
 }

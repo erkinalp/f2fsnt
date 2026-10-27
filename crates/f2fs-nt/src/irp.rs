@@ -71,18 +71,35 @@ impl IoStackLocation {
         self.bytes[..4].try_into().expect("four bytes")
     }
 
-    /// `Parameters.QueryDirectory.ReturnSingleEntry`: the caller will accept one record.
+    /// `Flags`, the byte after `MajorFunction` and `MinorFunction` (`leading_bytes()[2]`).
     ///
-    /// mingw's `IO_STACK_LOCATION` stops `QueryDirectory` at `FileIndex`, so this byte is not declared in
-    /// the header this project measures against; `tools/nt-offsets` measures it through a mirror struct
-    /// whose first four fields are `_Static_assert`ed against the header's.  `FindFirstFile` sets it, and a
-    /// driver that returns a whole directory anyway trips ReactOS's own
-    /// `DirInfo.FullDirInfo->NextEntryOffset == 0` assertion -- measured, and the whole reason `dir` died
-    /// on this volume while a direct enumeration was correct.
+    /// `IO_STACK_LOCATION.Flags` sits at **offset 2** -- measured with `offsetof` on both architectures --
+    /// and it is where the directory-scan flags live.  Reading them from
+    /// `Parameters.QueryDirectory.ReturnSingleEntry` instead, as an earlier version of this did, reads
+    /// memory the I/O manager never wrote there: the dword at that offset was an address, identical for
+    /// every request in a boot and different between boots, so `single` looked `true` for all 66 queries of
+    /// a round *including six that had cleared the flag*.  It worked by luck, and a boot that left a zero
+    /// byte would have put the whole directory back in front of a caller that asked for one record.
     #[must_use]
-    pub unsafe fn return_single_entry(&self) -> bool {
-        // SAFETY: the caller guarantees `self` points at a live stack location for `self`'s request.
-        unsafe { *self.bytes.as_ptr().add(crate::measured::QD_SINGLE) != 0 }
+    pub fn flags(&self) -> u8 {
+        self.leading_bytes()[2]
+    }
+
+    /// `SL_RETURN_SINGLE_ENTRY` (0x02): the caller will accept one record.
+    ///
+    /// Measured from ReactOS's `sdk/include/xdk/iotypes.h:1836`, written there by
+    /// `IopQueryDirectoryFile` (`ntoskrnl/io/iomgr/iofunc.c:2239-2240`), and read by ReactOS's own
+    /// filesystem -- `fastfat/dirctrl.c:328-329` tests `IrpSp->Flags & SL_RETURN_SINGLE_ENTRY`.  Three
+    /// places agree, which is why this is the place to read it.
+    #[must_use]
+    pub fn return_single_entry(&self) -> bool {
+        self.flags() & SL_RETURN_SINGLE_ENTRY != 0
+    }
+
+    /// `SL_RESTART_SCAN` (0x01): start the enumeration again from the beginning.
+    #[must_use]
+    pub fn restart_scan(&self) -> bool {
+        self.flags() & SL_RESTART_SCAN != 0
     }
 
     /// The whole stack location, for reading a `Parameters` layout off a live request.
@@ -695,6 +712,13 @@ pub unsafe fn unpack<'a>(irp: *mut c_void) -> Option<(&'a mut Irp, &'a mut IoSta
 ///
 /// # Safety
 /// `irp` must own the buffer it names, for `length` writable bytes, for the request's duration.
+/// `SL_RETURN_SINGLE_ENTRY`: one record, and the caller wants no more.  `iotypes.h:1836`, measured.
+pub const SL_RETURN_SINGLE_ENTRY: u8 = 0x02;
+
+/// `SL_RESTART_SCAN`: begin the enumeration again.  `iotypes.h:1835`, measured.
+pub const SL_RESTART_SCAN: u8 = 0x01;
+
+/// `IRP_BUFFERED_IO`: the request's data is in `AssociatedIrp.SystemBuffer`.
 pub const IRP_BUFFERED_IO: u32 = 0x10;
 
 /// Whether the driver should call `IoCompleteRequest` for a finished request.

@@ -288,8 +288,9 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         is_directory,
         parent_ino,
         name,
-        // A fresh handle's directory scan starts at the beginning.
+        // A fresh handle's directory scan starts at the beginning, with no filter.
         directory_cursor: 0,
+        pattern: None,
     }));
     // SAFETY: the I/O manager owns the FILE_OBJECT for the request, and the context is leaked
     // deliberately: it lives until IRP_MJ_CLOSE releases it, which is not written yet.
@@ -1129,19 +1130,25 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         };
         Some(String::from_utf16_lossy(units))
     };
-    // SAFETY: `stack` is this request's live stack location.
-    let single = unsafe { stack.return_single_entry() };
-    // **A pattern on a *continuation* is a resume marker, not a filter.**  NT callers pass the name of
-    // the last entry they were given as `FileName` and rely on `RestartScan = FALSE` meaning "carry on
-    // from there"; this handle already tracks that position in `directory_cursor`, so treating the name
-    // as a wildcard as well would filter out everything after the first entry.  The pattern is the
-    // *initial* filter, so it applies only when the enumeration starts.
-    let filter = if context.directory_cursor == 0 { pattern.as_deref() } else { None };
+    let single = stack.return_single_entry();
+    // **The pattern is handle state, and a continuation does not repeat it.**  NT callers pass the last
+    // entry's *name* as the next request's `FileName`, with `SL_RESTART_SCAN` clear; the filter is set
+    // when the scan starts and kept for its life.  Reading the incoming string as a pattern on every
+    // call would filter out everything after the first entry (the marker matches no other name), and
+    // ignoring the filter on a continuation -- which an earlier version did -- turns `dir D:\*.txt` into
+    // "list everything" from the second record on.
+    if stack.restart_scan() {
+        context.directory_cursor = 0;
+    }
+    if context.directory_cursor == 0 {
+        context.pattern = pattern.clone();
+    }
+    let filter = context.pattern.clone();
     let listing = match crate::perform::read_directory(
         volume,
         context.ino,
         context.directory_cursor,
-        filter,
+        filter.as_deref(),
         buffer,
         single,
     ) {

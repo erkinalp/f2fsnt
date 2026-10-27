@@ -129,6 +129,13 @@ pub struct FileContext {
     /// fastfat keeps it in the CCB's `OffsetToStartSearchFrom`.  Without it a second query restarts
     /// from the beginning, which is the loop every directory-enumerating application hits.
     pub directory_cursor: u32,
+    /// The pattern an enumeration was started with, held for the life of the scan.
+    ///
+    /// A **continuation does not repeat the pattern**: NT callers pass the last entry's *name* as the
+    /// next request's `FileName`, with `SL_RESTART_SCAN` clear.  So the filter is handle state, exactly
+    /// as the cursor is, and forgetting it would silently turn `dir D:\\*.txt` into "list everything" as
+    /// soon as the second record was asked for.
+    pub pattern: Option<alloc::string::String>,
 }
 
 impl FileContext {
@@ -202,6 +209,7 @@ mod tests {
             parent_ino: 3,
             name: b"name".to_vec(),
             directory_cursor: 0,
+                    pattern: None,
         };
         let leaked = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(context.clone()));
         // SAFETY: `leaked` is a `FileContext` this test owns, and it outlives the read.

@@ -149,12 +149,6 @@ pub const QD_INDEX: usize = 32;
 /// Measured: `qd_length`.
 pub const QD_LENGTH: usize = 8;
 
-/// Measured: `qd_single`: `QueryDirectory.ReturnSingleEntry`, which mingw's header omits.
-pub const QD_SINGLE: usize = 36;
-
-/// Measured: `qd_restart`: `QueryDirectory.RestartScan`, likewise.
-pub const QD_RESTART: usize = 37;
-
 /// Measured: `qd_name`.
 pub const QD_NAME: usize = 16;
 

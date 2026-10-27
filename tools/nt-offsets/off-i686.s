@@ -61,16 +61,6 @@ _off_qd_name:
 _off_qd_class:
 	.long	12
 	.long	0
-	.globl	_off_qd_single
-	.align 8
-_off_qd_single:
-	.long	20
-	.long	0
-	.globl	_off_qd_restart
-	.align 8
-_off_qd_restart:
-	.long	21
-	.long	0
 	.globl	_off_qd_index
 	.align 8
 _off_qd_index:
