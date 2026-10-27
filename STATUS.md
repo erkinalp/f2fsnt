@@ -27,48 +27,79 @@ lands with it green.
 * **The listing's entries have no names** and a zero timestamp on ReactOS.  The *record layout* is proven
   correct on the host: `the_listing_records_carry_name_inode_and_type` walks the listing over a volume this
   project formatted and finds `dir` by name, with the right inode and `FILE_ATTRIBUTE_DIRECTORY`.
-* **The directory buffer itself is not proven correct, and ReactOS says so.**  A guest run on 2026-10-27
-  stopped on ReactOS's own invariant:
+* **The directory buffer is wrong, and kernel32 says so precisely.**  A fresh volume, `FindFirstFile`-style
+  enumeration of three entries (`"."`, `".."`, `"hello.txt"`):
 
   ```
+  cursor from=0 bytes=312 next=3
   *** Assertion failed: DirInfo.FullDirInfo->NextEntryOffset == 0
   ```
 
-  followed by a last-chance page fault inside `ObOpenObjectByName -> IopQueryAttributesFile ->
-  NtQueryAttributesFile` (`/var/tmp/vm-work/run1/serial-phase1-assert-fault.log`).  The invariant is that the
-  **last** record in a directory-information buffer terminates the chain; `dirquery::place` does zero that
-  field and a host test checks it, so the host tests and the kernel disagree about something the tests do not
-  model.  Two candidates, and this is not yet resolved: the class asked for (`serves_directory` accepts only
-  `FILE_BOTH_DIRECTORY_INFORMATION`, so any other class is refused, and how ReactOS reacts to that refusal is
-  the guest's behaviour, not ours) and the length reported in `IoStatus.Information` versus what the caller
-  believes it received.  The earlier claim that "the defect is between the record and ReactOS's display, not
-  in the layout" is therefore withdrawn: a kernel assert is evidence about the buffer, not the display.
+  -- the assert is in ReactOS's own `dll/win32/kernel32/client/file/find.c:902`, i.e. the *caller* believes
+  the chain should end and does not find the terminator.  `dirquery::place` does zero the last record's
+  `NextEntryOffset` and a host test checks that, so the driver and the caller disagree about something the
+  host tests do not model.  **This bullet twice had the wrong shape**: it first said the record layout was
+  proven and the defect must be in ReactOS's display, then it blamed a possible information-class mismatch
+  on my reading rather than on a measurement.  What is actually measured is the line above -- 312 bytes,
+  three entries, no terminator seen -- and the candidates (what `IoStatus.Information` reports versus what
+  the caller walks, and whether the 312-byte buffer is the one we filled) are listed as candidates, not
+  answers.
 * **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
   `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`; the number printed
   is larger than any 256 MB volume can be, so either the cast or the value it casts is wrong.
-* **A file read through the driver returns the wrong bytes.**  The read path itself works: `type
-  D:\hello.txt` issues the create, the read IRP arrives, and the serial log shows `read: ino=5 /
-  mounted / inode / done`.  What the console prints is not the file -- the guest shows a handful of
-  misaligned characters (`d l & £ Q V ♦` for a 17-byte `hello from linux`), i.e. the first character is
-  the *last* of the file and the rest is NUL-ish.  This used to be described here as "hangs, then no
-  read IRP arrives"; that was the double-completion bug, fixed, and what is left is a data-placement
-  defect in the read handler.  Screenshot and serial log: `/var/tmp/vm-work/b2copy.png`,
-  `serial-final.log`.
-* **A file cannot be opened for writing**, so `IRP_MJ_WRITE` is never reached.  `echo F2FS-WRITE-1 >
-  D:\hello.txt` prints `Can't redirect to file D:\hello.txt`, which is `CreateFile` failing, and no
-  `entry major=4` appears in any of the four serial logs.  A *directory* create does work (`create
-  resolved text='/newdir' disposition=2` and the directory appears), so the create path is not
-  uniformly broken -- the difference between a directory create and a file create-for-write is where
-  the bug is.  This is why "a write surviving a remount" is not merely untested: it cannot be
-  attempted yet.
+* **A file read through the driver returns the wrong bytes, and not the same wrong bytes twice.**  The read
+  *length* is right and the read path completes (`read: ino=5 / mounted / inode / done`), but the content is
+  mostly zeros with a few varying bytes: the same 6400-byte file sums to `15469` in one boot and `16529` in
+  the next (expected `372000`), and a 17-byte inline file sums to `275` (expected `1256`) with a head of
+  `00 00 00 00 00 00 00 00 00 00 00 33 4d 52 41 00`.  **Two boots disagreeing rules out a caching
+  artifact**, which is what makes this a defect in the read path rather than in a buffer being reused.  This
+  bullet has now been wrong twice: once as "hangs, then no read IRP arrives" (that was the
+  double-completion bug, fixed) and once as "the first character is the last of the file and the rest is
+  NUL-ish" (an inference from a screenshot, which the probe contradicts).  Measurements:
+  `/var/tmp/vm-work/run3/`.
+* **Every write-intent operation fails, with `STATUS_NOT_IMPLEMENTED` -- and the cause is ours.**  In-guest,
+  by a probe program rather than through `cmd`:
+
+  ```
+  [A] CreateFile CREATE_ALWAYS        FAILED err=1 ntstatus=0xc0000002
+  [B] CreateFile GENERIC_WRITE big.txt handle=0000007c
+  [B2] WriteFile                       FAILED err=1 ntstatus=0xc0000002
+  [C] CreateDirectory                  FAILED err=1 ntstatus=0xc0000002
+  ```
+
+  The mechanism was then measured on the host, on the same volume: `repair_at_mount` calls
+  `writer.checkpoint(false)` on **every** mount, so mounting dirties the volume; `perform::create` and
+  `perform::write` then call `Writer::open`, which refuses a volume that is not cleanly unmounted
+  (`mutate.rs`), and `Error::Unsupported` maps to `STATUS_NOT_IMPLEMENTED`.  Host transcript: the same
+  volume that accepts `create_file` + `commit` + remount-read when clean refuses `Writer::open` with
+  *"volume was not cleanly unmounted; the repairing entry point replays its journals"* once the driver's
+  mount has touched it.  **So the driver dirties the volume and then its own write path refuses it** -- a
+  self-inflicted deadlock on every write, not a write-protect and not a missing handler.  Two earlier claims
+  in this file are withdrawn because this measurement contradicts them: "a *directory* create does work"
+  (`CreateDirectory` fails, and the `/newdir` create in the older log has no `create completing` line at
+  all) and "`IRP_MJ_WRITE` is never reached" (for an *existing* file the open takes `Step::Open`, succeeds,
+  and the log does show `entry major=4` and then `major=9`; the refusal is inside the handler).
 * **File data has never round-tripped through the driver.**  `IRP_MJ_READ` and `IRP_MJ_WRITE` both
   complete with `STATUS_SUCCESS`, but nothing reads a file's contents through the driver and compares
   them with the image, and the one attempt that did read returned the wrong bytes (above).  Until that
   exists, "read+write path" is a claim about the core, not about NT.
-* **The volume stays *consistent* across a mount and a crash, which is not the same as durable.**
-  `fsck.f2fs` reports every counter `[Ok..]` after a mount followed by an abrupt QEMU kill, and after a
-  clean shutdown (`/var/tmp/vm-work/fsck-states.txt`).  Nothing was written in either case, so this
-  says the mount does not corrupt -- not that a write survives.
+* **A mount followed by a clean shutdown leaves the checkpoint's `nat_bits` corrupted.**  `fsck.f2fs -f` on a
+  copy of the post-shutdown partition prints `Info: Corrupted valid nat_bits in checkpoint` and then
+  `Info: Write valid nat_bits in checkpoint`, after which every `[FSCK]` check passes.  So the volume is
+  *recoverable* and the counters are consistent, but the checkpoint the driver wrote does not have valid
+  `nat_bits`, and `fsck` has to fix it.  Not established whether this is new.  (`fsck-states.txt` from an
+  earlier mount-only run showed every counter `[Ok..]`; that run wrote nothing, which is why it did not show
+  this.)
+* **What *did* survive a reboot: the driver's own block writes.**  This is the one durability result, and it
+  is narrower than "a write survives".  The host can read the checkpoint *version* out of the image, and on
+  the same volume it goes `1171274375` (host-made, cleanly unmounted) -> `1171274377` after mount + clean
+  shutdown -> `1171274378` after the next boot's mount -- and the next boot *read back* `1171274377`, so the
+  checkpoint the driver wrote was still there.  After the reboot the two host-made files were still present
+  with the same host-side content hashes, and the probe's own files were correctly absent (`ENOENT` /
+  `0xC0000034`).  So: **the driver's writes to the volume persist across a reboot; a user file written
+  through the driver does not, because no user file can be written at all** (see the
+  `STATUS_NOT_IMPLEMENTED` bullet).  The distinction is the whole point -- the first half is evidence, the
+  second half is the bug.
 * **`uf2fs.dll` exists and links, but is not yet a `fmifs` provider.**  The kernel driver is what mounts a
   volume; `nt-shim/` is the user-mode DLL that `fmifs.dll` would load, and it is verified under Wine 9.0: a
   host exe loads it and gets correct verdicts (counts equal to the Linux CLI's) on five images, including a
