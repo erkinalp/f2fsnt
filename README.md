@@ -17,16 +17,28 @@ what is not.  Licensing and attribution: see `NOTICE`.
 | `f2fs-core` | the port itself: format, checksums, NAT/SIT/SSA, nodes, inodes, directories, file data. `no_std` + `alloc`, zero dependencies, `forbid(unsafe_code)`. |
 | `f2fs-host` | host block devices: image files and raw volumes. |
 | `f2fs-cli` | `f2fsnt` inspection tooling, and `f2format` for formatting. |
-| `f2fs-nt` | the NT kernel driver: the dispatch table, the volume probe, the IRP device, and the layers that fill NT's information classes.  Compiles only for Windows targets; see the status below. |
+| `f2fs-nt` | the NT kernel driver: the dispatch table, the volume probe, the IRP device, and the layers that fill NT's information classes.  Compiles only for Windows targets. |
+| `nt-shim/` | **not a workspace member** — its own workspace, because the main one carries the driver's kernel link flags for the same target.  The user-mode `uf2fs.dll` that `fmifs.dll` loads, with no checking logic of its own: it calls `f2fs-cli`'s. |
+
+`contrib/freeldr-f2fs/` is the boot-stage F2FS reader for FreeLoader (BIOS installs), submitted as
+`LiberNT/LiberNT` PR #103; `docs/freeldr-f2fs.md` is its design, `contrib/freeldr-f2fs/*/README.md` the
+evidence, and `scripts/e2e/` the QEMU harness that boots real volumes to prove it.
 
 ## Verify it yourself
 
 ```sh
+./scripts/gate.sh          # the arbiter: every suite, clippy, both Windows cross-checks, the
+                           # oracle cross-check, and the differential harness against fsck.f2fs
+```
+
+It prints per-crate counts and a total rather than a bare pass, because an earlier version summed
+"test result: ok" lines and silently lost a suite — once hiding a failure, once dropping a suite
+entirely.  Individual pieces, if you want to watch one:
+
+```sh
 oracle/build-image.sh                              # mkfs.f2fs + sload.f2fs
-CARGO_INCREMENTAL=0 cargo test -j 2 -p f2fs-core   # see the note below
-CARGO_INCREMENTAL=0 cargo test -j 2 -p f2fs-host --test oracle
-cargo clippy --workspace --all-targets             # the workspace denies these lints
-cargo check --release -p f2fs-nt --target x86_64-pc-windows-msvc
+CARGO_INCREMENTAL=0 cargo test -j 2 -p f2fs-core   # the oracle suite (SKIPs, loudly, without tools)
+cargo clippy --workspace --all-targets
 ```
 
 The oracle suite compares every superblock and checkpoint field against
@@ -39,9 +51,18 @@ or the tools are absent.
 Two environment notes, because both cost real time to rediscover:
 `CARGO_INCREMENTAL=0` is required (`cargo test` otherwise aborts *inside rustc*
 on some paths, and the abort reads like a compile failure), and `-j 2` avoids the
-linker segfaulting under memory pressure.  If `cargo test --workspace` hits the
-compiler, run the crates individually as above -- that is what the numbers in the
-status below were measured with.
+linker segfaulting under memory pressure.  The i386 driver image is built and checked by
+`scripts/build-driver.sh i686` rather than by the gate: it needs nightly and `-Z build-std`, because
+the prebuilt `core` carries `panic=unwind` and the unwinder lives in a user-mode DLL.
+
+The end-to-end boot harness is documented in `docs/e2e-boot.md` and needs a FreeLoader build:
+
+```sh
+scripts/e2e/f2fs-boot.sh all --boot-files <dir with FREELDR.SYS and ROSLOAD.EXE>
+```
+
+It will tell you if that build is older than the driver sources, because judging a stale build is how
+it once reported two false failures.
 
 ## Status
 
@@ -54,11 +75,13 @@ double-indirect node.  Every one of those operations is checked by `fsck.f2fs`
 accepting the volume without repair, and by `dump.f2fs` decoding the result
 independently.
 
-**The NT side is not yet a working driver, and the table says exactly how far
-it has got.**  What exists and is tested on Linux: the volume window, the status
-mapping, the information classes, the query buffer protocol, the directory-record
-chain, the volume-information facts, and the class dispatch -- generated from
-ReactOS's headers rather than transcribed.
+**The NT side is a working driver on ReactOS, and the table in [STATUS.md](STATUS.md) says exactly how
+far.**  It loads, registers, mounts a real `mkfs.f2fs` image, lists the root, opens and reads a file, and
+answers security requests by asking the kernel -- `docs/vm-evidence.md` is the transcript, and it is a
+transcript rather than a summary on purpose.
+
+What is *not* claimed: that it works on Windows.  ReactOS is the NT-family kernel it has run on, and no
+Windows kernel has loaded it.
 
 The `IRP` and `IO_STACK_LOCATION` structures are **measured, not remembered**:
 `crates/f2fs-nt/src/irp.rs` holds them as byte arrays whose sizes, alignments and
@@ -68,40 +91,31 @@ accessors rather than `#[repr(C)]` field lists because the headers align
 individual members -- `QueryFile.FileInformationClass` sits at 16, not 12 -- and
 Rust aligns a whole structure rather than a member.
 
-That made the handlers writable.  A volume can now be **mounted**: the
-`IRP_MN_MOUNT_VOLUME` handler probes the offered device with the same recogniser the
-oracle suite exercises, creates a volume device whose extension holds the volume's
-state, and links it into the VPB the I/O manager already created.  Volume state and
-per-file state give `IRP_MJ_CREATE` the two contexts it needs, and create now
-unpacks the disposition the I/O manager packs into the top byte of
-`Parameters.Create.Options`, validates it against ReactOS's own rules, resolves the
-name, decides with the six-by-three disposition table, carries the action out
-through `f2fs-core`'s writer, and fills the handle's context.  The two query majors
-answer from the tested class dispatch, and `IRP_MN_VERIFY_VOLUME` compares the
-superblock's UUID.
+`majors.rs` documents **17 majors: 13 `Implemented`, 2 `Delegating`, 2 `Scaffold`**, with 15 handlers
+installed; the documented states and the installed handlers are checked against each other in both
+directions, so neither can drift ahead of the other.  A test asserts the volume does **not** advertise
+`FILE_PERSISTENT_ACLS`, because the security descriptor is enforced on the two security majors only and
+the flag is Windows' promise that it is enforced on files.
 
-`majors.rs` calls **three majors `Implemented`** and file-system control
-`Delegating`; the states and the installed handlers are checked against each other in
-both directions, so neither can drift ahead of the other.
-
-The behaviour lives in `perform.rs`, which contains no IRPs and is tested on a Linux
-host against a volume formatted in memory: creating files and directories, replacing
-a file, refusing to replace a directory, resolving names, and noticing a different
-volume.
+The behaviour lives in `perform.rs`, which contains no IRPs and is tested on a Linux host against a
+volume formatted in memory: creating files and directories, replacing a file, refusing to replace a
+directory, resolving names, noticing a different volume, and the two durability policies
+(`WriteMode::WriteThrough`, the default, and `WriteMode::WriteBack`, which is implemented and tested but
+not selectable -- see `docs/roadmap.md` for why that is deliberate).
 
 `IRP_MN_QUERY_DIRECTORY` lists a directory through the tested record builder and
 buffer protocol, with the scan position kept on the **handle** -- without which a
 caller's enumeration restarts and never ends.
 
-What still does not exist: the data path (read, write, set-information, close and
-the rest), and the attribute, share-access and security handling a real create
-performs.  **Nothing has run on Windows** -- the driver is compile-verified in
-release and no further.
+Both driver images link: x86-64 through the gate (17 `ntoskrnl` imports, `DRIVER IMAGE OK`), and i386
+through `scripts/build-driver.sh i686` (765021 bytes, `machine=0x14c`, `subsystem=1`, the same 17
+imports).  What remains unverified on the NT side is **a write surviving a remount**.
 
-**Nothing here has run on Windows.**  The NT crate is compile-verified against
-`x86_64-pc-windows-msvc` **in release**, which is the only profile in which a
-driver-shaped crate is meaningful: it is built with `panic = "abort"`, as
-kernel-mode code must be, and cannot unwind.
+"Nothing has run on Windows" is still true, and it is the one sentence here that has survived every
+revision: the driver runs on ReactOS, and the x86-64 image is also compile-verified and linked in release
+for the Microsoft ABI -- the only profile in which a driver-shaped crate is meaningful, since it is built
+with `panic = "abort"` as kernel-mode code must be and cannot unwind.  A kernel that no one here can boot
+is not a passing test, whatever the linker says.
 
 `docs/verification.md` is the register: every claim above is either backed by a
 test named there or listed as a boundary.
