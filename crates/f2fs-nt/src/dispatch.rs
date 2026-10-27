@@ -564,6 +564,26 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             let size = u64::from_le_bytes(buffer[..8].try_into().expect("eight bytes"));
             crate::perform::set_end_of_file(volume, context.ino, size)
         }
+        // **Setting the position**, which is `SetFilePointer`'s class and the other half of the position
+        // contract: reads and writes advance `FileObject->CurrentByteOffset` (see `advance_position`), so a
+        // caller must be able to place it.  The value is a `LARGE_INTEGER`, and it is written to the live
+        // file object rather than to any cached copy.
+        classes::FILE_POSITION_INFORMATION => {
+            if length < 8 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            let position = i64::from_le_bytes(buffer[..8].try_into().expect("eight bytes"));
+            let file_object = stack.file_object();
+            if file_object.is_null() {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            // SAFETY: the I/O manager keeps the file object live for the duration of its request.
+            unsafe { (*file_object).set_current_byte_offset(position) };
+            Ok(())
+        }
         classes::FILE_DISPOSITION_INFORMATION => {
             if length < 1 {
                 return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
