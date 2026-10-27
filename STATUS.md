@@ -85,9 +85,11 @@ lands with it green.
   reboot (`sha256` match on a 6400-byte payload) -- the first time a guest write has been read back and
   agreed.  Two things remain:
 
-  * **`DeleteFile` is refused**, with `STATUS_INVALID_INFO_CLASS`: the handler serves only
-    `FILE_DISPOSITION_INFORMATION` (class 13) and ReactOS asks for another class.  A missing class, not a
-    missing operation.
+  * **`DeleteFile` was refused with `STATUS_INVALID_INFO_CLASS`**, and the class was the reason: the
+    handler served `FILE_DISPOSITION_INFORMATION` (13) while `DeleteFile` sends
+    `FileDispositionInformationEx` (64), which is a dword of flags rather than a byte.  Fixed in
+    `a914c1f` -- `DELETE` deletes, a clear word does not, and `ON_CLOSE` is **refused** by name instead
+    of being done early, because this driver deletes immediately.  Guest confirmation owed here too.
   * **the volume did not survive its own writes, and that is fixed but not yet guest-confirmed.**  The
     checkpoint dropped the inodes the create path had just made -- `f2fsnt check` found three problems and
     `fsck.f2fs` six -- and a second write session took the root inode with it, so the next boot could not
