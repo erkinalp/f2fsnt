@@ -1746,10 +1746,13 @@ and ReactOS prints:
                0 Dir(s)  14,216,018,921,745,090,984 bytes free
 ```
 
-**A Rust F2FS driver, listing the root of an `mkfs.f2fs` image on ReactOS.**  Two data bugs remain and both
-are visible in that output: the entry has **no name**, and the free-space figure is absurd.  Neither is a
-plumbing problem -- one is in the record builder, the other in the volume's unit arithmetic -- and both are
-ordinary bugs with local oracles.
+**A Rust F2FS driver, listing the root of an `mkfs.f2fs` image on ReactOS.**  The output shows two data bugs,
+and **both were plumbing after all** -- which is worth recording, because this paragraph used to say the
+opposite: "neither is a plumbing problem -- one is in the record builder, the other in the volume's unit
+arithmetic".  The entry had no name because the handler wrote into `UserBuffer` while the caller was handed
+the never-written `SystemBuffer` (`4475d87`), and the free figure was absurd because `dir` asks a class the
+driver did not serve, so it printed uninitialised memory (`90b3f76`).  Both were in the request plumbing, and
+both looked like arithmetic until the class or the buffer was checked.
 
 ### A filesystem's dispatch routine does not complete its own IRP
 
@@ -1762,13 +1765,26 @@ IoCompleteRequest(irp, IO_NO_INCREMENT);
 return status;
 ```
 
-**That is one completion too many.** For an ordinary IRP the I/O manager completes the request with the
-status the dispatch routine returns; `IoCompleteRequest` is for requests a driver completes later, after
-returning `STATUS_PENDING`.  Calling it *and* returning a status is a double completion, and it produced the
-whole graveyard of symptoms this project chased: completions that never returned, requests that re-issued in
-a loop, and a directory query that appeared to work but never delivered.
+**On ReactOS that was one completion too many -- for most requests, and for a reason this file stated
+wrongly.**  It said "for an ordinary IRP the I/O manager completes the request with the status the dispatch
+routine returns".  That is not NT's contract: a driver completes its own IRPs, and every real filesystem does.
+What ReactOS actually has is a *deferred* path -- `IopPerformSynchronousRequest` completes the IRP itself when
+the caller marked it `IRP_DEFER_IO_COMPLETION` and the dispatch routine returns anything but
+`STATUS_PENDING` (`ntoskrnl/io/iomgr/iofunc.c:145-160`), and `NtReadFile` and `NtQueryDirectoryFile` do mark
+it.  So the empirical fix -- delete the completion -- was right for the requests that carry the flag, and it
+produced the graveyard of symptoms this project chased because completing those again *is* a double
+completion.
 
-The proof was a deletion.  With the create's completion removed:
+**The other half of the contract was missing, and the fix is the generalisation (`7c84db7`).**  Requests
+without the flag -- `NtLockFile`, and the create/close/set-information paths -- were then completed by
+*neither* side: their IRPs leaked, completion routines never ran, and asynchronous I/O would hang.  That is
+why a probe printed every result and never exited, for four rounds.  Completion now happens once, in
+`through_big_stack`, and is skipped exactly when the handler is pending or the caller marked the request --
+which is the same lesson this section already taught, stated as a rule rather than as a deletion.  Both forms
+were measured on the guest: unconditional (`2bd0864`) broke nothing, and the conditional one (`7c84db7`) is
+what the driver ships.
+
+The proof of the first half was a deletion.  With the create's completion removed:
 
 ```
 create completing ino=5 action=1
