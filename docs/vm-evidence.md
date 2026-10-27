@@ -805,8 +805,14 @@ own writer, so there is one writer at a time; a host test walks write -> create 
 fails on the old code (the second write returns `STATUS_FILE_CORRUPT_ERROR`, so the sequence could not even
 complete).  The host reproducer that isolated it is `hostrepro/faithful` in this directory.
 
-Two things it does **not** touch, and both still need a guest run: whether the volume now survives the same
-session (the reason to believe it does is the host test, not a boot), and the `nat_bits` defect, which is
-unchanged and has a pristine control.  The read-bytes defect is also unrelated to this section's image --
-`4475d87` fixed which buffer the handler writes into, and this image predates it, so a read after the fix
-still has to be measured.
+Whether the volume now survives the same session still needs a guest run -- the reason to believe it does is
+the host test, not a boot.  The read-bytes defect is unrelated to that fix: `4475d87` changed which buffer the
+handler writes into, and this section's image predates it, so a read after it still has to be measured.
+
+The **`nat_bits`** complaint that recurs in this section's transcripts is now understood and fixed
+(`1ed1771`), and it is not a volume-consistency problem: this writer never rewrites the `nat_bits` summary,
+so the checkpoint should never have claimed one -- `CP_NAT_BITS_FLAG` was telling `fsck.f2fs` to trust a
+bitmap that no longer described the volume, so fsck repaired a volume whose only fault was being mounted.
+It reproduces with no driver in the loop (an `mkfs.f2fs` + `sload.f2fs` image, our writer's mount and clean
+checkpoint, then fsck's own verdict), which is how it was fixed without a VM; the same test also found that
+`mkfs.f2fs` alone is not a valid control on this f2fs-tools, because its own nat_bits already read stale.
