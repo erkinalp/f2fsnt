@@ -5,7 +5,15 @@
 //! `sdk/include/xdk/iotypes.h` declares `FILE_INFORMATION_CLASS` at line 1256 and `FSINFOCLASS` at
 //! line 1380, and the values below are that enumeration's implicit numbering.  The extraction
 //! stops at the first `#if` in the enumeration, because everything after it depends on
-//! `NTDDI_VERSION`; every class this driver serves is declared before that point.
+//! `NTDDI_VERSION`.
+//!
+//! **Three classes were measured rather than generated, and say so.**  `FileAttributeTagInformation`,
+//! `FileDispositionInformationEx` and the legacy `FileDispositionInformation` are the classes that a
+//! caller turned out to need and that the pre-`#if` region does not supply (the Ex form is
+//! version-guarded there).  They were measured the way everything else in this crate is: a C probe
+//! compiled against mingw's DDK, which on both i386 and x86-64 gives `0x23`, `0x40` and `0x0d` -- the
+//! numbers the guest's own traces showed.  The paragraph above used to claim that *every* class this
+//! driver serves came from before the `#if`, which stopped being true when those three landed.
 //!
 //! The mapping is the decision layer of `IRP_MJ_QUERY_INFORMATION`, `IRP_MJ_QUERY_VOLUME_INFORMATION`
 //! and `IRP_MN_QUERY_DIRECTORY`: given a class number, which of [`crate::serve`]'s queries answers
