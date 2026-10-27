@@ -76,8 +76,12 @@ it is a claim.
   once.  The record builder itself is consistent: `align8(94 + name_bytes)` gives 96 + 104 + 112 = **312**,
   which is both what `place` reports writing and what the trace prints as `IoStatus.Information`.  Reads are
   fixed and confirmed; **the listing was not re-tested**, so this stays open rather than claimed.
-* **The reported free space is absurd** (`dir` prints ~1.4e19 bytes).  `serve_volume` casts
-  `available_units` from `u64` to `i64`, which cannot represent a value above `i64::MAX`.
+* **The reported free space was absurd** (`dir` printed ~1.4e19 bytes), and the guess here was wrong: the
+  units are blocks, bounded by `total_units`, so the `u64` -> `i64` cast cannot overflow.  Free space comes
+  from `FileFsFullSizeInformation` (**class 7**), which `volume_query_for` did not serve -- a refused query
+  writes nothing, so the caller printed uninitialised memory.  The same defect as `DeleteFile`'s refused
+  query, found the same way.  Class 7 is served now (`90b3f76`) with total, caller-available and
+  actual-available units; **guest confirmation owed**, since the probe has not run against this build.
 * **`SET_SECURITY` reads the caller's descriptor pointer with no SEH guard.**  Measured: ReactOS puts the
   raw user pointer in `Parameters.SetSecurity.SecurityDescriptor` (`file.c:1837`) with nothing probed.  It
   works because the IRP arrives in the calling thread's context; a bad pointer bugchecks.  `ProbeForRead`
