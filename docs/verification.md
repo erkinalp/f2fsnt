@@ -136,11 +136,17 @@ Stated plainly, because a boundary that is not written down looks like coverage.
   map. The copy flip makes the *metadata* atomic; the dentry is not.
 * **One dentry block per directory chain** — the bucket layout is read correctly, but
   no additional index level is ever built by the writer.
-* **ACLs are not implemented.** The representation is specified in
-  `nt-integration.md` §6.3 (POSIX ACL blob ↔ NT security descriptor), but no code
-  decodes or synthesises one.
-* **xattr *writing* is unverified.** `setfattr`/`getfattr` are not installed, so only
-  the read path agrees with `dump.f2fs`.
+* **ACLs used to be listed here as "not implemented", and that is no longer true.**  This
+  entry said the representation was specified in `nt-integration.md` §6.3 "but no code
+  decodes or synthesises one".  Both halves now exist and are tested: the POSIX ACL blob
+  round-trips through `xattr` (§"Access control lists"), and `ntsec` encodes and decodes a
+  `SECURITY_DESCRIPTOR_RELATIVE` and maps the two ways (§"Windows security descriptors").
+  The boundary that replaced it is narrower and is stated where it belongs: the driver
+  enforces the descriptor on the two security majors and not on the data path, which is why
+  `FILE_PERSISTENT_ACLS` is not advertised.
+* **`xattr` *writing* has no independent oracle.**  `setfattr`/`getfattr` are not installed,
+  so the write path is checked by our own reader and by `dump.f2fs` rather than by a second
+  tool that could disagree with both.
 * **Sparse files cannot be created**; holes are only read tolerantly.
 * **The initial free-nid scan is not reproduced** (`nat.rs`), which bounds how
   quickly the writer finds a free node id after a volume is heavily used.
@@ -219,10 +225,13 @@ Two things this needed, and one that is still missing:
 * writing one needs an inode that takes the **node** path, so this is verified on a fixture
   inode with `i_inline == 0` (see the xattr section above for why an inline inode cannot be
   used yet);
-* **NT security descriptors are not implemented.**  The mapping between a POXIS ACL and a
-  Windows SD -- the design in `nt-integration.md` §6.3 -- is what "round trip both ways"
-  still needs, and it is the reason the ACL *blob* is verified here rather than the
-  cross-platform pair.
+* **NT security descriptors were "not implemented" when this bullet was written**, and the
+  next section is where that changed: `f2fs-core::ntsec` now encodes and decodes a
+  `SECURITY_DESCRIPTOR_RELATIVE`, an `ACL`, an `ACCESS_ALLOWED_ACE` and a `SID`, and maps
+  POSIX ACLs to and from them, with every access-mask constant asserted against
+  `mingw-w64`'s `winnt.h`.  What this particular test does *not* exercise is that mapping --
+  which is why it is called the ACL *blob* rather than the cross-platform pair, and why the
+  pair has its own section and its own round trip.
 
 ## Windows security descriptors, and the ACL mapping
 
@@ -567,23 +576,47 @@ positivity rather than a number.
 **The attribute word is reasoned, not copied.**  `FILE_CASE_SENSITIVE_SEARCH` and
 `FILE_CASE_PRESERVED_NAMES` are F2FS's, and `FILE_SUPPORTS_EXTENDED_ATTRIBUTES` is claimed
 because this project writes and verifies xattrs.  `FILE_NAMED_STREAMS` and `FILE_PERSISTENT_ACLS`
-are **deliberately absent**: alternate data streams are not mapped on disk and the
-security-descriptor handlers do not exist.  An attribute word is how an application discovers
-what a volume can do, so claiming a capability that is not there is worse than claiming none.
+are **deliberately absent**, for two different reasons that are worth keeping apart:
+
+* alternate data streams are not mapped on disk at all -- there is nothing to advertise;
+* `FILE_PERSISTENT_ACLS` is absent even though the security-descriptor handlers **do** exist
+  now.  They call `SeAccessCheck` for the mask a request names, but `IRP_MJ_CREATE`, `READ`,
+  `WRITE` and the query majors consult no descriptor, so the flag's promise -- that a file
+  system *enforces* security on files -- would be false for every open that is not a
+  security request.  The paragraph here used to justify the absence with "the
+  security-descriptor handlers do not exist", which was true once and is now the weaker
+  reason of the two.
+
+An attribute word is how an application discovers what a volume can do, so claiming a
+capability that is not there is worse than claiming none -- and `majors.rs` asserts the ACL
+flag is clear *and* pins the whole word to `0x0080_0003`, so neither absence can be undone
+by editing a comment.
 
 ## What is refused, and why
 
-The handlers themselves are **not written**.  Reading `FileInformationClass` and the caller's
-buffer out of an `IRP_MJ_QUERY_INFORMATION` needs the `IRP` and `IO_STACK_LOCATION` layouts, and
-mingw's DDK headers -- `ddk/wdm.h`, `ddk/ntddk.h`, `ddk/ntifs.h` -- are not reachable from this
-environment (all three answer 404).  Hand-writing those structures from memory is refused rather
-than attempted: a wrong `IRP::UserBuffer` offset is not a wrong answer, it is memory corruption
-inside a kernel driver, and nothing here can catch it.  The verified functions are ready for the
-wiring; the wiring needs the DDK headers or a Windows host.
+**This section used to say the handlers were "not written",** because reading
+`FileInformationClass` and the caller's buffer needed the `IRP` and `IO_STACK_LOCATION`
+layouts and "mingw's DDK headers -- `ddk/wdm.h`, `ddk/ntddk.h`, `ddk/ntifs.h` -- are not
+reachable from this environment (all three answer 404)".  That was true, and then the
+headers were found: mingw-w64 installs its WDK-compatible copies at
+`/usr/i686-w64-mingw32/include/ddk/ntddk.h` (and the x86_64 equivalent), symlinks into
+`/usr/share/mingw-w64/include/ddk/`, which is not the `ddk/` under a ReactOS checkout that
+the 404s came from.
 
-The same reasoning applies to `DEVICE_TYPE`: `FILE_DEVICE_DISK` is not in the headers available
-here, so `VolumeFacts::device_type` is the driver's value to supply and no test asserts what it
-is.  A constant I cannot ground does not go into the code.
+With them, `irp.rs` holds `IRP` and `IO_STACK_LOCATION` as byte arrays whose sizes,
+alignments and field offsets were **printed by mingw-w64's compiler** rather than
+remembered, and a test asserts every number -- the headers align individual members, so
+`QueryFile.FileInformationClass` sits at 16 and not 12, and Rust aligns a whole structure
+rather than a member.  The handlers on top of them are written, exercised at the ops layer
+by `cargo test -p f2fs-nt`, and have run on ReactOS (`docs/vm-evidence.md`).
+
+The refusal that *does* still stand is narrower: a constant the headers do not ground does
+not go into the code.  `FILE_DEVICE_DISK` was the example here, and it is now grounded --
+`status::FILE_DEVICE_DISK` is 7 and `FILE_DEVICE_DISK_FILE_SYSTEM` is 8, both asserted
+against the header, and the control device must be created with the *file-system* type
+because that is the list `IoRegisterFileSystem` inserts into.  A driver that creates its
+control device with the wrong type is never offered a volume, and nothing about the
+compile would say so.
 
 
 ## Closing audit
