@@ -5,18 +5,30 @@ much smaller than it looks from the outside.  This is the dependency order, with
 verified *against* -- because every part of this project has been checked against a reference tool,
 and a piece without a reference oracle is a piece that will be wrong in a way nobody notices.
 
-## 1. Finish the driver (blocks everything)
+## 1. The driver: what is actually left
+
+*Corrected 2026-10-27.  This table previously listed four things as **missing** that had been implemented for
+some time -- `Writer::write_at`, and the write, set-information, cleanup, flush and security handlers.  The
+plan was the last thing anyone read and the first thing to go out of date, which is the worst possible order.*
 
 | | state | verified by |
 | --- | --- | --- |
-| file content write (`Writer::write_at`) | **missing** | `dump.f2fs` + a read-back, as `create_file` is |
-| `IRP_MJ_WRITE`, `IRP_MJ_SET_INFORMATION` | missing | the ops-layer tests, then a VM |
-| `IRP_MJ_CLEANUP`, `IRP_MJ_FLUSH_BUFFERS` | missing | a flush must be a `Writer::commit` |
-| `IRP_MJ_QUERY/SET_SECURITY` | missing | the existing SD-to-ACL mapping, oracle-tested |
-| i386 vs x86-64 codegen | open | the image check on both |
+| `Writer::write_at` | **present** (`mutate.rs:1548`) | the installer's populate writes real files, and `--verify` compares the whole tree against the source |
+| `IRP_MJ_WRITE` (`dispatch.rs:558`), `SET_INFORMATION` (`:497`) | **implemented** | the ops-layer tests in `majors.rs` (5) |
+| `IRP_MJ_CLEANUP` (`:416`), `FLUSH_BUFFERS` (`:465`) | **implemented** | ops-layer tests |
+| `IRP_MJ_QUERY/SET_SECURITY` (`:709`, `:648`) | **implemented** | `acl.rs`/`ntsec.rs` round-trip tests |
+| i386 vs x86-64 codegen | **open** | the image check on both |
 
-The write path is the gate: nothing userland is useful while a file cannot be written after creation,
-and two majors cannot exist without it.
+One thing worth knowing about the flush: **`write` commits per call** (`perform.rs:476`), so a write is
+durable without waiting for a flush, and `IRP_MJ_FLUSH_BUFFERS` only pushes the device's own write cache out
+(`perform.rs:566`).  That satisfies the durability requirement, but it is a different design from the one this
+document originally asked for ("a flush must be a `Writer::commit`"), and the cost is a checkpoint per write
+-- correct and slow, where a write-back design would be fast and complicated.  Recording it as a choice
+rather than letting the next reader assume a bug.
+
+What is genuinely unverified on the NT side is a **write recorded in the VM**: `vm-evidence.md` covers the
+driver loading, registering and mounting a volume, not a write surviving a remount.  That is the next piece of
+evidence to collect, and it needs no new code.
 
 ## 2. `uf2fs.dll`: the formatter *and* the checker
 
