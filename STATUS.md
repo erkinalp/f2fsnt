@@ -47,6 +47,19 @@ it is a claim.
   writer.  The guest now reports **no problems** after a clean shutdown, survives a second write session,
   and serves every file after a remount.
 
+### Fixed, with the image as the evidence
+
+* **No request was ever completed.**  `objdump` on the built driver found exactly **one** call to
+  `IoCompleteRequest`, inside `verify_volume`; every other handler filled `IoStatus` and returned.  It
+  looked correct because ReactOS's synchronous path reads `Irp->IoStatus` when a dispatch routine does not
+  return `STATUS_PENDING` -- so callers got the right data from an IRP nobody had completed, which is why
+  hundreds of rounds of guest testing never caught it.  What it cost was invisible in a transcript:
+  completion routines never ran, file objects were never dereferenced, requests were never freed, and
+  asynchronous I/O would have hung forever.  The visible symptom was the probe that printed every result
+  and never exited.  Completed once now, in `through_big_stack`, which is installed for every major
+  (`2bd0864`), and the rebuilt image has one call site.  **Guest confirmation owed**, with an unmistakable
+  signal: the probe should return to its prompt and not appear in the shutdown report.
+
 ### Fixed, with the reference checker as the evidence
 
 * **A mount alone corrupted the checkpoint's `nat_bits` claim.**  `CP_NAT_BITS_FLAG` tells `fsck.f2fs` it
