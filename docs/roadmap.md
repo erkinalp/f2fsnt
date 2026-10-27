@@ -104,7 +104,7 @@ compiles `f2fs-nt` for **`i686-pc-windows-gnu`**, which is the ReactOS configura
 builds under LiberNT fails the gate immediately instead of months later.  That is the whole reason the gate
 carries a cross-target `cargo check` at all.
 
-Where the two trees could diverge is the import surface, so it was measured rather than assumed: both export
+Where the two trees could diverge is the import surface, so it was measured rather than assumed.  Both export
 `SeAccessCheck` with the same ten arguments --
 
 ```
@@ -112,8 +112,42 @@ LiberNT  ntoskrnl/ntoskrnl.spec:1481  @ stdcall SeAccessCheck(ptr ptr ptr long l
 ReactOS  ntoskrnl/ntoskrnl.spec:1360  @ stdcall SeAccessCheck(ptr ptr ptr long long ptr ptr long ptr ptr)
 ```
 
--- which means the `SeAccessCheck@40` i386 decoration is the same for both and the ACL work below has one
-calling convention to satisfy, not two.  Any future import gets the same treatment before it is used.
+-- which means the `SeAccessCheck@40` i386 decoration is the same for both and the ACL work has one calling
+convention to satisfy, not two.
+
+The same comparison was made for **every** symbol the driver imports, not just the new three: all 17 (16 after
+`DbgPrint`) appear in both `ntoskrnl.spec` files, and the one that needs care is `DbgPrint`, which is
+declared **`@ varargs`** rather than `@ stdcall` in both trees --
+
+```
+ReactOS  ntoskrnl/ntoskrnl.spec:50   @ varargs DbgPrint(str)
+LiberNT  ntoskrnl/ntoskrnl.spec:55   @ varargs DbgPrint(str)
+```
+
+-- because a variadic export is cdecl and therefore *undecorated* on i386.  `scripts/make-ntoskrnl-def.py`
+already special-cases it (`CDECL = {'DbgPrint'}`); anyone regenerating the import list by hand will get
+`DbgPrint@4`, which no kernel exports.  The recipe that produced the table, run against a checkout:
+
+```sh
+names=$(awk '/^[[:space:]]*[A-Za-z][A-Za-z0-9]*[[:space:]]*$/{print $1}' \
+            crates/f2fs-nt/ntoskrnl-x64.def | grep -v '^EXPORTS$')
+echo "symbols: $(printf '%s\n' "$names" | wc -l)"     # 17, matching the gate's import count
+for n in $names; do
+  printf '%-32s reactos=%s libernt=%s\n' "$n" \
+    "$(grep -cE "^ *@ +(stdcall|varargs|cdecl) +$n\b" /var/tmp/reactos/ntoskrnl/ntoskrnl.spec)" \
+    "$(grep -cE "^ *@ +(stdcall|varargs|cdecl) +$n\b" /var/tmp/libernt-src/ntoskrnl/ntoskrnl.spec)"
+done
+```
+
+The count line is not decoration: extracting names from the `.def` is a *filter*, and a filter can silently
+drop inputs.  The first version of this recipe used a `sed` pattern that matched 5 of the 18 lines and printed
+no error, which would have read as "the other 13 are missing from both trees" — the same failure as a test
+summary that loses a suite without saying so.  Printing the count, and comparing it against the gate's own
+import count, is what makes the absence of a line mean something.
+
+It is not a gate step, because it needs two scratch checkouts that exist only on this machine; what it
+establishes is that the symbols are *exported*, and a spec entry marked `@ stub` would still link and then fail
+at run time, which is why the stubs are worth naming when an import lands rather than assuming otherwise.
 
 ## 2. `uf2fs.dll`: the formatter *and* the checker
 
