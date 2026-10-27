@@ -58,6 +58,18 @@ and `ret`.
    perfectly healthy.  Run it last, and from a window you can afford to lose.
 6. **`X:` is the read-only live CD**, so a driver cannot be copied there; it loads from the data CD
    (`D:`) by path.  `sc` and `reg` both exist in ReactOS 0.4.16 and `sc` works when typed.
+7. **`GetFileAttributes` page-faults in a clean boot** -- a kernel fault in `IopParseDevice`
+   (`reactos file.c:1274`), reproduced from a fresh boot, so it is not taint from an earlier crash.  Do
+   not call it from a probe; `FindFirstFile` is the safe way to ask the same question.  **Still open.**
+8. **The drive letters differ between the live CD and an installed system.**  Live: `X:` is the CD,
+   `D:` the data CD.  Installed: `C:` the system, `D:` the F2FS disk, **`E:` the data CD** -- so
+   `copy D:\f2fs.sys ...` fails with "volume does not contain a recognized file system", which is the
+   driver working correctly, not a broken CD.  Run probes from `E:`.
+9. **`dir D:\` used to kill the console, and that is now a regression test rather than a trap.**  ReactOS
+   asserted `DirInfo.FullDirInfo->NextEntryOffset == 0` (`kernel32/client/file/find.c:902`) because the
+   driver ignored `ReturnSingleEntry`; fixed in `16c8425`/`e709304` and `dir` now lists the volume.  If it
+   asserts again, the console can be recovered with `i` (Ignore) and the round still finishes -- but the
+   assertion means the directory protocol regressed, so it is worth stopping for.
 
 ## Where the load actually stands
 
