@@ -49,6 +49,23 @@ by the volume:
 * Everything still opens the volume read-only on a dirty volume, so the write-back state never outlives a
   mount.
 
+### Write-back, attempts 2 and 3: each one found a prerequisite
+
+**Attempt 2** (after `Writer::view()` landed): wire the view into `perform::read` and let `write` keep the
+writer across IRPs.  It compiles, and four tests fail.  The view reads through the **checkpoint's** SIT, and
+`F2fs` does not own a SIT at all -- it reads that table from the device per lookup.  A writer's SIT changes
+live in memory (`Writer.sit`), so the log blocks a pending write created are not marked valid in the table the
+reader consults, and the read fails.
+
+So the third prerequisite is **a SIT in the read view**, and it is a core change of the same shape as the NAT
+one: `F2fs` has to be able to take a SIT instead of reading the device's.  Writing that down matters because
+the NAT view alone looks sufficient -- it is not, and the failure is a read that cannot find data the NAT
+entry points at.
+
+What survives from the attempt: nothing in the driver (reverted to the last green commit), and the knowledge
+that this is three core features deep rather than one driver change.  What already survives from the earlier
+work: `Writer::view()` and `F2fs::mount_with_nat`, which attempt 4 will need unchanged.
+
 ### Write-back, attempt 1: the write path is the easy half
 
 The first attempt did exactly what the design says -- one writer in the device extension, `write` stopping at
