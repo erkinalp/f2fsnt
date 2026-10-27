@@ -10,13 +10,14 @@ not, and how each claim is checked.
 | --- | --- |
 | Core read path: superblock, checkpoint, NAT, SIT, SSA, node, inode, dentry, data | 162 core tests, oracles against `dump.f2fs`/`fsck.f2fs` on real images |
 | Core write path: create, mkdir, write, truncate, unlink, rmdir, rename, xattr, commit | same suite; every written image re-checked with `fsck.f2fs` |
-| NT kernel driver loads and registers | VM: `f2fs.sys: registered as a filesystem; majors=17 handlers=13` |
+| NT kernel driver loads and registers | VM: `f2fs.sys: registered as a filesystem; majors=17 handlers=13` (the current build prints `handlers=15`: the two security handlers were installed after that transcript was taken) |
 | Mounts a real image | VM: mount returns `STATUS_SUCCESS` after reading superblock, checkpoint and SIT |
 | Opens the root (inode 3) | VM: `create completing ino=3 action=1` |
 | Enumerates the root | VM: `dir D:\` prints `Directory of D:\` with the entry table |
 | **Reading a file's data through NT** | VM: `type D:\hello.txt` -- the read IRP arrives, `read: ino=5 / mounted / inode / done`, and the console prints |
 | ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
-| `FILE_PERSISTENT_ACLS` claimed | volume attributes; the flag was withheld for 70 rounds until the round trip existed |
+| Security requests are checked by the kernel | `IRP_MJ_QUERY/SET_SECURITY` call `SeAccessCheck` with the mask the request names; the driver image imports it on both targets (17 imports) |
+| `FILE_PERSISTENT_ACLS` **not** claimed | and there is a test asserting it is absent: the descriptor is enforced on the two security majors only, so advertising the flag would promise more than the data path keeps |
 
 `scripts/gate.sh` runs every suite, clippy, and both driver images; it is the arbiter, and a commit only
 lands with it green.
@@ -39,9 +40,16 @@ lands with it green.
   (`create completing ino=5 action=1`, and `hello.txt` *is* inode 5 in that image) and then **no read IRP
   arrives at all** -- there is no `entry major=3`.  So opening a file works and the read was never issued -- and **the cause was a double completion**
   (see below), not the filesystem.
-* **`uf2fs.dll` does not exist.**  The objective allows "WinFsp **and/or** NT kernel driver", and the kernel
-  driver is the one that exists; the WinFsp SDK is not on this machine.
-* **VSS shadow copies, the property page, the libparted plugin, `FormatEx`/`ChkdskEx`** are all unstarted.
+* **`uf2fs.dll` exists and links, but is not yet a `fmifs` provider.**  The kernel driver is what mounts a
+  volume; `nt-shim/` is the user-mode DLL that `fmifs.dll` would load, and it is verified under Wine 9.0: a
+  host exe loads it and gets correct verdicts (counts equal to the Linux CLI's) on five images, including a
+  corrupt one.  What it is *not* is a provider: the real `Format`/`FormatEx`/`Chkdsk`/`ChkdskEx` contract and
+  the `PFMIFSCALLBACK` protocol are still being written, which is why the exports are currently this crate's
+  own names.  No Windows `fmifs.dll` has ever loaded it.
+* **VSS shadow copies, the property page, the libparted plugin** are design-only, deliberately: shadow copy
+  needs an F2FS `FEATURE_*` bit and the decision recorded in `docs/roadmap.md` section 5 is that inventing one
+  is acceptable only if `ALLOWED_WRITE_FEATURES` gates it *and* a stock tool provably refuses the volume --
+  neither of which has been shown, because nothing is implemented.
 
 ## The rule that took seventy-seven rounds to apply
 

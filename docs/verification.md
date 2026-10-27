@@ -295,11 +295,31 @@ only compiled -- and therefore only checked -- on one host.  They now live in
 `f2fs-nt::status`, which `ffi` re-exports so the kernel-facing code still reads
 `ffi::STATUS_*`.
 
-**Not verified, and it is the whole remaining NT surface**: the IRP plumbing.  Nothing here
-issues an `IRP_MJ_READ`, waits on a `KEVENT`, or handles `IRP_MN_VERIFY_VOLUME`; that code
-does not exist yet, and when it does it will be compile-verified only, because there is no
-Windows host in this environment.  The claim is therefore: *the device arithmetic and the
-status mapping are tested; the I/O is not.*
+**What the IRP layer is, now that it exists.**  This paragraph used to say the plumbing did
+not exist -- "nothing here issues an `IRP_MJ_READ`, waits on a `KEVENT`, or handles
+`IRP_MN_VERIFY_VOLUME`" -- and that, when it did, it would be compile-verified only.  All
+three parts of that are now wrong:
+
+* **The handlers exist and are tested on this host.**  `majors.rs` holds the dispatch table
+  and each entry's state, and `dispatch.rs` holds the handlers; `cargo test -p f2fs-nt`
+  exercises them at the ops layer, which is why the suite is 95 tests rather than a compile
+  check.
+* **A real NT-family kernel has run it.**  `vm-evidence.md` records the driver loading and
+  registering, a volume being offered and mounted (`IRP_MN_MOUNT_VOLUME` returning
+  `STATUS_SUCCESS` after nineteen block reads at the on-disk offsets), `dir D:\` listing the
+  root, and a file opened *and read* through the driver until the console printed its
+  contents.
+* **Both images link.**  x86-64 through the gate; i386 through `scripts/build-driver.sh` --
+  765021 bytes, `machine=0x14c`, `PE32+=False`, `subsystem=1`, 17 `ntoskrnl` imports, and
+  `DRIVER IMAGE OK` from `scripts/check-driver-image.py`.  The i386 image is not a gate step
+  because it needs nightly and `-Z build-std` (the prebuilt `core` carries `panic=unwind` and
+  the unwinder lives in a user-mode DLL), so it is built and checked by that script.
+
+What is still unverified is narrower and can be named: **a write recorded through the driver
+surviving a remount** -- `vm-evidence.md` covers reads and a mount, not durability -- and
+everything above was measured on **ReactOS**, not on Windows, which remains a host this
+environment does not have.  "It works on an NT-family kernel" is the honest claim; "it works
+on Windows" is not.
 
 ## A weak oracle proves consistency, not correctness
 
