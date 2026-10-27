@@ -1050,11 +1050,17 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     };
     // SAFETY: `stack` is this request's live stack location.
     let single = unsafe { stack.return_single_entry() };
+    // **A pattern on a *continuation* is a resume marker, not a filter.**  NT callers pass the name of
+    // the last entry they were given as `FileName` and rely on `RestartScan = FALSE` meaning "carry on
+    // from there"; this handle already tracks that position in `directory_cursor`, so treating the name
+    // as a wildcard as well would filter out everything after the first entry.  The pattern is the
+    // *initial* filter, so it applies only when the enumeration starts.
+    let filter = if context.directory_cursor == 0 { pattern.as_deref() } else { None };
     let listing = match crate::perform::read_directory(
         volume,
         context.ino,
         context.directory_cursor,
-        pattern.as_deref(),
+        filter,
         buffer,
         single,
     ) {

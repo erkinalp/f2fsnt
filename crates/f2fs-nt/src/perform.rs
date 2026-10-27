@@ -1362,6 +1362,34 @@ mod tests {
         assert_eq!(single.next_cursor, 1, "and the cursor moves by the one record written");
     }
 
+    /// The cursor continues an enumeration; the pattern only starts one.
+    ///
+    /// NT callers hand back the *name of the last entry* as `FileName` on a continuation, with
+    /// `RestartScan = FALSE`, and expect the next entries.  This handle tracks the position in
+    /// `directory_cursor`, so the handler passes no filter once it has one -- a name used as a wildcard
+    /// would match nothing after the first entry and end the enumeration.  (Measured on ReactOS: a
+    /// `dir`-style `FindFirstFile`/`FindNextFile` loop is the case that would have shown it.)
+    #[test]
+    fn a_continuation_returns_the_next_entries_rather_than_matching_the_marker() {
+        let state = state();
+        let mut first = alloc::vec![0u8; 16384];
+        let one = read_directory(&state, 3, 0, None, &mut first, true).expect("the first entry");
+        assert!(one.information > 0);
+        assert_eq!(one.next_cursor, 1, "one record, one step");
+
+        // What a continuation looks like if the marker *were* used as a filter: nothing matches it.
+        let mut filtered = alloc::vec![0u8; 16384];
+        let none = read_directory(&state, 3, 1, Some("no-such-name-anywhere"), &mut filtered, true)
+            .expect("the marker as a filter");
+        assert_eq!(none.information, 0, "a filter that matches nothing returns nothing");
+
+        // And what the handler does instead: no filter on a continuation, so the next entry comes back.
+        let mut next = alloc::vec![0u8; 16384];
+        let second = read_directory(&state, 3, 1, None, &mut next, true).expect("the next entry");
+        assert!(second.information > 0, "the enumeration continues past the first entry");
+        assert_eq!(second.next_cursor, 2);
+    }
+
     /// The descriptor a query returns is built from the inode, not from a default.
     #[test]
     fn the_security_descriptor_comes_from_the_inode() {
