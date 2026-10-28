@@ -288,6 +288,24 @@ aliasing) and one difference left that no host test models: **the real device pa
 guest one that was voided by my own cleanup -- one large file under write-back, with `write_block` counted
 against the blocks the published inode names -- run on a work root nobody else is cleaning.
 
+### The round re-run on its own work root: same failure, sharper statement
+
+`TORTURE_WORK=/var/tmp/wb-round20`, `--write-mode 1 --big --many 3`, a root nothing else touched:
+
+    write mode=write-back (parameter=1)
+    completed_in yes ... clean_shutdown_out yes
+    verify-d-after1-1: FAIL: 25 of 26 entries did not match
+    verify-e-after2-1: FAIL: 25 of 26 entries did not match
+
+And the one entry that **did** match is the only file in the dataset with nothing to lose: `boundary/size-0.bin`
+is the sole zero-byte file among the 26, and it is the sole survivor.  So the statement sharpens to: **in
+write-back mode every file that has content loses all of it**, while every size publishes correctly.  The empty
+file "passing" is not a partial success; it is the absence of a payload.
+
+That also means the probe's `guest_files_ok_out 26` was reporting 26 byte counts, all of them right, over 25
+files whose bytes were zeros -- which is exactly the instrument hole recorded above, observed rather than
+predicted.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
