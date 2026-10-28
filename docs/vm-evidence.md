@@ -5320,3 +5320,48 @@ regenerable (`run.sh` rebuilds all of it).
   `verify-*.txt` (`MISSING` × 326), `fsck-d-after2.txt` (`Checkpoint is polluted`),
   `checkpoint-decoding.txt` (both packs, field by field, with the verified offsets and the method),
   `forensic-last-valid-ls.txt` / `-info.txt` (the older pack's view of the volume).
+
+## 2026-10-28, the write-back round: 26 of 26 in phase, 26 of 26 out, and every digest agrees
+
+The first round in which write-back mode passed every measure it changes. Run `wb-r38/run-20261028T164705Z`,
+driver built at `d4df302` from a clean tree, `--write-mode 1`, dataset 26 files / 244,566 bytes
+(`--many 3 --max-size 65537`), two boots of 41 s each, both shut down cleanly, zero assertions.
+
+| measure | write-back (this round) | the round before the two fixes |
+| --- | --- | --- |
+| guest copy in, content compared | **26 ok, 0 failed**, 244,566 bytes, 2.79 s | 1 ok, 25 failed |
+| guest copy out, content compared | **26 ok, 0 failed**, 244,566 bytes, 5.13 s | 26 "ok" -- a zeros copy matching a zeros source |
+| `verify.py` on d-after1, twice | **pass, pass** -- 26 files, every digest matches | fail, fail |
+| `verify.py` on d-after2, twice | **pass, pass** | fail, fail |
+| `verify.py` on e-after2, twice | **pass, pass** | fail, fail |
+| `fsck.f2fs` on d-after2 | state 105, 10 checks, 2 not-ok (`0x75`) | identical |
+
+The two not-ok `fsck` lines (`SIT valid block bitmap checking`, `valid_block_count matching with CP [0x75]`)
+are **not** write-back's: the write-through control round `torture-work/run-20261028T140250Z` and write-back
+`wb-r30` both print the same two lines with the same count. That is an older accounting defect, unrelated to
+this mode, and it was not made worse.
+
+The mode itself was verified in the guest, not inferred: `C:\REGSET.LOG` in each boot's system image records
+`REG ADD EXIT 0` and the readback `WriteBack REG_DWORD 0x1`, and `sc start f2fs` reports `STATE 4 RUNNING`.
+
+Two defects were fixed between the failing round and this one, both of the same shape -- a write-back session
+reading state that its own deferred writes had not published:
+
+1. `SetEndOfFile` decided "the file is shorter than requested" from a fresh mount, so the length the caller had
+   just written read as an extension, and the extension zero-filled every file. Its `win32=87` refusal is what
+   the probe recorded as a warning while the damage happened. Payloads were intact at the previous addresses
+   (5639 vs 5640 for `size-4096.bin`; 5723..5739 vs 5740..5756 for `size-65537.bin`) and the orphaned blocks
+   are the `0x75`-style leak the accounting check reports.
+2. The session's view searched its NAT journal forwards, so after a second write to one file it resolved the
+   inode to its state after the *first* write. That is why the failing round's only in-phase failure was
+   `size-65537.bin` (one 64 KiB write plus a byte) and why every multi-block file failed the copy-out phase,
+   which writes in 4096-byte chunks.
+
+Two defects remain, both older than this work and outside the mode: `GetFileSizeEx` on a handle that has been
+written answers the create-time size (the probe logs `answered=0`), and `SetEndOfFile` still returns
+`win32=87` on every file in *both* modes (`seteof_refused=26` in the write-through control as well). The copies
+are byte-exact anyway because the write path sets `i_size`, but a driver that refuses `SetEndOfFile` and
+answers 0 for a file's size is not yet correct for applications, and neither is a write-back question.
+
+All artifacts are under `/var/tmp/wb-r38/run-20261028T164705Z/` (regenerable with `scripts/torture/run.sh`);
+the images are 267,386,880 bytes each and are not kept in the tree.
