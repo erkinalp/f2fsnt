@@ -139,30 +139,29 @@ Two facts that make this a real refactor rather than a rename:
   commit stays (losing write-back's benefit for ACL writes, which is acceptable) or `set_xattr` learns to
   buffer two.
 
-### Phase 2, specified by measurement (2026-10-28)
+### Phase 2, measured: most of it already exists (2026-10-28)
 
-Two facts decide how much this is:
+I wrote down "write-back needs read-your-writes" as missing work.  Measured, it is **already there**:
 
-* **one session can create several files and refuses a duplicate** -- `ino 4`, `ino 5`, then "a file with
-  that name already exists", all published by one commit.  So a shared writer is usable for consecutive
-  creating requests, which the doc's warning had left open
-  (`one_session_can_create_several_files_and_refuses_a_duplicate`);
-* **a fresh reader does not see the session's uncommitted write.**  Measured: `write_at(ino, 0, b"NEW")`
-  on an open writer, then a new `F2fs` over the same device reads back `"one"` -- the previous content.
-  The inode and its NAT entries are buffered until commit.
+* `Writer::view()` mounts a reader with the NAT extended by `pending_nat` -- its own comment says handing
+  only the committed journal to a reader "is what makes a just-created inode invisible to it";
+* `perform::read` already prefers that view whenever `state.writer` is `Some`, falling back to a fresh
+  mount when there is nothing uncommitted;
+* a session therefore sees its own writes and a *fresh* reader does not -- both asserted in
+  `a_session_reads_back_its_own_uncommitted_write`, with the fresh reader as the control;
+* one session also handles consecutive creates and refuses a duplicate name
+  (`one_session_can_create_several_files_and_refuses_a_duplicate`).
 
-So the missing piece is exactly what the phase list says, and it is now a specification rather than a
-slogan: **`Writer` has no read API at all** (no `inode`, `lookup` or `read_at`), and every read path in
-the driver opens a fresh reader per request.  Write-back therefore needs
+So phase 2 is not the blocker I described.  What remains for write-back is, in order:
 
-1. `Writer::inode(ino)`, consulting `pending_nat` before the device;
-2. `Writer::lookup(parent, name)` and `Writer::read_at(ino, offset, buf)`, built on it;
-3. the driver's read and query paths routed through them when `writer` is `Some`.
+1. the two mutating paths that still open their own writer (`create`, and `set_security` with its
+   two-xattr commit);
+2. **selecting the mode**, safe only after 1;
+3. the commit points: `flush` already commits the shared writer, but the *last handle closing* and
+   `IRP_MJ_SHUTDOWN` must as well, or a clean shutdown loses the dirty interval;
+4. the crash window of phase 4, which is the real design question rather than a mechanical step.
 
-Until those exist, selecting `WriteBack` would answer reads from the last checkpoint -- stale data
-returned as success, which is worse than a slow write.
-
-Nothing above is implemented yet; the phases are ordered so that each one can be tested on its own and
+Nothing above is implemented yet; the phases are ordered so that each one can be tested on its own andNothing above is implemented yet; the phases are ordered so that each one can be tested on its own and
 reverted without the others.
 
 
