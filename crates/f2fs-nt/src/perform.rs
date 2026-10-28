@@ -476,6 +476,17 @@ pub fn link(volume: &VolumeContext, ino: u32, new_path: &str) -> core::result::R
         }
         parent.ino
     };
+    // **A taken name is a collision, not an unsupported request.**  The core refuses an existing name with
+    // `Error::unsupported`, which mapped to `STATUS_NOT_IMPLEMENTED` — measured on a guest as 0xc0000002 to
+    // a perfectly ordinary `link` onto a name that exists.  The check belongs here, where the target's
+    // existence is knowable, and it is the same one `rename` makes before deciding whether to replace.
+    let exists = {
+        let fs = mount.open()?;
+        fs.lookup_path(new_path).is_ok()
+    };
+    if exists {
+        return Err(status::STATUS_OBJECT_NAME_COLLISION);
+    }
     let mut writer = open_writer(mount.device()).map_err(map_error)?;
     writer.link(ino, new_parent, new_name).map_err(map_error)?;
     writer.commit().map_err(map_error)?;
@@ -2630,10 +2641,12 @@ mod tests {
         assert_eq!(resolve(&state, "/b.txt").expect("resolve").1, ino, "the same inode, a second name");
         assert!(resolve(&state, "/a.txt").expect("resolve").0 != Presence::Missing, "the first survives");
 
-        // A taken name is refused rather than silently skipped.
+        // A taken name is a **collision**, not an unsupported request.  This assertion used to accept
+        // either status, which is why a guest found the driver answering `STATUS_NOT_IMPLEMENTED` to an
+        // ordinary link onto an existing name and nothing here objected.
         assert_eq!(
             link(&state.volume, ino, "/a.txt"),
-            Err(status::STATUS_OBJECT_NAME_COLLISION).or(Err(status::STATUS_NOT_IMPLEMENTED)),
+            Err(status::STATUS_OBJECT_NAME_COLLISION),
             "linking onto an existing name does not replace it",
         );
     }
