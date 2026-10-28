@@ -174,6 +174,12 @@ unsafe extern "system" {
     pub fn IoFreeIrp(Irp: PVOID);
     pub fn KeSetEvent(Event: PVOID, Increment: i32, Wait: bool) -> i32;
     pub fn KeInitializeEvent(Event: *mut KEvent, Type: ULONG, State: bool);
+    /// Reads the current system time as 100-nanosecond ticks since 1601 into `SystemTime`.
+    ///
+    /// This is the clock a volume's timestamps come from.  Without it every inode this driver wrote claimed one
+    /// fixed instant, which is not metadata -- and a write then overwrote a time a caller had set through
+    /// `SetFileTime`.
+    pub fn KeQuerySystemTime(SystemTime: *mut i64);
     pub fn KeWaitForSingleObject(
         Object: PVOID,
         WaitReason: ULONG,

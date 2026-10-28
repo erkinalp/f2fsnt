@@ -945,10 +945,16 @@ pub fn set_basic(
     );
     trace_num("basic: ino", ino);
     trace_num("basic: attributes", attributes);
+    let access = crate::info::unix_from_nt_time(at(crate::measured::BASIC_ACCESS));
+    let write = crate::info::unix_from_nt_time(at(crate::measured::BASIC_WRITE));
+    let change = crate::info::unix_from_nt_time(at(crate::measured::BASIC_CHANGE));
     let change = f2fs_core::mutate::BasicChange {
-        atime: crate::info::unix_from_nt_time(at(crate::measured::BASIC_ACCESS)),
-        mtime: crate::info::unix_from_nt_time(at(crate::measured::BASIC_WRITE)),
-        ctime: crate::info::unix_from_nt_time(at(crate::measured::BASIC_CHANGE)),
+        atime: access.map(|(seconds, _)| seconds),
+        mtime: write.map(|(seconds, _)| seconds),
+        ctime: change.map(|(seconds, _)| seconds),
+        atime_nsec: access.map(|(_, nanos)| nanos),
+        mtime_nsec: write.map(|(_, nanos)| nanos),
+        ctime_nsec: change.map(|(_, nanos)| nanos),
         // Zero attributes means "leave them alone", which is the same convention as the times.
         read_only: if attributes == 0 {
             None
@@ -1420,8 +1426,30 @@ fn require_writable(volume: &VolumeContext) -> core::result::Result<(), i32> {
 /// already done whatever replay was needed, so the second call finds nothing to do -- and the refusal
 /// that matters is kept, because a structurally wrong volume is still refused by this same call,
 /// before anything is written.
+/// The wall clock, as `(seconds, nanoseconds)` since the Unix epoch.
+///
+/// **The driver's writer stamps this**, and the host build keeps [`f2fs_core::mutate::CREATE_TIMESTAMP`] so a test
+/// assertion stays stable.  A volume is not stable: every inode used to record one fixed instant, and an ordinary
+/// write overwrote a time the caller had set.
+#[cfg(windows)]
+fn clock_now() -> (u64, u32) {
+    let mut ticks: i64 = 0;
+    // SAFETY: `KeQuerySystemTime` writes one LARGE_INTEGER through the pointer, which is a live local.
+    unsafe { crate::ffi::KeQuerySystemTime(&mut ticks) };
+    crate::info::unix_from_nt_time(ticks).unwrap_or((0, 0))
+}
+
+/// The host build has no clock: the deterministic default is what its tests assert.
+#[cfg(not(windows))]
+fn clock_now() -> (u64, u32) {
+    (f2fs_core::mutate::CREATE_TIMESTAMP, 0)
+}
+
 fn open_writer<'d>(device: &'d dyn BlockDevice) -> f2fs_core::Result<Writer<'d>> {
-    Writer::open_repairing(device).map(|(writer, _report)| writer)
+    let (mut writer, _report) = Writer::open_repairing(device)?;
+    let (seconds, nanoseconds) = clock_now();
+    writer.set_now(seconds, nanoseconds);
+    Ok(writer)
 }
 
 /// Runs `body` against a writer and makes the result durable according to the volume's write mode.
@@ -2639,13 +2667,18 @@ mod tests {
         };
         // NT's "leave alone" is zero, so only the write and access times are named here.
         at(&mut buffer, crate::measured::BASIC_ACCESS, crate::info::nt_time(11_000));
-        at(&mut buffer, crate::measured::BASIC_WRITE, crate::info::nt_time(22_000));
+        // A write time with a fraction, so the round trip covers the nanosecond field too.
+        at(
+            &mut buffer,
+            crate::measured::BASIC_WRITE,
+            crate::info::nt_time_with_nanos(22_000, 123_456_700),
+        );
         set_basic(&mut state, ino, &buffer).expect("SetFileTime");
         let facts = file_facts(&state, ino).expect("facts");
         assert_eq!(
             facts.basic.last_write_time,
-            crate::info::nt_time(22_000),
-            "the write time a caller set must come back from a query"
+            crate::info::nt_time_with_nanos(22_000, 123_456_700),
+            "the write time a caller set must come back from a query, to the nanosecond"
         );
         assert_eq!(facts.basic.last_access_time, crate::info::nt_time(11_000), "and the access time");
         // The change time it did not name must not have been rewritten from the zero.

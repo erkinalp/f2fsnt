@@ -187,6 +187,16 @@ pub struct Writer<'d> {
     initial_node_segno: [u32; 3],
     initial_data_blkoff: [u16; 3],
     initial_node_blkoff: [u16; 3],
+    /// The timestamp this session stamps on every mutation, and its nanoseconds.
+    ///
+    /// Defaults to [`CREATE_TIMESTAMP`] with zero nanoseconds so a host test's output is deterministic; a driver
+    /// calls [`Writer::set_now`] with the time it actually is when it opens the writer.  **This used to be the
+    /// constant at every one of twenty sites**, so every mutation on the volume recorded one fixed instant
+    /// instead of the time it happened -- a write did move the write time, as NT says it should, but it moved it
+    /// to 1_791_916_481.  Found while looking for somewhere to keep sub-second precision.
+    now: u64,
+    /// Nanoseconds for [`Self::now`], written to the inode's `i_*_nsec` fields.
+    now_nsec: u32,
     /// NAT changes buffered until `commit`, so that each affected block is
     /// rewritten exactly once and its copy bit flipped exactly once.
     /// NAT reads go through this so the checkpoint's NAT journal is honoured.
@@ -308,6 +318,15 @@ pub struct BasicChange {
     /// `ChangeTime`, in Unix seconds.  F2FS has one field for "metadata changed" and the NT creation
     /// time, so the driver maps both requests here.
     pub ctime: Option<u64>,
+    /// Nanoseconds for [`Self::atime`], written to the inode's `i_atime_nsec`.
+    ///
+    /// A time and its fraction travel together: when a caller names a time without a fraction, the inode's
+    /// fraction is cleared rather than left over from an earlier value.
+    pub atime_nsec: Option<u32>,
+    /// Nanoseconds for [`Self::mtime`], written to `i_mtime_nsec`.
+    pub mtime_nsec: Option<u32>,
+    /// Nanoseconds for [`Self::ctime`], written to `i_ctime_nsec`.
+    pub ctime_nsec: Option<u32>,
     /// `FILE_ATTRIBUTE_READONLY`, which is the one NT attribute this filesystem can actually store:
     /// it is the mode's write bits, and [`crate`]'s readers derive the attribute back from them.
     pub read_only: Option<bool>,
@@ -445,6 +464,8 @@ impl<'d> Writer<'d> {
             initial_data_blkoff: cur_data_blkoff,
             initial_node_blkoff: cur_node_blkoff,
             dirty_sit_segs: journal_sit_segs,
+            now: CREATE_TIMESTAMP,
+            now_nsec: 0,
         }, report))
     }
 
@@ -452,6 +473,42 @@ impl<'d> Writer<'d> {
     #[must_use]
     pub const fn counters(&self) -> Counters {
         self.counters
+    }
+
+    /// Sets the time every later mutation stamps, in seconds since the Unix epoch and nanoseconds.
+    ///
+    /// A driver calls this with `KeQuerySystemTime` when it opens the writer.  The host default is fixed so a
+    /// test's assertion is stable; a volume is not, because "every file was modified at 1_791_916_481" is not a
+    /// timestamp, it is a constant that happens to be in the field.
+    pub fn set_now(&mut self, seconds: u64, nanoseconds: u32) {
+        self.now = seconds;
+        // F2FS stores nanoseconds; a value at or past a second would be a bug at the caller, and clamping keeps
+        // it from landing in the field as a second that is not counted.
+        self.now_nsec = nanoseconds.min(999_999_999);
+    }
+
+    /// The time this session stamps, as `(seconds, nanoseconds)`.
+    #[must_use]
+    pub const fn now(&self) -> (u64, u32) {
+        (self.now, self.now_nsec)
+    }
+
+    /// Stamps `atime`, `ctime` and `mtime` -- and their nanosecond fields -- with [`Self::now`].
+    fn stamp(&self, inode: &mut crate::layout::F2fsInode) {
+        inode.i_atime = self.now;
+        inode.i_atime_nsec = self.now_nsec;
+        inode.i_ctime = self.now;
+        inode.i_ctime_nsec = self.now_nsec;
+        inode.i_mtime = self.now;
+        inode.i_mtime_nsec = self.now_nsec;
+    }
+
+    /// Stamps `mtime` and `ctime`, which is what a content change does.
+    fn stamp_changed(&self, inode: &mut crate::layout::F2fsInode) {
+        inode.i_ctime = self.now;
+        inode.i_ctime_nsec = self.now_nsec;
+        inode.i_mtime = self.now;
+        inode.i_mtime_nsec = self.now_nsec;
     }
 
     /// Creates a regular file in `parent_ino`, choosing how to store `content`.
@@ -639,9 +696,7 @@ impl<'d> Writer<'d> {
         // file reaches past the inode's own addresses: `fsck.f2fs` recomputes the
         // count from the tree and reports "has i_blocks: N, but has M blocks".
         inode.i_blocks = u64::from(nblocks) + 1 + u64::from(node_blocks);
-        inode.i_atime = CREATE_TIMESTAMP;
-        inode.i_ctime = CREATE_TIMESTAMP;
-        inode.i_mtime = CREATE_TIMESTAMP;
+        self.stamp(&mut inode);
         inode.i_pino = parent_ino;
         inode.i_namelen = name.len() as u32;
         inode.i_name[..name.len()].copy_from_slice(name);
@@ -799,7 +854,8 @@ impl<'d> Writer<'d> {
                     }
                     if grew {
                         parent.i.i_current_depth = depth;
-                        parent.i.i_ctime = CREATE_TIMESTAMP;
+                        parent.i.i_ctime = self.now;
+                        parent.i.i_ctime_nsec = self.now_nsec;
                     }
                     if fresh || grew {
                         let body = parent.i;
@@ -960,9 +1016,7 @@ impl<'d> Writer<'d> {
         // One block: the inode's own node block, matching what `sload.f2fs`
         // stores for an inline-data file.
         inode.i_blocks = 1;
-        inode.i_atime = CREATE_TIMESTAMP;
-        inode.i_ctime = CREATE_TIMESTAMP;
-        inode.i_mtime = CREATE_TIMESTAMP;
+        self.stamp(&mut inode);
         inode.i_current_depth = 0;
         inode.i_xattr_nid = 0;
         // The kernel mirrors "content is inline" into i_flags as FS_INLINE_DATA_FL, and tools read it
@@ -1038,9 +1092,7 @@ impl<'d> Writer<'d> {
         inode.i_links = 2; // `.` and `..`
         inode.i_size = BLK_SIZE as u64;
         inode.i_blocks = 2; // its own node block and its dentry block
-        inode.i_atime = CREATE_TIMESTAMP;
-        inode.i_ctime = CREATE_TIMESTAMP;
-        inode.i_mtime = CREATE_TIMESTAMP;
+        self.stamp(&mut inode);
         inode.i_current_depth = 1;
         inode.i_pino = parent_ino;
         inode.i_namelen = name.len() as u32;
@@ -1063,8 +1115,10 @@ impl<'d> Writer<'d> {
 
         // The parent gains a link, which means rewriting the parent's inode.
         parent.i.i_links += 1;
-        parent.i.i_mtime = CREATE_TIMESTAMP;
-        parent.i.i_ctime = CREATE_TIMESTAMP;
+        parent.i.i_mtime = self.now;
+        parent.i.i_mtime_nsec = self.now_nsec;
+        parent.i.i_ctime = self.now;
+        parent.i.i_ctime_nsec = self.now_nsec;
         self.rewrite_inode(parent_ino, &parent.i)?;
 
         self.commit_dentry(&mut target, name, nid, 2)?;
@@ -1504,12 +1558,15 @@ impl<'d> Writer<'d> {
         let mut updated = inode.i;
         if let Some(atime) = change.atime {
             updated.i_atime = atime;
+            updated.i_atime_nsec = change.atime_nsec.unwrap_or(0);
         }
         if let Some(mtime) = change.mtime {
             updated.i_mtime = mtime;
+            updated.i_mtime_nsec = change.mtime_nsec.unwrap_or(0);
         }
         if let Some(ctime) = change.ctime {
             updated.i_ctime = ctime;
+            updated.i_ctime_nsec = change.ctime_nsec.unwrap_or(0);
         }
         if let Some(read_only) = change.read_only {
             // `S_IWUSR | S_IWGRP | S_IWOTH`.  The attribute a reader reports is derived from these bits, so
@@ -1757,7 +1814,8 @@ impl<'d> Writer<'d> {
                 // `F2FS_DATA_EXIST` lives in **`i_inline`**, not `i_flags` -- `create_inline_file`
                 // sets it there, and a reader treats its absence as "allocated but empty".
                 updated.i_inline |= crate::layout::DATA_EXIST;
-                updated.i_mtime = CREATE_TIMESTAMP;
+                updated.i_mtime = self.now;
+                updated.i_mtime_nsec = self.now_nsec;
                 self.rewrite_inode(ino, &updated)?;
                 return Ok(data.len());
             }
@@ -1785,7 +1843,8 @@ impl<'d> Writer<'d> {
             let written = self.write_block_range(ino, &mut inode.i, offset, data, direct)?;
             inode.i.i_size = end.max(old_size);
             inode.i.i_blocks = self.allocated_blocks(&inode.i, direct)?;
-            inode.i.i_mtime = CREATE_TIMESTAMP;
+            inode.i.i_mtime = self.now;
+            inode.i.i_mtime_nsec = self.now_nsec;
             self.rewrite_inode(ino, &inode.i)?;
             return Ok(written);
         }
@@ -1795,7 +1854,8 @@ impl<'d> Writer<'d> {
         let written = self.write_block_range(ino, &mut inode.i, offset, data, direct)?;
         inode.i.i_size = end.max(old_size);
         inode.i.i_blocks = self.allocated_blocks(&inode.i, direct)?;
-        inode.i.i_mtime = CREATE_TIMESTAMP;
+        inode.i.i_mtime = self.now;
+        inode.i.i_mtime_nsec = self.now_nsec;
         self.rewrite_inode(ino, &inode.i)?;
         Ok(written)
     }
@@ -2027,8 +2087,10 @@ impl<'d> Writer<'d> {
         // Then the parent's link, which is exactly what mkdir added.
         let mut parent = self.read_inode(parent_ino)?;
         parent.i.i_links = parent.i.i_links.saturating_sub(1);
-        parent.i.i_mtime = CREATE_TIMESTAMP;
-        parent.i.i_ctime = CREATE_TIMESTAMP;
+        parent.i.i_mtime = self.now;
+        parent.i.i_mtime_nsec = self.now_nsec;
+        parent.i.i_ctime = self.now;
+        parent.i.i_ctime_nsec = self.now_nsec;
         self.rewrite_inode(parent_ino, &parent.i)?;
         self.clear_dentry(&mut found)
     }
@@ -2175,7 +2237,8 @@ impl<'d> Writer<'d> {
         inode.i.i_name = [0u8; F2FS_NAME_LEN];
         inode.i.i_name[..new_name.len()].copy_from_slice(new_name);
         inode.i.i_namelen = new_name.len() as u32;
-        inode.i.i_ctime = CREATE_TIMESTAMP;
+        inode.i.i_ctime = self.now;
+        inode.i.i_ctime_nsec = self.now_nsec;
         if old_parent != new_parent {
             inode.i.i_pino = new_parent;
         }
@@ -2758,7 +2821,8 @@ impl<'d> Writer<'d> {
                 inode.i.i_addr[start + k] =
                     u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
-            inode.i.i_ctime = CREATE_TIMESTAMP;
+            inode.i.i_ctime = self.now;
+            inode.i.i_ctime_nsec = self.now_nsec;
             return self.rewrite_inode(ino, &inode.i);
         }
 
@@ -2800,7 +2864,8 @@ impl<'d> Writer<'d> {
             addr
         };
         self.write_xattr_node_block(addr, &body, xattr_nid, ino)?;
-        inode.i.i_ctime = CREATE_TIMESTAMP;
+        inode.i.i_ctime = self.now;
+        inode.i.i_ctime_nsec = self.now_nsec;
         self.rewrite_inode(ino, &inode.i)
     }
 
@@ -5293,6 +5358,39 @@ mod tests {
         assert_eq!(first, None, "block {addr} must hold the payload, not zeros or a neighbour's data");
     }
 
+    /// **A write stamps the session's clock, not a constant.**  Twenty sites used to record one fixed instant, so
+    /// a file written today claimed to have been modified at the same moment as every other file on the volume,
+    /// and a sort by date was meaningless.  The nanoseconds go into the inode's own fields.
+    #[test]
+    fn a_write_stamps_the_sessions_clock() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).expect("open");
+        let ino = w.create_file(3, b"clock.bin", &[]).expect("create");
+        w.commit().expect("commit");
+
+        w.set_now(1_900_000_000, 250_000_000);
+        w.write_at(ino, 0, b"x").expect("write");
+        let inode = w.read_inode(ino).expect("inode");
+        assert_eq!(inode.i.i_mtime, 1_900_000_000, "the write time is the session's clock");
+        assert_eq!(inode.i.i_mtime_nsec, 250_000_000, "and so is its fraction");
+        assert_ne!(inode.i.i_mtime, CREATE_TIMESTAMP, "not the constant");
+        assert_eq!(w.now(), (1_900_000_000, 250_000_000), "and the clock reports what was set");
+
+        // The default is still the constant, which is what the host tests assert against.
+        let other = {
+            let mut w = Writer::open(&dev).expect("open");
+            let ino = w.create_file(3, b"default.bin", &[]).expect("create");
+            w.commit().expect("commit");
+            ino
+        };
+        let fs = crate::F2fs::mount(&dev).expect("mount");
+        assert_eq!(
+            fs.inode(other).expect("inode").i.i_mtime,
+            CREATE_TIMESTAMP,
+            "a writer that was never given a clock keeps the deterministic default"
+        );
+    }
+
     /// **`set_basic` stores what F2FS can store, and leaves alone what the caller did not name.**  NT's
     /// convention is that a zero time means "unchanged", and getting that wrong would move a file's
     /// timestamps to 1601 whenever a caller set only one of them.
@@ -5305,7 +5403,17 @@ mod tests {
             w.commit().expect("commit");
             w.set_basic(
                 ino,
-                &BasicChange { atime: Some(1_000), mtime: Some(2_000), ctime: Some(3_000), read_only: Some(true) },
+                &BasicChange {
+                    atime: Some(1_000),
+                    mtime: Some(2_000),
+                    ctime: Some(3_000),
+                    // A fraction on the write time only, so the test also shows the seconds and nanoseconds
+                    // travelling together.
+                    atime_nsec: Some(0),
+                    mtime_nsec: Some(123_456_789),
+                    ctime_nsec: Some(0),
+                    read_only: Some(true),
+                },
             )
             .expect("set every field");
             // Only the access time this time: the other two must keep the values just written.
@@ -5319,6 +5427,10 @@ mod tests {
         let inode = fs.inode(ino).expect("inode");
         assert_eq!(inode.i.i_atime, 4_000, "the access time was set last");
         assert_eq!(inode.i.i_mtime, 2_000, "and the write time was left alone");
+        assert_eq!(
+            inode.i.i_mtime_nsec, 123_456_789,
+            "and its nanoseconds went into the inode's own field, not nowhere"
+        );
         assert_eq!(inode.i.i_ctime, 3_000, "and so was the change time");
         assert_eq!(
             inode.i.i_mode & 0o222,

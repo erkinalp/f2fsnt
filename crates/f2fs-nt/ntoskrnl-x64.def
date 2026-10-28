@@ -14,6 +14,7 @@ EXPORTS
     IoRegisterFileSystem
     IoRegisterShutdownNotification
     KeInitializeEvent
+    KeQuerySystemTime
     KeSetEvent
     KeWaitForSingleObject
     MmMapLockedPages

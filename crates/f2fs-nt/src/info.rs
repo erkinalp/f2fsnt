@@ -38,21 +38,34 @@ pub fn nt_time(unix_seconds: i64) -> LargeInteger {
     NT_EPOCH_OFFSET_100NS + unix_seconds * 10_000_000
 }
 
-/// Converts an NT timestamp back to Unix seconds, or `None` for the zero NT uses to mean "leave this
-/// alone".
+/// Converts an NT timestamp back to Unix seconds **and nanoseconds**, or `None` for the zero NT uses to
+/// mean "leave this alone".
 ///
 /// `SetFileTime` may name any subset of the three times and leaves the others zero, so a zero is not
 /// "the epoch" here -- treating it as one would rewrite a file's timestamps to 1601 whenever a caller
 /// set only the access time.
+///
+/// The nanoseconds matter because F2FS has a field for them (`i_*_nsec`): dropping them was this driver's
+/// choice, not the format's, and a caller that sets 100 ns precision then read back only the second.
 #[must_use]
-pub fn unix_from_nt_time(ticks: i64) -> Option<u64> {
+pub fn unix_from_nt_time(ticks: i64) -> Option<(u64, u32)> {
     if ticks == 0 {
         return None;
     }
-    let unix = (ticks - NT_EPOCH_OFFSET_100NS) / 10_000_000;
+    let offset = ticks.checked_sub(NT_EPOCH_OFFSET_100NS)?;
+    let seconds = offset / 10_000_000;
+    // 100-ns ticks to nanoseconds: the remainder is always below a second.
+    let nanos = u32::try_from((offset % 10_000_000) * 100).unwrap_or(0);
     // A time before 1970 is representable on disk (the field is unsigned) only by clamping; refusing to
     // write a timestamp the format cannot hold is better than writing a wrong one.
-    u64::try_from(unix).ok()
+    Some((u64::try_from(seconds).ok()?, nanos))
+}
+
+/// The NT form of a Unix time **with** its nanoseconds, which is what a query reports when the inode
+/// carries both fields.
+#[must_use]
+pub fn nt_time_with_nanos(unix_seconds: i64, nanos: u32) -> LargeInteger {
+    NT_EPOCH_OFFSET_100NS + unix_seconds * 10_000_000 + i64::from(nanos / 100)
 }
 
 /// `FILE_BASIC_INFORMATION`: 4 quadwords of time and the attributes.  **40 bytes**, not 36.

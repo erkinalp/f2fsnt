@@ -1591,12 +1591,11 @@ static void rw_exercise(const wchar_t *dst)
             unsigned char one = 1;
             DWORD wrote = 0;
             WriteFile(h, &one, 1, &wrote, NULL);
-            /* **A whole second, because that is the resolution this filesystem stores.**  F2FS inodes
-             * carry seconds plus a nanosecond field, and this driver populates only the seconds -- so a
-             * NT timestamp with a sub-second part cannot round trip exactly, and a probe that demanded it
-             * would be reporting its own arithmetic.  The exact case below is the one the driver promises;
-             * the second case pins the truncation rather than hiding it. */
-            q.QuadPart = (1602442491ULL + 11644473600ULL) * 10000000ULL;
+            /* **An exact round trip, to the 100 ns tick.**  F2FS inodes carry seconds *and* nanoseconds;
+             * the driver used to populate only the seconds, and this probe used to accept the truncation --
+             * which is how a timestamp that was a fixed constant passed as "coarse".  It is exact now, so
+             * the check is exact. */
+            q.QuadPart = (1602442491ULL + 11644473600ULL) * 10000000ULL + 12345ULL;
             want.dwLowDateTime = q.LowPart;
             want.dwHighDateTime = q.HighPart;
             ok = SetFileTime(h, NULL, NULL, &want) != 0;
@@ -1615,24 +1614,47 @@ static void rw_exercise(const wchar_t *dst)
                     rw_note(0, "settime", "rw/stamp.bin",
                             "the timestamp did not round trip", 0);
                 }
-                /* The sub-second part is lost, and that is recorded rather than assumed away: a caller
-                 * that sets a time with 100 ns precision gets it back to the second. */
+                /* **Does the clock advance?**  An exact round trip of a value the caller *set* cannot tell a
+                 * clock from a constant, and a recency check cannot either: the constant this driver used to
+                 * stamp is a fixed date close to the build date, so "near now" was true for it.  Two writes a
+                 * second and a half apart must produce two different times, and the later one must be later.
+                 * That is the check a constant cannot pass. */
                 {
-                    FILETIME coarse, readback;
-                    ULARGE_INTEGER q2, got2;
-                    q2.QuadPart = (1602442491ULL + 11644473600ULL) * 10000000ULL + 4452480ULL;
-                    coarse.dwLowDateTime = q2.LowPart;
-                    coarse.dwHighDateTime = q2.HighPart;
-                    if (SetFileTime(h, NULL, NULL, &coarse) && GetFileTime(h, NULL, NULL, &readback)) {
-                        got2.LowPart = readback.dwLowDateTime;
-                        got2.HighPart = readback.dwHighDateTime;
-                        if (got2.QuadPart == q.QuadPart) {
-                            rw_note(1, "settime-resolution", "rw/stamp.bin",
-                                    "a sub-second time comes back truncated to the second, as documented",
-                                    0);
-                        } else {
-                            rw_note(0, "settime-resolution", "rw/stamp.bin",
-                                    "the sub-second time did not come back truncated", 0);
+                    wchar_t first[PATH_CAP], second[PATH_CAP];
+                    HANDLE hf, hs;
+                    FILETIME tf, ts;
+                    ULARGE_INTEGER uf, us;
+                    unsigned char one2 = 1;
+                    DWORD wrote2 = 0;
+                    join_path(first, PATH_CAP, dst, "rw/clock-a.bin", 2);
+                    join_path(second, PATH_CAP, dst, "rw/clock-b.bin", 2);
+                    uf.QuadPart = 0;
+                    us.QuadPart = 0;
+                    hf = CreateFileW(first, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        WriteFile(hf, &one2, 1, &wrote2, NULL);
+                        GetFileTime(hf, NULL, NULL, &tf);
+                        uf.LowPart = tf.dwLowDateTime;
+                        uf.HighPart = tf.dwHighDateTime;
+                        CloseHandle(hf);
+                        Sleep(1500);
+                        hs = CreateFileW(second, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                         FILE_ATTRIBUTE_NORMAL, NULL);
+                        if (hs != INVALID_HANDLE_VALUE) {
+                            WriteFile(hs, &one2, 1, &wrote2, NULL);
+                            GetFileTime(hs, NULL, NULL, &ts);
+                            us.LowPart = ts.dwLowDateTime;
+                            us.HighPart = ts.dwHighDateTime;
+                            CloseHandle(hs);
+                            if (uf.QuadPart != 0 && us.QuadPart > uf.QuadPart &&
+                                us.QuadPart - uf.QuadPart >= 10000000ULL) {
+                                rw_note(1, "clock-advances", "rw/clock-b.bin",
+                                        "two writes 1.5 s apart have two times, and the later is later", 0);
+                            } else {
+                                rw_note(0, "clock-advances", "rw/clock-b.bin",
+                                        "both writes carry the same time -- that is a constant, not a clock", 0);
+                            }
                         }
                     }
                 }
@@ -1651,6 +1673,7 @@ cleanup:
         static const char *leftovers[] = {
             "rw/b.bin", "rw/c.bin", "rw/d.bin", "rw/copysrc.bin", "rw/copydst.bin",
             "rw/temp-delete-on-close.bin", "rw/lock.bin", "rw/stamp.bin",
+            "rw/clock-a.bin", "rw/clock-b.bin",
         };
         size_t k;
         for (k = 0; k < sizeof leftovers / sizeof leftovers[0]; ++k) {

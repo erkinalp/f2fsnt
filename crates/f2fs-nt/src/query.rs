@@ -26,7 +26,7 @@ use f2fs_core::fs::Inode;
 use f2fs_core::layout::F2FS_NAME_LEN;
 
 use crate::info::{
-    attribute, nt_time, BasicInformation, EaInformation, InternalInformation,
+    attribute, nt_time, nt_time_with_nanos, BasicInformation, EaInformation, InternalInformation,
     NetworkOpenInformation, StandardInformation, NT_EPOCH_OFFSET_100NS,
 };
 
@@ -70,13 +70,16 @@ pub fn allocation_size(inode: &Inode) -> u64 {
 /// `FILE_BASIC_INFORMATION` for an inode.
 #[must_use]
 pub fn basic(inode: &Inode) -> BasicInformation {
+    // **Both fields.**  The inode carries seconds *and* nanoseconds; reading only the seconds was this
+    // driver's choice, and it made a caller's 100 ns precision disappear between `SetFileTime` and the
+    // query that reads it back.
     BasicInformation {
-        creation_time: nt_time(inode.i.i_ctime as i64),
-        last_access_time: nt_time(inode.i.i_atime as i64),
-        last_write_time: nt_time(inode.i.i_mtime as i64),
+        creation_time: nt_time_with_nanos(inode.i.i_ctime as i64, inode.i.i_ctime_nsec),
+        last_access_time: nt_time_with_nanos(inode.i.i_atime as i64, inode.i.i_atime_nsec),
+        last_write_time: nt_time_with_nanos(inode.i.i_mtime as i64, inode.i.i_mtime_nsec),
         // F2FS has one timestamp for attribute changes and creation alike; NT wants both, and
         // repeating the change time is the honest answer rather than inventing a fourth.
-        change_time: nt_time(inode.i.i_ctime as i64),
+        change_time: nt_time_with_nanos(inode.i.i_ctime as i64, inode.i.i_ctime_nsec),
         file_attributes: attributes_of(inode),
     }
 }
