@@ -101,6 +101,38 @@ back within one session would answer from the last committed checkpoint.  Write-
 5. **Measure**: the torture harness is the instrument, before and after, with `IRP_MJ_FLUSH_BUFFERS` and a
    clean shutdown in both runs.
 
+### Phase 1, as far as it is mapped (2026-10-28)
+
+Measured while starting it: the plumbing is **half there already**.  `context::DeviceState` holds
+`writer: Option<Writer<'static>>`, `perform::write` already splits on `WriteMode`, and
+`perform::flush` already commits the shared writer before flushing the device.  What blocks selection is
+the sentence in `write`'s own comment: write-back is *"safe only while every mutating path shares this
+writer, and the create path still opens its own"*.
+
+The paths that still open their own writer, and their call order, are:
+
+| function | line | commits |
+|---|---|---|
+| `rename` | 362 | one |
+| `link` | 452 | one |
+| `set_security` | 509 | **two**, with a commit between them (see below) |
+| `write` | 814 | already splits on the mode |
+| `set_end_of_file` | 883 | two |
+| `remove` | 934 | one |
+| `create` | 1051 | one |
+
+Two facts that make this a real refactor rather than a rename:
+
+* every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
+  already exists for the write path, but the `set_information` handler binds `volume` through
+  `volume_context_of` and uses it for four arms (rename, link, dispositions), so the borrows have to be
+  reworked rather than swapped;
+* `set_security` writes **two** xattrs in one request, and the core's `set_xattr` refuses a second
+  attribute in one session when the inode keeps its xattrs in a node block (the node's new address is
+  buffered until commit).  Under write-back the shared writer would hit that refusal, so either that
+  commit stays (losing write-back's benefit for ACL writes, which is acceptable) or `set_xattr` learns to
+  buffer two.
+
 Nothing above is implemented yet; the phases are ordered so that each one can be tested on its own and
 reverted without the others.
 
