@@ -112,7 +112,24 @@ our writer's SIT invisible to `fsck` while remaining self-consistent to our own 
 pair this project keeps meeting.  That comparison (our `sit_addr` against the reference's, on a volume where the
 two differ) is the next measurement, and it is a one-file experiment rather than a guest round.
 | DOS attributes stored or refused | `COPY`/installers set them; silently dropping one is the class of defect that lands on the OS author | probe: `SetFileAttributes` → `GetFileAttributes` round trip |
-| the full dataset (326 files, ~10 MB) completes | a system volume holds far more than the 26-file subset | `scripts/torture/run.sh` without `--many`, `verify.py` pass |
+| ~~the full dataset (326 files, ~10 MB) completes~~ **completes 2026-10-29** | a system volume holds far more than the 26-file subset | `scripts/torture/run.sh` without `--many`, `verify.py` pass |
+
+**The full dataset, measured (`wb-full/run-20261028T203605Z`):** `files=326 ok=326 failed=0`, 9,711,785 bytes in
+62.3 s, 14 directories, `seteof_refused=0`, and all six host verifications pass.  The old wall -- the write path
+dying once its node segment filled -- is gone.  `fsck` agrees on every check but one:
+
+| check | value |
+| --- | --- |
+| `valid_block_count matching with CP` | `[Ok]` 2726 |
+| `valid_inode_count matched with CP` | `[Ok]` 341 |
+| `free segment_count matched with CP` | `[Ok]` |
+| `valid_node_count matching with CP` (de and nat) | **`[Fail]`** -- our reader says 361, `fsck` computes 343 |
+
+So one counter, not the volume: the tree is consistent (our own `check` walks 341 inodes and 2726 blocks with no
+problem), the blocks and inodes agree, and the node count alone is 18 high.  That is the same family as the NAT
+staleness fixed this round, and the next experiment is host-side: run a sequence with deletions (which is where a
+node count can leak -- `free_inode` must decrement it) and compare the counter with a walk of the tree's node
+blocks.
 
 ## Phase B -- byte-range locks
 

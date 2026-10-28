@@ -5779,3 +5779,14 @@ query and a write to the file went through, because nothing checked the mode bit
 nothing enforces is a round trip, not a rule -- and the probe's own wording was the finding ("a READONLY file
 accepted a write").  `write`, `set_end_of_file` and `remove` now answer `ACCESS_DENIED` for a read-only file, and
 reading stays allowed, because READONLY is not a lock.
+
+## 2026-10-29, the full dataset completes -- 326 of 326 -- and one counter is left
+
+Round `wb-full/run-20261028T203605Z`: `files=326 ok=326 failed=0 dirs_ok=14 bytes=9711785 seconds=62.305`, and all
+six host verifications pass.  The write path that used to die when its node segment filled now carries ten
+megabytes through the guest and back.
+
+`fsck.f2fs` agrees on blocks (2726), inodes (341) and free segments, and **disagrees on `valid_node_count`**: the
+checkpoint says 361 and the reference computes 343.  Our own audit walks 341 inodes and 2726 blocks with no
+problem, so the tree is sound and one counter is 18 high -- the same family as the NAT staleness, isolated to a
+single field, and the next thing to measure.
