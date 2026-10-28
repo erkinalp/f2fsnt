@@ -686,11 +686,6 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
     let mut nodes = 0usize;
     let mut bytes = 0u64;
     while let Some((ino, path)) = stack.pop() {
-        if !seen.insert(ino) {
-            report(&mut problems, format!("{path}: inode {ino} is reachable twice"));
-            continue;
-        }
-        nodes += 1;
         let inode = match fs.inode(ino) {
             Ok(i) => i,
             Err(e) => {
@@ -698,6 +693,23 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
                 continue;
             }
         };
+        // **A directory may be reached exactly once; a file with two names has not been reached twice.**
+        // Two entries naming one inode is a hard link -- legal, and its count is checked against `i_links`
+        // in step 4 -- so the old unconditional report here made `f2fsnt check` fail **every** hard-linked
+        // volume while `fsck.f2fs` accepted the same image.  A directory reached twice is still corruption:
+        // it has one parent by definition, and a second path to it is the cycle a walker must not follow.
+        // Two questions, not one: **is this inode new** (which the count needs, so a hard link does not
+        // inflate it) and **has a directory been reached twice** (which is corruption).  The old code
+        // answered both with one `seen` insert, so a hard link was reported as a duplicate reach *and*
+        // counted as a second inode against the checkpoint's total.
+        let first_visit = seen.insert(ino);
+        if inode.is_dir() && !first_visit {
+            report(&mut problems, format!("{path}: directory inode {ino} is reachable twice"));
+            continue;
+        }
+        if first_visit {
+            nodes += 1;
+        }
         // A node with no file type is not a file, a directory or anything else a tree can contain: `i_mode`'s
         // type bits are zero.  `fsck.f2fs` calls this an unreachable-NAT and SIT-bitmap failure; from the tree's
         // side it is simply an inode that cannot be classified, which is the cheaper and more direct report.
@@ -1123,6 +1135,29 @@ mod tests {
         w.create_file(sub, b"deep.bin", &vec![0x7E; 9000]).unwrap();
         w.commit().unwrap();
         dev
+    }
+
+    /// A hard link is a second **name**, not a second copy, and `check` must accept it.
+    ///
+    /// Measured on a guest: a volume carrying a hard link made `f2fsnt check` report "inode N is
+    /// reachable twice" while `fsck.f2fs` accepted the same image -- the tool failing a volume the
+    /// reference considers correct.  Two entries naming one inode is legal, and its link count is what
+    /// says so; a *directory* reached twice is the corruption the old check was written for.
+    #[test]
+    fn a_hard_link_is_not_a_duplicate_reach() {
+        let dev = volume();
+        let ino = {
+            let fs = f2fs_core::F2fs::mount(&dev).unwrap();
+            let root = fs.inode(fs.root_ino()).unwrap();
+            fs.lookup(&root, b"hello.txt", false).unwrap().expect("the fixture file")
+        };
+        let mut w = f2fs_core::Writer::open(&dev).unwrap();
+        w.link(ino, 3, b"hello-link.txt").unwrap();
+        w.commit().unwrap();
+
+        let mut out = Vec::new();
+        let problems = check(&dev, &mut out).expect("the volume checks");
+        assert_eq!(problems, 0, "a hard link is not a problem:\n{}", text(&out));
     }
 
     fn text(out: &[u8]) -> String {
