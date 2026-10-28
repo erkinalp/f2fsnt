@@ -4540,6 +4540,391 @@ this repository during the round: the six commits between `0ecda07` and `a9036cf
 two images, and the second boot is what makes the answer a statement about the current driver rather
 than about a snapshot of it.
 
+## 2026-10-28, the tenth round: rename and link serve, and no Win32 caller can reach them
+
+Two classes were served since the last guest round and **neither had ever run on any kernel**:
+`IRP_MJ_SET_INFORMATION` with `FileRenameInformation` (class 10, `26c0908`) and with
+`FileLinkInformation` (class 11, `2a5045a`).  Both parse the same
+`{ ReplaceIfExists, RootDirectory, FileNameLength, FileName }` and both refuse a non-null
+`RootDirectory` with `STATUS_NOT_SUPPORTED` on purpose.
+
+The round measured seven items with a C probe calling `NtSetInformationFile` directly.  The first
+attempt (boot 1) came back `0xc0000034` on **every** call **and produced no `IRP_MJ_SET_INFORMATION`
+at all** -- `grep -c 'entry major=6'` on the whole session is **0**, against 63 creates -- so the
+probe was not measuring the driver.  Finding out why turned out to be the round's main result, and
+it is a fact about ReactOS 0.4.16's I/O manager that no amount of driver code changes.
+
+### (1) The name form is the whole story, and the guest's own FAT proves it
+
+ReactOS 0.4.16's `NtSetInformationFile` (`ntoskrnl/io/iomgr/iofunc.c:3096`) branches on the *first
+character of the target name* (`:3378`):
+
+```c
+    else if (FileInformationClass == FileRenameInformation ||
+             FileInformationClass == FileLinkInformation ||
+             FileInformationClass == FileMoveClusterInformation)
+    {
+        ...
+        /* If we got fully path OR relative target, attempt a parent directory open */
+        if (RenameInfo->FileName[0] == OBJ_NAME_PATH_SEPARATOR || RenameInfo->RootDirectory)
+        {
+            Status = IopOpenLinkOrRenameTarget(&TargetHandle, Irp, RenameInfo, FileObject);
+            if (!NT_SUCCESS(Status)) { Irp->IoStatus.Status = Status; }
+            else { Status = IoCallDriver(DeviceObject, Irp); }
+        }
+        else
+        {
+            /* Call the Driver */
+            Status = IoCallDriver(DeviceObject, Irp);
+        }
+    }
+```
+
+`IopOpenLinkOrRenameTarget` (`:867`) opens the **target** through the filesystem with
+`IO_OPEN_TARGET_DIRECTORY` (`:933`, `:951`), and the driver is only called if that open succeeds:
+
+```c
+    /* And open its parent directory
+     * Use hint if specified
+     */
+    ...
+        Status = IoCreateFile(&TargetHandle, DesiredAccess | SYNCHRONIZE,
+                              &ObjectAttributes, &IoStatusBlock, NULL, 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                              FILE_OPEN_FOR_BACKUP_INTENT, NULL, 0,
+                              CreateFileTypeNone, NULL,
+                              IO_FORCE_ACCESS_CHECK | IO_OPEN_TARGET_DIRECTORY | IO_NO_PARAMETER_CHECKING);
+    if (!NT_SUCCESS(Status))
+    {
+        return Status;
+    }
+```
+
+`IO_OPEN_TARGET_DIRECTORY` is `0x0004` (`sdk/include/xdk/iotypes.h:7355`) and **neither of the two
+files that implement the create and set-information paths here compares it**:
+`iomgr/file.c` tests create options against `IO_FORCE_ACCESS_CHECK` (`:410`, `:446`, `:3306`) and
+`IO_NO_PARAMETER_CHECKING` (`:2582`), and neither file mentions it.  (A grep of the whole tree was
+not run; the two files are the ones the create path is in, and the trace below is the measurement.)  So the
+"open its parent directory" is a plain open of the *target name*, and the driver is called exactly
+when that open succeeds.  Three consequences, each visible in the trace rather than argued:
+
+| target name | what the trace shows | the caller gets |
+| --- | --- | --- |
+| no leading separator (`"a1.txt"`) | `create` source -> `major=6` | the driver's status |
+| leading separator (`"\b.txt"`) | `create` source -> `major=5` (the helper's query) -> **no target open, no `major=6`** | `0xc0000034` |
+| full NT path (`"\??\D:\m2.txt"`), target missing | `create` source -> `major=5` x2 -> `create` target that never completes -> no `major=6` | `0xc0000034` |
+| full NT path, **target exists** | ... -> `create` target **completes** -> `major=6` | the driver's status |
+
+The fourth row is the one that matters, and it is the name form Win32 actually sends:
+`MoveFileWithProgressW` (`dll/win32/kernel32/client/file/move.c`) converts both paths with
+`RtlDosPathNameToNtPathName_U` (`:753`, `:855`) and fills the structure at `:929-938` with
+`RenameInfo->RootDirectory = NULL`, `RenameInfo->FileName = NewPathU` (i.e. `\??\X:\...`) and the
+class `FileLinkInformation` when `MOVEFILE_CREATE_HARDLINK` is set, `FileRenameInformation`
+otherwise.
+
+**That this is ReactOS and not the driver is measured, not assumed.**  The control is the guest's
+own FAT system volume, in the same boot:
+
+```
+C:\Documents and Settings\Administrator>echo hello > C:\t1.txt
+
+C:\Documents and Settings\Administrator>ren C:\t1.txt t2.txt
+C:\t1.txt -> C:\t2.txt
+MoveFile() failed. Error: 2
+    0 files renamed
+```
+
+and `dir C:\t*.txt` still lists `8 t1.txt`.  `ren` on **FAT**, whose driver this project has never
+touched, fails the same way: renaming to a name that does not exist yet cannot reach *any*
+filesystem on this guest, because the I/O manager has to open the new name before calling one.
+
+So the served arms can only be measured with a target name that has **no leading separator** --
+legal NT (a rename name with `RootDirectory == NULL` is volume-relative) and the form the driver's
+`to_f2fs_path` reduces to `/name`.  It is not a form any Win32 API produces.  Where a second name
+form could be measured it is reported beside the first; the table says `--` where a caller's form is
+not applicable to that item.
+
+### (2) The seven items
+
+Two probes: **VP18** ran all of them and wrote its transcript to `D:\vp18.log` in one `WriteFile`
+(read back on the host with `f2fsnt cat`, so the statuses are text rather than OCR); **VP19**
+repeated four of them with fresh names with short output, so the follow-up is on screen; **VP17**
+was the first, wrong attempt and is kept.  `N` = no leading separator, `L` = leading `\`, `F` = full
+NT path.
+
+| # | item | form N | form L / F | follow-up, measured |
+| --- | --- | --- | --- | --- |
+| 1a | `rename D:\a.txt -> "a1.txt"` | **`0x00000000`** | L `0xc0000034`, never reached the driver | `a1.txt` = `SOURCE-A-aaaa` MATCH, `a.txt` ABSENT, root listing 8 entries |
+| 1b | `rename a1.txt -> "sub\a.txt"` | **`0x00000000`** | L `0xc0000034` | `sub\a.txt` = `SOURCE-A-aaaa` MATCH, old name ABSENT, `dir D:\sub` shows it, `type D:\sub\m1.txt` prints `MOVE-ME-1111` |
+| 2 | `sub\a.txt -> "b.txt"`, `ReplaceIfExists = FALSE` | **`0xc0000035`** `STATUS_OBJECT_NAME_COLLISION` | -- | `b.txt` still `TARGET-B-bbbb` MATCH, `sub\a.txt` still `SOURCE-A-aaaa` MATCH |
+| 3 | the same, `ReplaceIfExists = TRUE` | **`0x00000000`** | -- | `b.txt` now `SOURCE-A-aaaa` MATCH, `sub\a.txt` ABSENT |
+| 4 | `b.txt -> "b.txt"` | replace=0 **`0x00000000`**, replace=1 **`0x00000000`** | L `0xc0000034` | file still present with its bytes after both |
+| 5 | hard link `b.txt -> "linked.txt"` | **`0x00000000`** | L `0xc0000034` | both names read `SOURCE-A-aaaa`; the host's `links=2` was read from a second pair made on the remounted volume (`/m2.txt`, `/m2link.txt`, **ino=9 links=2**), because VP19's replacing rename later unlinked one of VP18's two names |
+| 6 | hard link a directory, `sub -> "dirlink"` | **`0xc0000002`** `STATUS_NOT_IMPLEMENTED` | -- | `dirlink` ABSENT, console alive, no assert |
+| 7 | relative open (`RelatedFileObject` non-null, name `"inner.txt"`) | **`0xc0000002`** `STATUS_NOT_IMPLEMENTED` | -- | control absolute open of `D:\sub` = `0x00000000` in the same breath |
+
+Transcribed from `boot2-vp19.png` (VP19, on screen):
+
+```
+=== vp19: the four items again, short enough to check on screen ===
+  b.txt before: len=14 "SOURCE-A-aaaa|"
+[1b] rename m1.txt -> sub\m1.txt      st=0x00000000 SUCCESS
+[2]  link.txt -> b.txt  replace=0    st=0xc0000035 COLLISION, AS EXPECTED (want 0xc0000035)
+  b.txt after the refused replace (must be untouched): len=14 "SOURCE-A-aaaa|"
+[3]  link.txt -> b.txt  replace=1    st=0x00000000 SUCCESS
+  b.txt after the replace (must hold link.txt's bytes): len=15 "LINK-ME-424242|"
+  link.txt (must be gone): ABSENT (err=2)
+[4a] hello.txt -> hello.txt replace=0 st=0x00000000 SUCCESS
+[4b] hello.txt -> hello.txt replace=1 st=0x00000000 SUCCESS (the unlink-then-rename path)
+  hello.txt after two self-renames (must still be here): len=16 "F2FS-ON-NT hello"
+=== done ===
+```
+
+Item 4 matters most of the four: with `ReplaceIfExists` set, `perform::rename` unlinks the target
+before renaming onto it, so an unguarded implementation deletes the very entry it is about to move.
+The self-check comes first (`perform.rs:380-395`, "handled before the replace logic"), and the file
+survives with its bytes.
+
+The link count, from the host, on the volume extracted after the third boot:
+
+```
+$ f2fsnt ls -R vol3-after-boot.img
+-rw-rw-r--           15 ino=7      links=1   /b.txt
+-rw-r--r--         5805 ino=5      links=1   /vp18.log
+-rw-rw-r--           16 ino=6      links=1   /hello.txt
+-rw-rw-r--           17 ino=9      links=2   /m2link.txt
+-rw-rw-r--           17 ino=9      links=2   /m2.txt
+drwxrwxr-x         4096 ino=10     links=2   /sub
+-rw-rw-r--           16 ino=11     links=1   /sub/inner.txt
+-rw-rw-r--           13 ino=8      links=1   /sub/m1.txt
+-rw-rw-r--           14 ino=4      links=1   /linked.txt
+```
+
+`links=2`, one inode, two names.  The inode numbers are a second witness for the renames themselves,
+against the pristine table (`/a.txt` 4, `/b.txt` 5, `/hello.txt` 6, `/link.txt` 7, `/m1.txt` 8,
+`/m2.txt` 9, `/sub` 10, `/sub/inner.txt` 11):
+
+* the file that started as `/a.txt` is **ino 4** at the end, under `/linked.txt`, after
+  `a.txt -> a1.txt -> sub\a.txt -> b.txt` (the replacing rename) and one link;
+* `/sub/m1.txt` is **ino 8**, the pristine `/m1.txt` inode, moved across a directory;
+* `/hello.txt` is still **ino 6** after two self-renames;
+* `/b.txt` is **ino 7** -- the pristine `/link.txt` inode, which took the name `b.txt` in VP19's
+  replacing rename -- while `/linked.txt` is ino 4, the inode that started as `/a.txt`; the two
+  names hold different files (15 and 14 bytes), which is what the last two renames left.
+
+A rename moves the dentry and keeps the inode; a link adds a dentry and raises `i_links`.  That is
+the core shape, and now it has been produced by a kernel.
+
+### (3) `MoveFile` is class 10, `MOVEFILE_CREATE_HARDLINK` is class 11, and both fail above the driver
+
+The brief asked whether `MoveFile` maps to class 10.  It does (`move.c:936`), and
+`MOVEFILE_CREATE_HARDLINK` maps to class 11 -- but every call in the probe failed:
+`MoveFileA("D:\m1.txt","D:\m3.txt")`, `MoveFileA(m1 -> m2)` with an existing target, and
+`MoveFileExA` with `MOVEFILE_REPLACE_EXISTING` and with `MOVEFILE_CREATE_HARDLINK` all returned
+FALSE, and `m1.txt`/`m2.txt` kept their bytes in every case.  `GetLastError()` was **0**, not a
+Win32 error, because the probe clears it first; VP17's `Error: 2` was stale state from an earlier
+call, which is worth writing down because it looks like evidence.
+
+The two `MoveFile` calls whose target **existed** did reach the driver -- `major=6` after the
+helper's target open -- and the driver answered **`0xc000003a`** `STATUS_OBJECT_PATH_NOT_FOUND`:
+
+```
+f2fs.sys: create resolved text='/m1.txt' disposition=1     <- the source, opened by the caller
+f2fs.sys: create completing ino=8 action=1
+f2fs.sys: entry major=5 irql=0                             <- kernel32's FileAttributeTag query
+f2fs.sys: entry major=5 irql=0                             <- the helper's IopGetBasicInformationFile
+f2fs.sys: create resolved text='/m2.txt' disposition=1     <- the helper opening the TARGET
+f2fs.sys: create completing ino=9 action=1
+f2fs.sys: entry major=6 irql=0                             <- the rename IRP, finally
+```
+
+That status is the driver's own: `to_f2fs_path("\??\D:\m2.txt")` is `/??/D:/m2.txt`, whose parent
+`/??/D:` does not exist.  Handing the same name to class 10 directly (VP18 `[9]`) returns the same
+`0xc000003a`, so the identification does not rest on the order of events.  **A Win32 rename onto an
+existing name therefore arrives at this driver and is refused because of the name form**; on the
+same guest `ren` to a *new* name never arrives at any filesystem at all, which is the FAT control
+above.
+
+### (4) The guest's own view
+
+`sc query f2fs` in the boot that ran all of it: `TYPE : 2 FILE_SYSTEM_DRIVER`,
+`STATE : 4 RUNNING`.  After the probe, from the command prompt:
+
+```
+<dir D:\>      5 File(s)  5,867 bytes, 3 Dir(s) 241,172,400 bytes free
+<dir D:\sub>   inner.txt 16, m1.txt 13   (2 File(s))
+<type D:\sub\m1.txt>   MOVE-ME-1111
+<type D:\b.txt>        SOURCE-A-aaaa
+<type D:\linked.txt>   SOURCE-A-aaaa
+```
+
+and the third boot mounted the volume again after that session and listed the post-rename tree
+(`b.txt 15, vp18.log 5,805, hello.txt 16, m2.txt 17, sub, linked.txt 14`), then made the link pair
+and read both names back as `MOVE-TARGET-2222`.
+
+The Win32 command, on this volume, in the same boot as the successful direct calls:
+
+```
+C:\Documents and Settings\Administrator>ren D:\hello.txt hello2.txt
+D:\hello.txt -> D:\hello2.txt
+MoveFile() failed. Error: 2
+    0 files renamed
+
+C:\Documents and Settings\Administrator>dir D:\*hello*
+10/28/2026  02:07 AM                16 hello.txt
+```
+
+`hello.txt` untouched, nothing renamed -- the same output as the FAT control, for the same reason.
+
+### (5) The volumes
+
+Three boots, three volumes (`fs.img` pristine for boot 1, `fs2.img` pristine for boot 2, the same
+`disk13.img` remounted for boot 3), every extracted partition `cmp`-verified against its disk's
+partition range, every boot ended by `system_powerdown` and every log carrying
+`f2fs.sys: clean shutdown; volume marked clean` then `Entering sleep state S5`.
+
+| volume | `f2fsnt check` | `fsck.f2fs -f` |
+| --- | --- | --- |
+| `fs.img`, `fs2.img` pristine | no problems, 9 inodes / 8,297 / 11 | state **181**, ten `[Ok..]` |
+| `vol-after-boot.img` (boot 1) | **no problems**, 10 / 14,042 / 14 | state **105**, ten `[Ok..]`, hard-link count `0x0` |
+| `vol2-after-boot.img` (boot 2) | **no problems**, 9 / 14,088 / 13 | state **105**, ten `[Ok..]`, hard-link count `0x0` |
+| `vol3-after-boot.img` (boot 3, final) | **1 problem**: `/m2link.txt: inode 9 is reachable twice` | state **105**, ten `[Ok..]`, **`Hard link checking for regular file [Ok..] [0x1]`** |
+
+**No rename left the volume dirty**: across the two sessions the probes applied five renames,
+had four refused, and performed four self-renames as no-ops -- and `f2fsnt check` says `no problems
+found` and `fsck.f2fs` says state 105 with every line `[Ok..]`.  No `[ASSERT]`, no `has wrong ext`,
+in any of the six transcripts.
+
+**The final volume carries one hard link and the reference checker accepts it**:
+
+```
+[FSCK] Hard link checking for regular file            [Ok..] [0x1]
+[FSCK] valid_node_count matching with CP (de lookup)  [Ok..] [0x9]
+[FSCK] valid_inode_count matched with CP              [Ok..] [0x9]
+```
+
+`[0x1]` is fsck counting the one inode with two names, and it is `[Ok..]`.  `f2fsnt check`, by
+contrast, reports **`problem: /m2link.txt: inode 9 is reachable twice`**.  That is **a defect in our
+own audit tool, not in the volume**: `check` walks the tree with one `seen: BTreeSet<u32>` shared by
+every inode and reports a second visit as a problem (`crates/f2fs-cli/src/lib.rs:683-690`).  The
+guard is right for a directory loop -- a directory must have one parent -- and wrong for a regular
+file with `i_links = 2`.  Its own host test (`a_hard_link_reproduces_the_shape_sload_writes`) makes a
+link and requires only `fsck.f2fs` to accept it, which is why the false positive was never caught.
+Consequence, stated plainly: **`f2fsnt check` cannot report "no problems" on any volume that has a
+hard link**, so the round's own cleanliness criterion cannot be satisfied on the volume that carries
+item 5 -- the reference checker is what says that volume is valid.
+
+### (6) Three things that surprised the round
+
+1. **A link onto an existing name answers `0xc0000002` `STATUS_NOT_IMPLEMENTED`, not
+   `STATUS_OBJECT_NAME_COLLISION`.**  Measured (`[5b]`), and the mechanism is in the core:
+   `prepare_dentry` refuses a taken name with `Error::unsupported("a file with that name already
+   exists")` (`mutate.rs`), which `ntstatus_for` maps to `NOT_IMPLEMENTED`.  The NT layer's host test
+   accepts either status (`.or(Err(status::STATUS_NOT_IMPLEMENTED))`), so nothing catches it.  A
+   caller cannot distinguish "the name is taken" from "this driver cannot link at all".
+2. **Files created through the driver get a fixed, wrong timestamp.**  `dir` shows `10/13/2026
+   11:34 AM` for `vp18.log` and `11/34/2026 11:34 AM` for `vp17.log`, and `f2fsnt stat` reads the
+   stored value `1791916481` = **2026-10-13 18:34:41 UTC** for *both* -- two files created an hour
+   apart, with the same mtime, about 14.6 days before the boot rather than the current time.  (The
+   guest's own clock runs at UTC-7, which is why `dir` prints `11:34 AM` for it; `11/34` is the same
+   value rendered with a nonsense day, and that rendering differed between the two boots.)  A link
+   does not touch the inode's mtime at all: `/m2link.txt` still carries sload's `1793178475`.  Not
+   chased -- it is neither a rename nor a link -- but it is on the volume and the next round should
+   not have to rediscover it.
+3. **The probe's own log file was a clean write-path check in passing.**  5,805 bytes written in one
+   `WriteFile` to `D:\vp18.log` and read back byte-exact by `f2fsnt cat` on the host, on a volume
+   that had just taken eight dentry writes -- and the checkpoint's `valid_block_count` moved with it
+   (0xd) without a complaint from either checker.
+
+### What this round proves, and what it does not
+
+It proves:
+
+* **`FileRenameInformation` and `FileLinkInformation` run on a kernel and do what the core says.**
+  Rename within a directory, rename across directories, a collision refused with `0xc0000035` and
+  the target untouched, a replacing rename that publishes the source's bytes and removes the source,
+  a name renamed onto itself with and without `ReplaceIfExists`, a hard link that produces one inode
+  with `links=2` and two readable names, and a directory link refused with `0xc0000002` -- all
+  measured on the guest and confirmed from the host by inode number, size and bytes.
+* **The refusal paths refuse cleanly.**  Items 6 and 7 return statuses, the console comes back, no
+  assert, and no fault marker appears in any of the three serial logs.  The relative open is refused
+  **before the driver prints anything** -- the trace shows `entry major=0` with no `create ...` lines
+  after it, which is `dispatch.rs`'s related-file check doing its job.
+* **Renames and the link leave the volume valid.**  `f2fsnt check` finds nothing after the rename
+  session; `fsck.f2fs` reports state 105, ten `[Ok..]`, and counts the hard link (`[0x1]`) as valid.
+* **The reachability rule is ReactOS's, not the driver's.**  `MoveFile` on FAT fails identically in
+  the same boot, and the branch and the flag are quoted from the guest's own kernel source.
+
+It does **not** prove:
+
+* **that `ren`, `move`, or `MoveFileEx` work with this driver on any system.**  On this guest they
+  cannot reach any filesystem for a new name, and for an existing name they reach this driver with a
+  name form it answers `0xc000003a` to.  Whether Windows behaves as ReactOS does is unmeasured --
+  only ReactOS 0.4.16 was driven.
+* **that a rename onto an existing name would work on FAT on this guest.**  The FAT control covers
+  the *new-name* case.  The interesting half -- the helper's target open succeeding and fatfs being
+  asked to rename a full NT path -- was not run, and it is the one that would say whether
+  `\??\X:\...` in `FILE_RENAME_INFORMATION` is a name a filesystem is expected to consume.
+* **that the `IO_OPEN_TARGET_DIRECTORY` analysis is the whole mechanism.**  It is quoted and
+  consistent with every trace, but `IO_OPEN_TARGET_DIRECTORY` could also be honoured somewhere in
+  `IoCreateFile`'s path that was not fetched; what *is* measured is the trace, and for a name
+  starting with `\` the trace shows the helper's query and then no target open at the driver and no
+  `major=6` at all.
+* **anything about the class by trace.**  The driver still does not print the information class, so
+  class 10 and class 11 are bound by the call that precedes the request, as in the ninth round.
+* **that `f2fsnt check` is right about anything else it reported** -- it said "no problems" on two
+  volumes and one false positive on the third; only `fsck.f2fs` was the reference.
+
+### Artifacts
+
+All under `/var/tmp/vm-work11/`, this round's own directory; `/var/tmp/vm-work3/` through `vm-work10/`
+were read and not written.  `src-head/` is a `git archive 570c94c` export, the tree the booted image
+was built in.
+
+The image is `3e95345987e751f6bd78923bdd88b36f18cc733114fe4d79f889a2a06800dfbc`, 1,034,546 bytes,
+built at `570c94c` with `OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686` -> `DRIVER IMAGE OK`,
+17 `ntoskrnl` imports, and the guest's own `dir` of the copied file reads the same 1,034,546.  The
+same commit built in the working tree is `50d63316...` with the same size and, `cmp -l` says, **6
+differing bytes** at offsets 137/138, 217/218 and 751109/751110 -- the COFF `TimeDateStamp`, the PE
+`CheckSum` and the export-directory timestamp.  A concurrent session committed five commits during
+the round (`HEAD` became `b415144`) touching only `set_security`/`query_security` and
+`security.rs`; `perform::rename`, `perform::link`, `dispatch.rs` and `classes.rs` are byte-identical
+between the two revisions (`fn-rename-570c94c.rs` vs `fn-rename-HEAD.rs`), so the measurement is
+about the current rename/link code.
+
+* the images and their builds: `cdroot/F2FS.SYS`, `build-head-driver.log`, `build-driver.log`,
+  `build-head.txt`, `build-sha256.txt`, `build-cli.log` (the `f2fsnt` used for every host check);
+* the volumes: `fs.img` (`891ca260...`, pristine) and `fs2.img` (`14890abd...`, pristine),
+  `disk12.img` and `disk13.img` (256 MB MBR, partition `2048..524287`, their ranges `cmp`-identical
+  to the volume images), `vol-after-boot.img`, `vol2-after-boot.img`, `vol3-after-boot.img`, each `cmp`-verified against its
+  disk's partition range; the overlays `reactos12.qcow2`, `reactos13.qcow2`, `reactos14.qcow2` on
+  `/var/tmp/vm-work2/reactos.img`;
+* every verdict: `host-check-pristine.txt`, `host-check-pristine2.txt`, `host-check-after-boot1.txt`,
+  `host-check-after-boot2.txt`, `host-check-after-boot3.txt`, `host-ls-*-R.txt`, `host-stat-b.txt`,
+  `host-stat-linked.txt`, `fsck-pristine.txt`, `fsck-pristine2.txt`, `fsck-after-boot1.txt`,
+  `fsck-after-boot2.txt`, `fsck-after-boot3.txt`, `mkfs*.txt`, `sload*.txt`;
+* the guest traces: `serial.log` (1,631 lines, **0** `major=6`), `serial2.log` (2,495 lines, **17**),
+  `serial3.log` (677 lines, 1), `setinfo-census-boot1.txt`, `setinfo-census-boot2.txt`, and the five slices that bind each
+  status to its layer: `trace-formN-direct.txt`, `trace-formL-helper-fails.txt`,
+  `trace-formF-target-missing.txt`, `trace-formF-target-exists.txt`, `trace-relative-open.txt`;
+* the transcripts: `vp17-log-boot1.txt`, `vp18-log-boot2.txt`, read back from the volumes with
+  `f2fsnt cat`; the screenshots quoted are `boot-scstart.png`, `boot2-fat-ren.png`,
+  `boot2-vp18-end.png`, `boot2-checks.png`, `boot2-vp19.png`, `boot2-dir-sub.png`,
+  `boot2-ren-win32.png`, `boot2-scquery.png`, `boot3-remount.png`, `boot3-vp20.png`,
+  `boot3-link-checks.png`, with the crops `crop-dir-after.png` and `crop-vp17-item9.png`;
+* the probes, scratch and not repo code: `vp17.c`/`VP17.EXE` (the wrong first attempt, kept),
+  `vp18.c`/`VP18.EXE` (both name forms, transcript to the volume), `vp19.c`/`VP19.EXE` (four items
+  again, short output), `vp20.c`/`VP20.EXE` (the link pair for the count), `drive11.py` (monitor
+  driver: keyboard and screendump, ninth round's with `BASE`/socket changed);
+* the data CDs: `drv20.iso`, `drv21.iso`, `drv22.iso`, `drv23.iso`, `drv24.iso`, hashed with the
+  probes in `iso-hashes.txt`;
+* the reference source quoted: `ros-iofunc.c` (`b59c52b1...`, ReactOS 0.4.16
+  `ntoskrnl/io/iomgr/iofunc.c`), `ros-iomgr-file.c` (the same version's `iomgr/file.c`),
+  `ros-move.c` (`eb8ba79f...`, `dll/win32/kernel32/client/file/move.c`), `ros-iotypes.h`
+  (`IO_OPEN_TARGET_DIRECTORY 0x0004` at :7355);
+* `hashes.txt` indexes every other file here with its `sha256`, and the `*-sha256*.txt` files are the
+  same data split by group.
+
 ## What this evidence does *not* cover
 
 **This file is a log, not a summary.**  Each dated section describes one round and is written in that round's
