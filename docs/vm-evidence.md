@@ -364,6 +364,65 @@ All under `/var/tmp/vm-work/`, on the `run3/` copies of the images:
 * `run1/serial-phase1-assert-fault.log` -- the directory assertion;
 * `hostprobe/` -- the host reproduction, and `probe-src/` -- the C probes.
 
+### The same refusal on the earlier image (`11a6296`)
+
+The refusal was met before `18564fc`, on an image built from `11a6296` (2026-10-27 21:39): 985,515 bytes,
+sha256 `14c417da60211856e69c0430b7ef61ec5a6f6e261e0834d606032310bcc4407c`, `check-driver-image.py` OK.
+The volume was the fresh 255 MiB `mkfs.f2fs -l VMVOL` + `sload.f2fs` image kept as `vol-fs.img` -- the one
+the host reproduction above uses -- in an MBR partition at LBA 2048 of a 256 MB disk, mounted through the
+installed ReactOS after `sc start f2fs` (`registered as a filesystem; majors=17 handlers=15`).  The guest was
+a stock command prompt, so this is the symptom rather than a probe's status code:
+
+```sh
+OPT_LEVEL=0 scripts/build-driver.sh i686     # 985,515 bytes, sha256 14c417da...
+qemu-system-i386 -enable-kvm -M pc -m 1024 -smp 1 \
+  -drive file=reactos-work.img,format=raw,if=ide,index=0 \
+  -drive file=vol-disk-clean.img,format=raw,if=ide,index=1 \
+  -drive file=drv3.iso,media=cdrom,if=ide,index=2 \
+  -boot c -serial file:serial-final.log -display none \
+  -vnc 127.0.0.1:2 -monitor unix:mon.sock,server=on,wait=off -no-reboot
+```
+
+```
+C:\Documents and Settings\Administrator>echo F2FS-WRITE-1 > D:\hello.txt
+Can't redirect to file D:\hello.txt
+C:\Documents and Settings\Administrator>mkdir D:\newdir
+Incorrect function.
+C:\Documents and Settings\Administrator>dir D:\
+
+ Directory of D:\
+
+34/31893/30152  12:64 AM                 0
+               1 File(s)             0 bytes
+               0 Dir(s)  14,216,018,921,745,090,984 bytes free
+```
+
+The serial stops at the same place and no `IRP_MJ_WRITE` is issued (`grep -c 'major=4' serial-final.log` is
+`0`):
+
+```
+f2fs.sys: create resolved text='/hello.txt' disposition=5
+f2fs.sys: create decided
+```
+
+*Incorrect function.* is Win32 `ERROR_INVALID_FUNCTION` (1), the DOS spelling of `STATUS_NOT_IMPLEMENTED` --
+the same status the probe above prints as `0xc0000002` -- and on this image it is what `mkdir`'s
+`CreateDirectory` answers too, so the refusal is not specific to a file create.
+
+The dirty state was measured directly on this image, without a probe: `fsck.f2fs` on the clean volume says
+`checkpoint state = 181 : trimmed nat_bits unmount`; after **one** mount of a fresh copy of it, with QEMU
+killed before any shutdown, the same partition says `184 : trimmed nat_bits compacted_summary
+sudden-power-off`; and a clean shutdown through the monitor writes `185 : ... unmount` and prints
+`f2fs.sys: clean shutdown; volume marked clean`.  That is one mount, one kill, one clean shutdown -- the
+checkpoint half of the table above, independently of the `18564fc` run.
+
+Artifacts: `/var/tmp/vm-work/serial-final.log`, `final-write-fail.png`, `final-mkdir.png`, `final-dir.png`,
+`fsck-states.txt`, `vol-fs.img` (`sha256 e1e7de66...`), `f2fs-11a6296.sys` (the built image,
+`sha256 14c417da...`; `target/` has been rebuilt since, so this copy is the one that ran),
+`vol-part-final.img` (after the clean shutdown), `vol-part-dirtytest.img` (after one mount and a kill).  The
+run proves the same refusal, not durability: no write reached the writer, so there was nothing for a remount
+to preserve.
+
 ## 2026-10-28: the writes land, and the volume they land on does not survive them
 
 The previous section ended with `STATUS_NOT_IMPLEMENTED` on every write and named the cause: the mount
