@@ -16,6 +16,7 @@ EXPORTS
     KeInitializeEvent
     KeSetEvent
     KeWaitForSingleObject
+    MmGetSystemAddressForMdlSafe
     SeAccessCheck
     SeCaptureSubjectContext
     SeReleaseSubjectContext

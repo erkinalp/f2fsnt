@@ -145,6 +145,13 @@ unsafe extern "system" {
     ) -> NTSTATUS;
     /// Closes a handle opened by `ZwOpenKey`.
     pub fn ZwClose(Handle: PVOID) -> NTSTATUS;
+    /// Maps an MDL's pages into system virtual address space, so a driver can read the bytes a **direct**,
+    /// unbuffered request describes.
+    ///
+    /// `Priority` is `NormalPagePriority`.  A null return means the mapping failed, and refusing the request is
+    /// the only correct response: the alternative is reading `UserBuffer`, which for direct I/O is a user virtual
+    /// address the driver does not own.
+    pub fn MmGetSystemAddressForMdlSafe(MemoryDescriptorList: PVOID, Priority: ULONG) -> PVOID;
     pub fn IoRegisterFileSystem(DeviceObject: PVOID);
     /// Allocates from a pool.
     pub fn ExAllocatePoolWithTag(PoolType: POOL_TYPE, NumberOfBytes: usize, Tag: ULONG) -> PVOID;

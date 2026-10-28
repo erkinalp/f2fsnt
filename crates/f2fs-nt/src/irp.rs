@@ -758,15 +758,89 @@ pub unsafe fn buffer_of<'a>(irp: &Irp, length: usize) -> Option<&'a mut [u8]> {
     if length == 0 {
         return None;
     }
-    let buffered = irp.flags() & IRP_BUFFERED_IO != 0;
-    let first = if buffered { irp.system_buffer() } else { irp.user_buffer() };
-    let second = if buffered { irp.user_buffer() } else { irp.system_buffer() };
-    let raw = if first.is_null() { second } else { first };
-    if raw.is_null() {
-        return None;
-    }
+    let source = buffer_source(
+        irp.flags() & IRP_BUFFERED_IO != 0,
+        irp.system_buffer(),
+        irp.user_buffer(),
+        irp.mdl_address(),
+    )?;
+    let raw = match source {
+        // **The MDL is mapped, never dereferenced as a user address.**  `UserBuffer` for a direct request is a
+        // *user* virtual address, meaningful only while the requesting thread's context is current; a write
+        // handled anywhere else reads memory the driver does not own, and zeros are what that yields -- which is
+        // how a write-back volume came to publish correct sizes with empty payloads.
+        BufferSource::Mdl(mdl) => {
+            #[cfg(windows)]
+            {
+                // SAFETY: `mdl` came from this IRP, and `NORMAL_PAGE_PRIORITY` is the documented default.
+                let mapped = unsafe { crate::ffi::MmGetSystemAddressForMdlSafe(mdl, NORMAL_PAGE_PRIORITY) };
+                if mapped.is_null() {
+                    return None;
+                }
+                mapped
+            }
+            // On the host there is no kernel to map an MDL; refusing is the honest answer, and every test that
+            // reaches this path uses `buffer_source` directly.
+            #[cfg(not(windows))]
+            {
+                let _ = mdl;
+                return None;
+            }
+        }
+        BufferSource::System(raw) | BufferSource::User(raw) => raw,
+    };
     // SAFETY: the caller guarantees `length` writable bytes at `raw`.
     Some(unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), length) })
+}
+
+/// Where a request's bytes actually live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferSource {
+    /// `AssociatedIrp.SystemBuffer`: the I/O manager copied the data into nonpaged pool.
+    System(*mut c_void),
+    /// `UserBuffer` on a request the I/O manager did not describe with an MDL (`METHOD_NEITHER`), where the
+    /// requesting thread's context is the only thing that makes the address meaningful.
+    User(*mut c_void),
+    /// `MdlAddress`: direct I/O.  The address must be obtained by mapping this, not read from it.
+    Mdl(*mut c_void),
+}
+
+/// `NormalPagePriority`, from `wdm.h:1696` (`NormalPagePriority = 16`).  Read from the header, not remembered.
+pub const NORMAL_PAGE_PRIORITY: u32 = 16;
+
+/// Chooses which of an IRP's three buffer descriptions applies.
+///
+/// Pure, so the rule can be tested without a kernel: the decision was a one-line `if` for two years and got the
+/// direct-I/O case wrong, silently, which is the argument for making it explicit.
+#[must_use]
+pub fn buffer_source(
+    buffered: bool,
+    system: *mut c_void,
+    user: *mut c_void,
+    mdl: *mut c_void,
+) -> Option<BufferSource> {
+    if buffered {
+        // A buffered request has `SystemBuffer`; `UserBuffer` is only a fallback for a request that somehow
+        // arrived without one.
+        return if !system.is_null() {
+            Some(BufferSource::System(system))
+        } else if !user.is_null() {
+            Some(BufferSource::User(user))
+        } else {
+            None
+        };
+    }
+    // Unbuffered: an MDL is the description, and mapping it is the only correct way to reach the bytes.
+    if !mdl.is_null() {
+        return Some(BufferSource::Mdl(mdl));
+    }
+    if !user.is_null() {
+        return Some(BufferSource::User(user));
+    }
+    if !system.is_null() {
+        return Some(BufferSource::System(system));
+    }
+    None
 }
 
 /// Writes what a query produced into the status block a completion reports.
@@ -1016,6 +1090,55 @@ mod tests {
         let mut non_sync = FileObject { bytes: [0u8; crate::measured::FO_SIZE] };
         non_sync.advance_position(0, 0, 100);
         assert_eq!(non_sync.current_byte_offset(), 0, "no FO_SYNCHRONOUS_IO, no advance");
+    }
+
+    /// **The rule that was a one-liner and wrong**: a direct request is described by its MDL, not by
+    /// `UserBuffer`.
+    ///
+    /// The bug it replaces was silent: a write-back volume published correct sizes and empty payloads because the
+    /// driver handed the filesystem the *contents of a user virtual address* interpreted as data. Nothing
+    /// complained, which is why the rule is now a function with tests instead of an `if` in the middle of a
+    /// function that needs a kernel to run.
+    #[test]
+    fn a_direct_request_is_described_by_its_mdl() {
+        let system = 0x1000 as *mut c_void;
+        let user = 0x2000 as *mut c_void;
+        let mdl = 0x3000 as *mut c_void;
+
+        assert_eq!(
+            buffer_source(true, system, user, mdl),
+            Some(BufferSource::System(system)),
+            "buffered: the I/O manager copied the data, and the MDL is not what to read"
+        );
+        assert_eq!(
+            buffer_source(false, core::ptr::null_mut(), user, mdl),
+            Some(BufferSource::Mdl(mdl)),
+            "direct: the MDL is the description, and UserBuffer is not"
+        );
+        assert_eq!(
+            buffer_source(false, core::ptr::null_mut(), user, core::ptr::null_mut()),
+            Some(BufferSource::User(user)),
+            "METHOD_NEITHER: no MDL, so the caller's context is the only thing left"
+        );
+        assert_eq!(
+            buffer_source(true, core::ptr::null_mut(), user, core::ptr::null_mut()),
+            Some(BufferSource::User(user)),
+            "a buffered request with no SystemBuffer falls back rather than refusing"
+        );
+        assert_eq!(
+            buffer_source(false, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()),
+            None,
+            "nothing to read: refuse, never guess"
+        );
+    }
+
+    /// The priority is the header's, and the numbers around it are the measured neighbours of the MDL.
+    #[test]
+    fn the_priority_and_the_mdl_offset_come_from_the_headers() {
+        assert_eq!(NORMAL_PAGE_PRIORITY, 16, "wdm.h:1696 NormalPagePriority = 16");
+        // The MDL sits between the header shorts and `Flags`; `SystemBuffer` follows `Flags`.
+        assert!(crate::measured::IRP_MDL < crate::measured::IRP_SYSBUF);
+        assert!(crate::measured::IRP_MDL < crate::measured::IRP_USRBUF);
     }
 }
 
