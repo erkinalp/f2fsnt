@@ -71,12 +71,64 @@ pub struct DriverObject {
 /// A `PDRIVER_DISPATCH`.
 pub type IrpHandler = unsafe extern "system" fn(PVOID, PVOID) -> NTSTATUS;
 
+/// An object's attributes, as `ZwOpenKey` wants them.
+///
+/// Layout is the documented one: `Length`, the root directory, the name, the attributes and an optional
+/// security descriptor.  `ObjectAttributes` carries `OBJ_CASE_INSENSITIVE` for a registry path, which is how
+/// every reference driver opens one -- the names are case-insensitive by contract, so a value read without
+/// the flag is a value read by a different rule than the one the registry documents.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectAttributes {
+    /// Byte length of this structure, set by the caller.
+    pub Length: ULONG,
+    /// Unused for a registry path rooted at a fixed key.
+    pub RootDirectory: PVOID,
+    /// The path, as a counted UTF-16 string.
+    pub ObjectName: *mut UnicodeString,
+    /// `OBJ_CASE_INSENSITIVE`.
+    pub Attributes: ULONG,
+    /// Optional owner descriptor; not needed for a read.
+    pub SecurityDescriptor: PVOID,
+}
+
+/// A `KEY_VALUE_PARTIAL_INFORMATION`'s header, followed by the value's bytes.
+///
+/// The value is in the buffer after this header, which is why the class is *partial*: the driver reads only
+/// what it asked for rather than the full key.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct KeyValuePartialInformation {
+    /// The value's title index, which this driver does not use.
+    pub TitleIndex: ULONG,
+    /// `REG_DWORD` is 4, and that is the only type accepted.
+    pub Type: ULONG,
+    /// Byte length of the value in `Data`.
+    pub DataLength: ULONG,
+    /// The first byte of the value; the field is declared as one byte so the struct can be an
+    /// over-aligned backend for a larger buffer.
+    pub Data: [u8; 4],
+}
+
 unsafe extern "system" {
     /// Registers the driver with the I/O manager so it is offered volumes.
     /// Asks the I/O manager to deliver `IRP_MJ_SHUTDOWN` to this device.  Without the registration
     /// the handler exists but never runs, which is worse than not having one: the volume would look
     /// clean-down capable and silently never be marked clean.
     pub fn IoRegisterShutdownNotification(DeviceObject: PVOID) -> PVOID;
+    /// Opens a registry key.  `DesiredAccess` is `KEY_READ`.
+    pub fn ZwOpenKey(KeyHandle: *mut PVOID, DesiredAccess: ULONG, ObjectAttributes: *mut ObjectAttributes) -> NTSTATUS;
+    /// Reads one value from a key, partially: the type, the length and the bytes.
+    pub fn ZwQueryValueKey(
+        KeyHandle: PVOID,
+        ValueName: *const UnicodeString,
+        ValueInformationClass: ULONG,
+        ValueInformation: PVOID,
+        Length: ULONG,
+        ResultLength: *mut ULONG,
+    ) -> NTSTATUS;
+    /// Closes a handle opened by `ZwOpenKey`.
+    pub fn ZwClose(Handle: PVOID) -> NTSTATUS;
     pub fn IoRegisterFileSystem(DeviceObject: PVOID);
     /// Allocates from a pool.
     pub fn ExAllocatePoolWithTag(PoolType: POOL_TYPE, NumberOfBytes: usize, Tag: ULONG) -> PVOID;

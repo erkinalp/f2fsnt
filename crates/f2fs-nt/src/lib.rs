@@ -67,7 +67,8 @@ pub mod fsctl;
 pub mod gate;
 pub mod info;
 pub mod irp;
-pub mod path;
+pub mod parameters;
+mod path;
 pub mod perform;
 /// The measured NT structures, **one module per ABI** -- and a build failure for anything else.
 ///

@@ -65,6 +65,15 @@ ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
 ; A volume is claimed by probing, not by boot-sector signature: F2FS puts its
 ; magic at byte 1024, so fs_rec.sys cannot classify it.
 HKR,,FriendlyName,,%ServiceName%
+; **How writes become durable.**  0 is write-through: every write reaches a checkpoint before
+; `IRP_MJ_WRITE` returns, which is what this driver has always done.  1 selects write-back: plain data
+; writes stay in the log until a flush, the last handle closes, or shutdown -- metadata always commits,
+; because F2FS writes dentries in place and a crash between that and a commit is not recoverable here.
+;
+; The value is written explicitly so that an install states which mode it wants rather than relying on
+; the driver's default: a missing value and a value of 0 mean the same thing, and writing 0 is the only
+; way to say so on purpose.  README has the measured numbers behind the choice.
+HKR,"Parameters",WriteBack,0x00010001,0
 
 [Strings]
 ProviderName = "f2fsnt"

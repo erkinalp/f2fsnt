@@ -1692,7 +1692,7 @@ unsafe extern "system" fn mount_body(
                     read_only,
                     // Write-through unless something asks otherwise: a volume's mode is its own property, and
                     // nothing outside this driver can request write-back yet.
-                    write_mode: crate::context::WriteMode::default(),
+                    write_mode: crate::parameters::write_mode(),
                 },
                 writer: None,
             },

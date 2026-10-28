@@ -816,7 +816,6 @@ pub fn write(
     offset: u64,
     buffer: &[u8],
 ) -> core::result::Result<usize, i32> {
-    let volume = &state.volume;
     // Serialised against every other request on this volume, like the read path.
     let _held = crate::gate::enter();
     // A read-only mount answers like a write-protected volume rather than pretending to write.
