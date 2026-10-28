@@ -173,6 +173,33 @@ impl IrpBlockDevice {
     }
 }
 
+/// How many block operations have been sampled: enough to cover the first writes of a copy and the reads that
+/// follow them, few enough to leave the serial log readable.
+static SAMPLES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this block operation is one of the first few worth logging.
+fn claims_sample() -> bool {
+    SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24
+}
+
+/// Logs a block operation's address and its first two bytes.
+///
+/// This is the instrument the whole search has been missing: the core's writes and reads are both correct on every
+/// device the tests provide, so the question is whether the address the writer asks for is the address the device
+/// serves.  A write/read pair logged with the same block number and the same leading bytes means the device layer
+/// is faithful; different addresses for the same content mean the mapping is not.
+fn sample(kind: &str, block: u64, buf: &[u8]) {
+    let a = buf.first().copied().unwrap_or(0);
+    let b = buf.get(1).copied().unwrap_or(0);
+    let mut line = crate::allocator::PanicBuffer::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut line,
+        format_args!("f2fs.sys: block {} n={} first={:02x}{:02x}\n", kind, block, a, b),
+    );
+    // SAFETY: NUL-terminated by `as_c_str`.
+    unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
+}
+
 impl BlockDevice for IrpBlockDevice {
     fn block_count(&self) -> u64 {
         self.blocks
@@ -185,7 +212,11 @@ impl BlockDevice for IrpBlockDevice {
             )));
         }
         let offset = self.offset_of(block)?;
-        self.issue(ffi::IRP_MJ_READ, buf.as_mut_ptr().cast::<c_void>(), buf.len(), Some(offset))
+        let result = self.issue(ffi::IRP_MJ_READ, buf.as_mut_ptr().cast::<c_void>(), buf.len(), Some(offset));
+        if claims_sample() && result.is_ok() {
+            sample("read", block, buf);
+        }
+        result
     }
 
     fn write_block(&self, block: u64, buf: &[u8]) -> core::result::Result<(), IoError> {
@@ -200,6 +231,9 @@ impl BlockDevice for IrpBlockDevice {
             )));
         }
         let offset = self.offset_of(block)?;
+        if claims_sample() {
+            sample("write", block, buf);
+        }
         self.issue(ffi::IRP_MJ_WRITE, buf.as_ptr().cast_mut().cast::<c_void>(), buf.len(), Some(offset))
     }
 
