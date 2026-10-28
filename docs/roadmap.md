@@ -328,6 +328,25 @@ the offset tool's report with the MDL field on both targets, then read it rather
 Until then this stays a hypothesis with a mechanism, which is worth more than the previous "the device path" --
 it is testable, it explains the symptom exactly, and it is the only candidate left that does.
 
+### The MDL fix landed, the loss did not go away, and the probe's own check had a bug
+
+`run-20261028T143936Z`, write-back, the fixed driver: **the driver loads again** (1091 `f2fs.sys:` lines, where the
+broken build produced none), the mode line reads `write-back (parameter=1)`, and both shutdowns are clean.  So the
+`MmMapLockedPages` change fixed the load regression the Safe variant caused.
+
+And the data is still lost: `verify-d-after1-1` and the rest still report **25 of 26 entries did not match**, with
+the same shape as before.  The MDL hole was real and is now closed; it was not the cause of this.
+
+The probe's content check, meanwhile, reported **26 of 26 failures at `stage=hash-src`** -- its own bug, not the
+filesystem's: reading past the end of a file on the CDFS returns FALSE with `ERROR_HANDLE_EOF` (38) rather than a
+successful zero-byte read, so the checksum declared every source unhashable and turned every file into a failure.
+Fixed with `GetLastError() == ERROR_HANDLE_EOF` treated as end of file.
+
+Which leaves the loss standing with one fewer explanation and one more instrument.  What the round *did* establish
+is negative and useful: **the request buffer is not the cause**.  `write_one_block` writes data blocks immediately,
+the MDL is now mapped correctly, and the bytes still do not reach the checkpoint -- so the defect is on the volume
+side: something between "the session applied this write" and "the checkpoint published it".
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`

@@ -607,6 +607,12 @@ static int crc32_of_handle(HANDLE h, char *buf, DWORD size, unsigned *out)
     }
     for (;;) {
         if (!ReadFile(h, buf, size, &got, NULL)) {
+            /* **End of file is not an error on CDFS.**  Measured: reading past the end of a file on the
+             * CD-ROM returns FALSE with ERROR_HANDLE_EOF (38), not a successful zero-byte read, so a
+             * checksum that treats any failure as failure reports every source file as unhashable. */
+            if (GetLastError() == ERROR_HANDLE_EOF) {
+                break;
+            }
             return 0;
         }
         if (got == 0) {
