@@ -2915,4 +2915,36 @@ mod tests {
             assert_eq!(&buf[..n], &payload[..], "file {index}: content");
         }
     }
+
+    /// A file written, published by a *metadata* commit, then written again -- the shape where one writer
+    /// crosses a commit boundary in the middle of a file's life.
+    #[test]
+    fn a_file_written_across_a_commit_boundary_survives() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        let first: alloc::vec::Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        write(&mut state, ino, 0, &first, false).expect("first write");
+
+        // A metadata operation in between: this commits the shared writer, publishing the first write.
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).expect("a decision");
+        create(&mut state, "/between.txt", action, step, 0).expect("create between");
+
+        let second: alloc::vec::Vec<u8> = (0..8192u32).map(|i| (i % 97) as u8).collect();
+        write(&mut state, ino, 8192, &second, false).expect("second write");
+        cleanup(&mut state).expect("cleanup commits");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        let inode = fresh.inode(ino).expect("inode");
+        let mut buf = alloc::vec![0u8; 16_384];
+        let n = fresh.read(&inode, 0, &mut buf).expect("read");
+        let mut expect = first.clone();
+        expect.extend_from_slice(&second);
+        let first_diff = buf[..n].iter().zip(expect.iter()).position(|(a, b)| a != b);
+        assert_eq!(
+            (inode.size(), n, first_diff),
+            (16_384, 16_384, None),
+            "size / bytes read / first differing byte"
+        );
+    }
 }

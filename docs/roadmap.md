@@ -214,6 +214,18 @@ The next experiment is therefore on the guest, not here: a write-back run with a
 interleaving cannot be the explanation), checking whether its payload survives; and a counter of
 `write_block` calls against blocks the inode names.
 
+**A false reproduction, caught before it became a story.**  A fifth host test -- a file written, published by a
+metadata commit in the middle of its life, then written again -- failed on the first run and looked like the
+reproduction.  It was not: the assertion compared the whole 16 KiB buffer against the first *half*
+(`&buf[..n]` against `&first[..]`, 16 KiB against 8 KiB), so it failed on a length mismatch, and the diff it
+printed was 16 KiB of noise.  Written correctly -- size, bytes read, and the index of the first differing byte
+-- it passes: `(16384, 16384, None)`.
+
+That is worth recording because a test that fails for its own reason is worse than no test: it would have sent
+the next round hunting a defect in the wrong layer with a reproduction that was never real.  The guest loss
+remains real and unexplained, and the standing hypothesis (device path, 64 KiB chunks or unbuffered I/O) is
+still what the guest run has to decide -- with one fewer host shape to try.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
