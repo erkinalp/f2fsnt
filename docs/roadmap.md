@@ -388,6 +388,33 @@ view, while content failures put it in the write path itself.
 The host-side digests remain the authority in the meantime, and they have not moved: **25 of 26 entries mismatch**
 under write-back, and the write-through control on the same dataset passes.
 
+### The answer: the write path, not publication
+
+`run-20261028T145218Z`, write-back, the validated probe, in-phase -- before any commit or shutdown matters:
+
+    write mode=write-back (parameter=1)
+    SUMMARY phase=in files=26 ok=1 failed=25 ... bytes=0
+    FILE ok   rel=boundary/size-0.bin src=exact bytes=0
+    FILE FAIL rel=boundary/size-1.bin stage=content written=1        (and 24 more)
+
+The discriminator says **the write path**.  A file written and then read back **through the driver, in the same
+session, before anything is committed**, does not return its own bytes -- and the only file that passes is the one
+with no bytes to lose.  Publication is out: whatever a checkpoint does later, the round trip is already broken
+in-phase.
+
+That also retires an assumption carried since the `view()` discovery -- that the live view is right and only the
+checkpoint is stale.  It was never measured, and it is false.
+
+What is left is one sentence wide: **the bytes handed to `Writer::write_at`, or the block it stores them in, are
+not the bytes that come back.**  Two candidates, distinguishable:
+
+1. the buffer's contents at the moment `write_at` copies them -- an MDL or buffer problem persisting despite the
+   mapping;
+2. `write_at`'s storage path under a long-lived session -- the data-block write, or the inode update naming it.
+
+The next experiment separates them with the counter that has been waiting: count `write_block` calls and compare
+their number and payloads against what the read returns.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
