@@ -191,8 +191,19 @@ it is a claim.
   works because the IRP arrives in the calling thread's context; a bad pointer bugchecks.  `ProbeForRead`
   alone would not help -- it raises, and an unhandled raise is the same bugcheck -- so the fix is a
   `__try`/`__except` frame, which is a shim and a decision rather than a line.
-* **The console never returns to the prompt after a write probe.**  Measured on two images; read-only runs
-  do return, and `VMPROBE4.EXE` is still running at shutdown.  No mechanism established.
+* **`GetFileAttributes` page-faults the kernel -- as last measured, on `18564fc`.**  A two-line probe
+  (`GetFileAttributesA("D:\\hello.txt")`) took ReactOS into KDB with a page fault inside `IopParseDevice`'s
+  `RtlCopyMemory(OpenPacket->BasicInformation, FileBasicInfo, ReturnLength)` on the `QueryOnly` open path
+  (`reactos file.c:1274`), reproduced from a clean boot and *before* the directory assertion, so it was not
+  taint.  **The mechanism is not established**, and the measurement predates every fix of 2026-10-28 --
+  including the completion one, and a request that is never completed is exactly the kind of thing that
+  leaves an open packet half-built.  Every round since has *avoided* this call on the strength of the old
+  warning, which means **it has never been re-tested on the current driver and may already be gone**.  The
+  next round should call it rather than route around it.
+
+  The bullet that used to be here said the console never returns after a write probe; that was the
+  completion defect, and it is fixed and confirmed -- the probe exits and is absent from a shutdown list
+  that names fifteen other processes.
 * **Roll-forward recovery** is not implemented: an in-place dentry whose node id the surviving checkpoint no
   longer maps is not reconciled.  **A third level of indirect nodes** is refused with a clear error rather
   than approximated, which puts the ceiling at 4 GiB.
