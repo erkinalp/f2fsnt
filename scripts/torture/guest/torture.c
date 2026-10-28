@@ -635,6 +635,11 @@ static int copy_one(const wchar_t *src_root, const wchar_t *dst_root, const char
     DWORD err = 0;
     DWORD started = GetTickCount();
     unsigned long long written_total = 0;
+    /* The source's checksum, taken **as the bytes are read** rather than by rewinding afterwards.  A second read
+     * of the CD needs `SetFilePointerEx` to work on a CDFS handle, and when it does not the checksum silently
+     * returns 0 -- which is how the previous version reported every file as unhashable with `win32=0`.  Taking it
+     * in the copy costs nothing and cannot fail for a reason of its own. */
+    unsigned src_crc = 0xFFFFFFFFu;
     size_t staged = 0;
     int failed = 0;
     const char *stage = "ok";
@@ -705,6 +710,7 @@ static int copy_one(const wchar_t *src_root, const wchar_t *dst_root, const char
         if (got == 0) {
             break;
         }
+        src_crc = crc32_update(src_crc, (const unsigned char *)buffer + staged, got);
         staged += got;
     }
 
@@ -770,16 +776,13 @@ static int copy_one(const wchar_t *src_root, const wchar_t *dst_root, const char
             err = GetLastError();
             failed = 1;
             stage = "reopen-read";
-        } else if (!crc32_of_handle(src, buffer, wbuf, &src_crc)) {
-            failed = 1;
-            stage = "hash-src";
         } else if (!crc32_of_handle(back, buffer, wbuf, &dst_crc)) {
             failed = 1;
             stage = "hash-dst";
-        } else if (src_crc != dst_crc) {
+        } else if (~src_crc != dst_crc) {
             failed = 1;
             stage = "content";
-            note("FILE CONTENT rel=%s src_crc=%08x dst_crc=%08x bytes=%llu", rel, src_crc, dst_crc,
+            note("FILE CONTENT rel=%s src_crc=%08x dst_crc=%08x bytes=%llu", rel, ~src_crc, dst_crc,
                  written_total);
         }
         if (back != INVALID_HANDLE_VALUE) {
