@@ -503,7 +503,7 @@ pub fn link(
 /// `STATUS_INVALID_SECURITY_DESCR` for a descriptor that cannot be applied, and the mapped status for a
 /// volume that cannot be written.
 pub fn set_security(
-    volume: &VolumeContext,
+    state: &mut crate::context::DeviceState,
     ino: u32,
     information: u32,
     descriptor: &[u8],
@@ -511,8 +511,11 @@ pub fn set_security(
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
     // A read-only mount answers like a write-protected volume rather than pretending to write.
-    require_writable(volume)?;
-
+    require_writable(&state.volume)?;
+    // Publish whatever write-back has left uncommitted before taking private writers below: two live
+    // writers would each checkpoint a state that omits the other's entries.
+    commit_pending(state)?;
+    let volume = &state.volume;
     let parsed = crate::security::parse(descriptor).map_err(|_| status::STATUS_INVALID_SECURITY_DESCR)?;
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
@@ -1035,7 +1038,7 @@ fn trace(_label: &str) {}
 /// `STATUS_DIRECTORY_NOT_EMPTY` when a replace targets a non-empty directory, and the mapped status
 /// of whatever the volume reports.
 pub fn create(
-    volume: &VolumeContext,
+    state: &mut crate::context::DeviceState,
     path: &str,
     action: u32,
     step: Step,
@@ -1045,12 +1048,10 @@ pub fn create(
     let _held = crate::gate::enter();
     // Opening an existing file is a read; anything that would create or replace is a write.
     if step != Step::Open {
-        require_writable(volume)?;
+        require_writable(&state.volume)?;
     }
 
-    let Some(mount) = volume.mount.as_ref() else {
-        return Err(status::STATUS_NOT_IMPLEMENTED);
-    };
+    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
     // **The volume root is not created -- it exists.**  `split` has no parent and leaf for `/` and
     // refuses, but opening the root is the most ordinary request there is: `dir D:\` starts with it,
     // and every later request on the handle depends on that create having succeeded.
@@ -1075,7 +1076,6 @@ pub fn create(
         return Err(status::STATUS_NAME_TOO_LONG);
     }
     let directory_requested = (options & create::FILE_DIRECTORY_FILE) != 0;
-    let device = mount.device();
 
     // The parent, which must be a directory and must exist.
     let parent = {
@@ -1100,7 +1100,7 @@ pub fn create(
         return Ok(Outcome { ino, action });
     }
 
-    let mut writer = open_writer(device).map_err(map_error)?;
+    with_writer(state, |writer| {
     let ino = match step {
         // True because `Step::Open` returned above -- but a kernel driver returns an error rather than
         // panicking on an invariant it would like to hold.  `unreachable!` here was a bugcheck waiting
@@ -1114,9 +1114,11 @@ pub fn create(
             }
         }
         Step::Replace => {
+            // Through the session's own view: a replace of something created earlier in this session must
+            // find it, and a fresh mount would answer from the last checkpoint.
             let existing = {
-                let fs = mount.open()?;
-                fs.lookup_path(path).map_err(map_error)?.ino
+                let view = writer.view().map_err(map_error)?;
+                view.lookup_path(path).map_err(map_error)?.ino
             };
             if directory_requested {
                 // **Unreachable through `create::decide`, and that is the point.**  The I/O
@@ -1133,8 +1135,8 @@ pub fn create(
         }
     }
     .map_err(map_error)?;
-    writer.commit().map_err(map_error)?;
     Ok(Outcome { ino, action })
+    })
 }
 
 /// The volume facts a mount reads once, from the superblock, the checkpoint and the SIT.
@@ -1326,6 +1328,20 @@ fn open_writer<'d>(device: &'d dyn BlockDevice) -> f2fs_core::Result<Writer<'d>>
 ///   shutdown commit it.  Safe only once *every* mutating path shares it, because two live writers each
 ///   publish a checkpoint that omits the other's log entries -- the corruption recorded in
 ///   `docs/vm-evidence.md`, where the committing writer succeeded while dropping the other's inodes.
+/// Commits and drops the shared writer, so a path that needs its own cannot leave two live at once.
+///
+/// `set_security` is the case: it writes **two** xattrs (the POSIX ACL and the descriptor) and the core
+/// refuses a second attribute in one session when the inode keeps its xattrs in a node block, because the
+/// node's new address is buffered until commit.  Under write-back that refusal would be hit, so this path
+/// publishes the dirty interval first and then works exactly as it always has.  The cost is that ACL writes
+/// do not benefit from write-back -- rare, and correctness is not negotiable for the alternative.
+fn commit_pending(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
+    if let Some(mut writer) = state.writer.take() {
+        writer.commit().map_err(map_error)?;
+    }
+    Ok(())
+}
+
 fn with_writer<T>(
     state: &mut crate::context::DeviceState,
     body: impl FnOnce(&mut Writer<'static>) -> core::result::Result<T, i32>,
@@ -1602,7 +1618,7 @@ mod tests {
         // Change every part, the way an NT caller with a DACL and owner change would.
         let (bytes, _) = crate::security::Descriptor::from_mode(0o640, 4242, 4343, true).encode();
         set_security(
-            &state,
+            &mut state,
             3,
             DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
             &bytes,
@@ -1629,7 +1645,7 @@ mod tests {
         let mut state = state();
         let (bytes, _) = crate::security::Descriptor::from_mode(0o640, 7, 8, false).encode();
         let full = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
-        set_security(&state, 3, full, &bytes).expect("applies");
+        set_security(&mut state, 3, full, &bytes).expect("applies");
         let mut after = [0u8; 512];
         let n = query_security(&state, 3, &mut after).expect("read back");
         assert_eq!(
@@ -1665,7 +1681,7 @@ mod tests {
         let mut state = state();
         // The caller's descriptor names uid 7 and gid 8; the inode's owner is whatever format gave the root.
         let (bytes, _) = crate::security::Descriptor::from_mode(0o600, 7, 8, false).encode();
-        set_security(&state, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
+        set_security(&mut state, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
 
         let mount = state.volume.mount.as_ref().expect("still mounted");
         let fs = mount.open().expect("fresh view");
@@ -1744,7 +1760,7 @@ mod tests {
         let mut state = state();
         let (bytes, _) = crate::security::Descriptor::from_mode(0o600, 7, 8, false).encode();
         // DACL only: the owner and group must keep the values `format` gave them.
-        set_security(&state, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
+        set_security(&mut state, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
         let mut after = [0u8; 512];
         let n = query_security(&state, 3, &mut after).expect("read back");
         let back = crate::security::parse(&after[..n]).expect("it parses");
@@ -1958,7 +1974,7 @@ mod tests {
         let (action, step) =
             create::decide(FILE_OPEN_IF, 0, resolve(&state, "/later.txt").expect("resolve").0)
                 .expect("a decision");
-        create(&state, "/later.txt", action, step, 0).expect("create");
+        create(&mut state, "/later.txt", action, step, 0).expect("create");
 
         write(&mut state, ino, 1, b"B").expect("second write");
 
@@ -2027,7 +2043,7 @@ mod tests {
         let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&state, "/new.txt").unwrap().0)
             .expect("a decision");
         assert_eq!(action, create::FILE_CREATED);
-        let outcome = create(&state, "/new.txt", action, step, 0).expect("create");
+        let outcome = create(&mut state, "/new.txt", action, step, 0).expect("create");
         assert_eq!(outcome.action, create::FILE_CREATED);
         assert_eq!(
             resolve(&state, "/new.txt").expect("resolve").0,
@@ -2038,14 +2054,14 @@ mod tests {
         // A directory.
         let (action, step) = create::decide(FILE_OPEN_IF, FILE_DIRECTORY_FILE, resolve(&state, "/sub").unwrap().0)
             .expect("a decision");
-        create(&state, "/sub", action, step, FILE_DIRECTORY_FILE).expect("mkdir");
+        create(&mut state, "/sub", action, step, FILE_DIRECTORY_FILE).expect("mkdir");
         assert_eq!(resolve(&state, "/sub").unwrap().0, Presence::Directory);
 
         // `FILE_OPEN_IF` with something there: open, and nothing is written.
         let (action, step) = create::decide(FILE_OPEN_IF, 0, resolve(&state, "/new.txt").unwrap().0)
             .expect("a decision");
         assert_eq!(action, create::FILE_OPENED);
-        let opened = create(&state, "/new.txt", action, step, 0).expect("open");
+        let opened = create(&mut state, "/new.txt", action, step, 0).expect("open");
         assert_ne!(opened.ino, 0, "and it names the file that was there");
     }
 
@@ -2057,12 +2073,12 @@ mod tests {
         // A file with content, then an overwrite.
         {
             let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-            create(&state, "/data.bin", action, step, 0).expect("create");
+            create(&mut state, "/data.bin", action, step, 0).expect("create");
         }
         let (action, step) =
             create::decide(FILE_OVERWRITE_IF, 0, Presence::File).expect("a decision");
         assert_eq!(action, create::FILE_OVERWRITTEN);
-        create(&state, "/data.bin", action, step, 0).expect("overwrite a file");
+        create(&mut state, "/data.bin", action, step, 0).expect("overwrite a file");
 
         // **A directory cannot be replaced at all**, and the validation rule is what says so:
         // `FILE_DIRECTORY_FILE` is legal only with CREATE, OPEN or OPEN_IF, so no replace
@@ -2079,7 +2095,7 @@ mod tests {
         // refusal rather than an attempt, because there is no legal request that produces it.
         assert_eq!(
             create(
-                &state,
+                &mut state,
                 "/dir",
                 create::FILE_OVERWRITTEN,
                 Step::Replace,
@@ -2096,31 +2112,31 @@ mod tests {
         let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
         assert_eq!(
-            create(&state, "/nowhere/file", action, step, 0),
+            create(&mut state, "/nowhere/file", action, step, 0),
             Err(status::STATUS_OBJECT_PATH_NOT_FOUND)
         );
         // `/new.txt` is created first, so a create *under* it has a parent that is not a directory.
-        create(&state, "/new.txt", action, step, 0).expect("create");
+        create(&mut state, "/new.txt", action, step, 0).expect("create");
         assert_eq!(
-            create(&state, "/new.txt/child", action, step, 0),
+            create(&mut state, "/new.txt/child", action, step, 0),
             Err(status::STATUS_NOT_A_DIRECTORY)
         );
         // **The root is opened, not created.**  A create that insists on making it is told it is
         // already there, and a plain open hands back the root -- which is the request `dir D:\`
         // starts with, and the one every later request on the handle depends on.
         assert_eq!(
-            create(&state, "/", action, step, 0),
+            create(&mut state, "/", action, step, 0),
             Err(status::STATUS_OBJECT_NAME_COLLISION)
         );
         // `FILE_OPEN_IF` on something that exists opens it, which is the case `dir` sends.
         let (open_action, open_step) =
             create::decide(FILE_OPEN_IF, 0, Presence::Directory).unwrap();
-        let root = create(&state, "/", open_action, open_step, 0).expect("the root opens");
+        let root = create(&mut state, "/", open_action, open_step, 0).expect("the root opens");
         let (_, resolved) = super::resolve(&state, "/").expect("resolve the root");
         assert_eq!(root.ino, resolved, "the same inode the path resolves to");
         let long = alloc::format!("/{}", "x".repeat(300));
         assert_eq!(
-            create(&state, &long, action, step, 0),
+            create(&mut state, &long, action, step, 0),
             Err(status::STATUS_NAME_TOO_LONG)
         );
     }
@@ -2131,7 +2147,7 @@ mod tests {
         let mut bare = crate::context::DeviceState::default();
         assert_eq!(resolve(&bare, "/"), Err(status::STATUS_NOT_IMPLEMENTED));
         assert_eq!(
-            create(&bare, "/x", create::FILE_CREATED, Step::Create, 0),
+            create(&mut bare, "/x", create::FILE_CREATED, Step::Create, 0),
             Err(status::STATUS_NOT_IMPLEMENTED)
         );
     }
@@ -2165,10 +2181,13 @@ mod tests {
     #[test]
     fn a_files_facts_come_from_its_inode() {
         let mut state = state();
-        let mount = state.volume.mount.as_ref().expect("mounted");
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&state, "/facts.bin", action, step, 0).expect("create");
-        let facts = file_facts(mount, outcome.ino).expect("facts");
+        let outcome = create(&mut state, "/facts.bin", action, step, 0).expect("create");
+        // The mount borrow is taken after the create, which needs the state mutably.
+        let facts = {
+            let mount = state.volume.mount.as_ref().expect("mounted");
+            file_facts(mount, outcome.ino).expect("facts")
+        };
         assert_eq!(facts.index, u64::from(outcome.ino), "the file id is the inode number");
         assert_eq!(facts.standard.end_of_file, 0, "a new file is empty");
         assert_eq!(facts.standard.number_of_links, 1);
@@ -2304,7 +2323,7 @@ mod tests {
     fn writing_a_file_round_trips_and_extends() {
         let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&state, "/w.bin", action, step, 0).expect("create");
+        let outcome = create(&mut state, "/w.bin", action, step, 0).expect("create");
 
         // A write into the empty file.
         assert_eq!(write(&mut state, outcome.ino, 0, b"hello").expect("write"), 5);
@@ -2350,7 +2369,7 @@ mod tests {
     fn setting_the_end_of_file_shrinks_and_extends() {
         let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&state, "/eof.bin", action, step, 0).expect("create");
+        let outcome = create(&mut state, "/eof.bin", action, step, 0).expect("create");
         write(&mut state, outcome.ino, 0, b"hello world").expect("write 11 bytes");
 
         // Shrink to five: the core's truncate is exactly this.
@@ -2380,7 +2399,7 @@ mod tests {
     fn removing_a_name_takes_it_out_of_the_directory() {
         let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
-        let outcome = create(&state, "/gone.bin", action, step, 0).expect("create");
+        let outcome = create(&mut state, "/gone.bin", action, step, 0).expect("create");
         assert_eq!(resolve(&state, "/gone.bin").expect("resolve").0, Presence::File);
 
         remove(&mut state, 3, b"gone.bin").expect("remove");
@@ -2528,7 +2547,7 @@ mod tests {
             let (action, step) =
                 crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, &format!("/{name}")).expect("resolve").0)
                     .expect("a decision");
-            create(&state, &format!("/{name}"), action, step, 0).expect("create");
+            create(&mut state, &format!("/{name}"), action, step, 0).expect("create");
         }
 
         // The filtered list, one record at a time: exactly the two `.log` names, no duplicates, and the
@@ -2604,7 +2623,7 @@ mod tests {
         let (action, step) =
             crate::create::decide(FILE_OPEN_IF, crate::create::FILE_DIRECTORY_FILE, resolve(&state, "/sub").expect("resolve").0)
                 .expect("a decision");
-        create(&state, "/sub", action, step, crate::create::FILE_DIRECTORY_FILE).expect("mkdir");
+        create(&mut state, "/sub", action, step, crate::create::FILE_DIRECTORY_FILE).expect("mkdir");
         let sub_ino = resolve(&state, "/sub").expect("resolve").1;
         let sub = read_directory(&state, sub_ino, 0, None, &mut buffer, false).expect("a new directory");
         assert_eq!(
@@ -2627,7 +2646,7 @@ mod tests {
         for name in ["/one.txt", "/two.txt"] {
             let (action, step) = crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, name).expect("resolve").0)
                 .expect("a decision");
-            create(&state, name, action, step, 0).expect("create");
+            create(&mut state, name, action, step, 0).expect("create");
         }
         let before = resolve(&state, "/one.txt").expect("resolve").1;
 
@@ -2659,7 +2678,7 @@ mod tests {
         let mut state = state();
         let (action, step) = crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, "/a.txt").expect("resolve").0)
             .expect("a decision");
-        create(&state, "/a.txt", action, step, 0).expect("create");
+        create(&mut state, "/a.txt", action, step, 0).expect("create");
         let ino = resolve(&state, "/a.txt").expect("resolve").1;
 
         link(&mut state, ino, "/b.txt").expect("link");

@@ -220,7 +220,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Ok(text) = core::str::from_utf8(&path) else {
         return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
     };
-    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+    let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     // The name's state, the decision, and the act -- each a tested layer, in that order.
@@ -231,7 +231,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // SAFETY: NUL-terminated by `as_c_str`.
         unsafe { ffi::DbgPrint(line.as_c_str()) };
     }
-    let (presence, _existing) = match crate::perform::resolve(volume, text) {
+    let (presence, _existing) = match crate::perform::resolve(&state.volume, text) {
         Ok(state) => state,
         Err(status) => return unsafe { fail(irp, status) },
     };
@@ -256,13 +256,13 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // SAFETY: NUL-terminated by `as_c_str`.
         unsafe { ffi::DbgPrint(line.as_c_str()) };
     }
-    let outcome = match crate::perform::create(volume, text, action, step, options) {
+    let outcome = match crate::perform::create(state, text, action, step, options) {
         Ok(outcome) => outcome,
         Err(status) => return unsafe { fail(irp, status) },
     };
     // The handle's state, which every later request on this handle reads.  Without it a query on
     // this handle would be refused, which is exactly what filling it is for.
-    let Some(mount) = volume.mount.as_ref() else {
+    let Some(mount) = state.volume.mount.as_ref() else {
         return unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) };
     };
     let facts = match crate::perform::file_facts(mount, outcome.ino) {
@@ -274,7 +274,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // rather than the inode -- and create is the only request that knows it.
     let (parent_ino, name) = match crate::perform::split(text) {
         Some((parent_path, name)) => {
-            let parent = match crate::perform::resolve(volume, parent_path) {
+            let parent = match crate::perform::resolve(&state.volume, parent_path) {
                 Ok((_, ino)) => ino,
                 Err(status) => return unsafe { fail(irp, status) },
             };
@@ -1024,7 +1024,10 @@ unsafe extern "system" fn set_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTATU
     let Some(descriptor) = (unsafe { descriptor_bytes(raw) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_SECURITY_DESCR) };
     };
-    match crate::perform::set_security(volume, context.ino, information, descriptor) {
+    let Some(state) = (unsafe { device_state_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    match crate::perform::set_security(state, context.ino, information, descriptor) {
         Ok(()) => {
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
