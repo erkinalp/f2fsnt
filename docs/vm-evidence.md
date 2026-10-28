@@ -5762,3 +5762,20 @@ Two failures on the way, both mine and both instructive:
   bytes were never the problem -- the boot reader's host build compares them byte-for-byte against `f2fsnt cat`
   on the same volume -- so this is the loader's relocation racing under emulation, and the script now requires
   `/dev/kvm` and says why (exit 77, not a silent pass).
+
+## 2026-10-29, DOS attributes in the guest, and the READONLY that was only a report
+
+Round `wb-r54/run-20261028T203205Z`: **32 of 33**, `fsck` clean (0 not-ok lines), six verifications pass.
+
+| check | result |
+| --- | --- |
+| `SetFileAttributes(HIDDEN\|ARCHIVE)` then `GetFileAttributes` | ok -- both bits come back |
+| a hidden file still opens by name | ok -- NT's HIDDEN is presentation data, not a permission |
+| `SetFileAttributes(READONLY)` then `WriteFile` | ok -- `ACCESS_DENIED`, after the fix below |
+| `LockFileEx` | still `win32=1` -- `IRP_MJ_LOCK_CONTROL` is unserved (Phase B) |
+
+The first attempt at READONLY **passed the round trip and failed the protection**: the attribute came back from a
+query and a write to the file went through, because nothing checked the mode bit it is stored in.  A mode bit
+nothing enforces is a round trip, not a rule -- and the probe's own wording was the finding ("a READONLY file
+accepted a write").  `write`, `set_end_of_file` and `remove` now answer `ACCESS_DENIED` for a read-only file, and
+reading stays allowed, because READONLY is not a lock.
