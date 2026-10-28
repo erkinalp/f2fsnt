@@ -126,8 +126,21 @@ Every mutating path now either shares the writer (`write`, `rename`, `link`, `se
 the invariant whose violation `docs/vm-evidence.md` records.  `flush`, the last handle closing and shutdown
 all commit the shared writer.
 
-`WriteMode::WriteBack` is still **not selectable**: no production path sets it.  That is now a wiring
-decision rather than a correctness one, and the crash window below is what has to be decided with it.
+`WriteMode::WriteBack` is still **not selectable**: no production path sets it, and the driver reads no
+registry values at all (`grep ZwOpenKey` finds nothing), so the wiring has to be built rather than found.
+Three ways, in the order they seem right:
+
+1. **A `Parameters` value** (`	Registry\Machine\System\CurrentControlSet\Services2fs\Parameters`
+   `WriteBack` = DWORD).  The conventional NT answer: `ZwOpenKey` + `ZwQueryValueKey` imports, an
+   `AddReg` entry in `f2fs.inf` defaulting to 0, and the read at mount.  Roughly a page of code, and it
+   keeps the current default untouched.
+2. **An FSCTL**, which needs a client that knows about it -- not how a user would turn this on.
+3. **Flipping the default** to `WriteBack`, which the durability split above makes defensible (metadata
+   always durable, data lossy only between flush points, which is what NTFS does).  That is a behaviour
+   change and should follow a measured round, not lead one.
+
+The crash window is therefore decided and implemented: `Durability::Now` for every dentry change,
+`Deferred` for plain data writes.
 
 Two facts that make this a real refactor rather than a rename:
 
