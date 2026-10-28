@@ -5605,7 +5605,19 @@ can hold a boot partition in which the loader finds the kernel and boot drivers 
 because the system root's contents are images the OS loads.  A volume without execution is a data volume, and a
 volume holding `\Windows` needs sections.
 
-One corner is not established and is not asserted: whether a boot-driver image is ever demand-paged *from the
-file* after the loader hands it over.  If it is, `f2fs.sys`'s own image would need sections on the very volume it
-is implementing (the classic bootstrapping circle), and NT's boot path would have to keep those images resident.
-That is a question for a boot measurement, not an inference from the code read here.
+**The bootstrapping circle does not exist, and that is read from the code, not assumed.**  In ReactOS the kernel
+initialises a boot driver from the image the *loader* already mapped: `IopInitializeBuiltinDriver` takes an
+`LDR_DATA_TABLE_ENTRY`, finds it by name in `PsLoadedModuleList`, and calls `IopInitializeDriverModule` on it
+(`ntoskrnl/io/iomgr/driver.c:1334-1440`) -- its own comment is "Initialize a driver that is already loaded in
+memory".  No `MmLoadSystemImage`, no file open, no section, so `f2fs.sys` is never read back from the volume it is
+implementing.
+
+The file-taking path is the *later* one: `IopLoadDriver` calls `MmLoadSystemImageEx(ImagePath, ...)`
+(`driver.c:3088`), and that function opens the file and creates a section
+(`ntoskrnl/nvs/nt/ntsysldr.c:2211`), with an `STATUS_IMAGE_ALREADY_LOADED` short-circuit when the module is
+already in `PsLoadedModuleList` -- which is why a boot driver that is already resident is not re-opened.
+
+So the line is exact: **reactos can boot its kernel and boot drivers from a section-less volume, because the loader
+maps them; the first image NT loads afterwards from that volume is the one that needs sections.**  For a system
+root that first image is `smss.exe`, so a system root still needs sections.  This is ReactOS's implementation;
+Windows' winload path is a different codebase and is not claimed here.
