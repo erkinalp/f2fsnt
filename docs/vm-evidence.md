@@ -5403,3 +5403,66 @@ and is worse.
 reading the one that could not contain the answer -- then treating the absence of evidence as evidence of absence.
 The two `win32=87`-shaped mysteries of the last ten rounds were a one-line class refusal and a snapshot nobody
 refreshed.
+
+## 2026-10-28, the ordinary-program suite: 30 of 31, and the five breakers it found
+
+The copy-in/copy-out harness only ever *created* files.  An ordinary program also overwrites, appends, truncates,
+renames, deletes and makes temporary files, and none of that was measured -- which is how a driver that zero-filled
+every file on `SetEndOfFile` passed nineteen rounds of "26 of 26".  The probe now performs those operations on the
+volume under test, in a directory it removes again, comparing **content** at every step (a length-only check is
+what let the zeroing through).
+
+Round `wb-r49/run-20261028T184703Z`, write-back, driver at `1f769fd`: **30 ok, 1 failed**, six host verifications
+pass, both shutdowns clean, zero assertions.  What passes:
+
+| operation | result |
+| --- | --- |
+| create + write 8192, read back, `GetFileSizeEx` | ok, size agrees |
+| overwrite 4096 in the middle of an existing file | ok, the other half intact |
+| append by seeking to the end | ok, size 12288 |
+| truncate to 5000 | ok |
+| truncate to zero then write again | ok |
+| rename | ok |
+| delete, and reopening it must fail | ok |
+| append-mode handle (`FILE_APPEND_DATA`, no seek) | ok, two writes |
+| `CREATE_ALWAYS` over an existing file | ok, emptied then written |
+| rename **over an existing target** (the atomic-save idiom) | ok, the target holds the source's bytes |
+| move between directories | ok |
+| `RemoveDirectoryW` on a non-empty directory | ok, refused with `ERROR_DIR_NOT_EMPTY` |
+| `RemoveDirectoryW` on an empty one | ok, and its blocks come back |
+| `CopyFileW` | ok |
+| `FILE_FLAG_DELETE_ON_CLOSE` temporary file | ok, gone after the last handle closed |
+| `SetFileTime`/`GetFileTime` | ok to the second; sub-second truncation pinned |
+| `LockFileEx`/`UnlockFileEx` | **fails win32=1 -- `IRP_MJ_LOCK_CONTROL` is not served** |
+
+The five defects this suite found and that are now fixed, in the order they appeared:
+
+1. **`SetEndOfFile` decided a file's length from a fresh mount**, so a deferred write looked like a zero-length
+   file, the caller's size read as an extension, and the extension zero-filled every file.  (The write-back
+   blocker; fixed before this suite existed, and this suite is what would have found it in 2026-10-27's terms.)
+2. **`GetFileSizeEx` answered the create-time snapshot** on every handle.
+3. **`SetEndOfFile`'s third request was refused**: ReactOS sends the position query, the end-of-file class, then
+   `FileAllocationInformation`, and the driver did not serve the third -- so every `SetEndOfFile` failed with
+   win32=87 after the request that did the work had succeeded.
+4. **A rename's target is a directory the I/O manager opened**, passed as `Parameters.SetFile.FileObject`, with
+   the caller's full path in `FileName`; and the open that produces it is marked `SL_OPEN_TARGET_DIRECTORY`, which
+   `create` ignored.  Measured: the target's file object carried `d.bin`'s inode (a file, so "not a directory"),
+   and a target that did not exist yet failed to open at all.
+5. **`RemoveDirectory` was never wired to `Writer::rmdir`**, which had existed all along, and
+   **`FileBasicInformation` had no arm at all**, so `SetFileTime`, `SetFileAttributes` and therefore `CopyFileW`
+   failed with win32=87.
+
+Two things remain, and neither is a data-correctness defect:
+
+* **Byte-range locks.**  `LockFileEx` fails win32=1 because `IRP_MJ_LOCK_CONTROL` is not served.  An application
+  that locks before writing (databases, some editors) cannot protect its updates.  ReactOS *does* export the whole
+  FsRtl lock package (`FsRtlAllocateFileLock`, `FsRtlInitializeFileLock`, `FsRtlProcessFileLock`,
+  `FsRtlUninitializeFileLock`, `FsRtlFreeFileLock`, `ntoskrnl.spec:202-327`), so the canonical implementation --
+  one `FILE_LOCK` per file object, `FsRtlProcessFileLock` in the handler -- is available; it is a feature, not a
+  repair, which is why it is recorded rather than rushed.
+* **Sub-second timestamps.**  F2FS inodes carry a nanosecond field this writer does not populate, so a time set
+  with 100 ns precision comes back to the second.  The probe pins that truncation instead of hiding it.
+
+Still standing from earlier rounds and unchanged by this work: `fsck.f2fs` reports
+`valid_block_count matching with CP [Fail] [0x75]` on the write-back volume *and* on the write-through control, so
+it is an older accounting defect rather than a mode's.
