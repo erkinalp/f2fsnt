@@ -5583,3 +5583,29 @@ So: sections are not an addition to this driver, they are a change of I/O model 
 measurement and crash analysis.  Until then the driver stays non-cached, and the boundary is stated rather than
 implied: no mapped files, no executables on the volume, everything through `ReadFile`/`WriteFile` -- which the
 30-of-31 suite measures.
+
+### Why a section-less volume cannot be a system root, even though it can boot
+
+The distinction the boot story turns on, and it was worth getting exactly right:
+
+**What works without sections.**  FreeLoader reads the kernel, the HAL and the boot drivers with its own F2FS
+reader and loads them itself -- `PeLdrLoadImage(..., LoaderBootDriver, ...)`
+(`boot/freeldr/freeldr/lib/peloader.c:407`) -- relocating and mapping the PE in loader memory.  Nothing in that
+path asks NT for a section, so `ntoskrnl.exe` and `f2fs.sys` itself can sit on an F2FS volume.
+
+**What does not work without sections.**  Everything loaded *after* NT is running goes through an image section:
+driver images loaded by the I/O manager, and every process and DLL -- `smss.exe`, `csrss.exe`, `win32k`,
+`winlogon`, services, and all user-mode images -- because process creation begins from a section
+(`NtCreateProcessEx` takes one, `ps/process.c:1619`, and the image path builds it with `SEC_IMAGE`,
+`ps/process.c:1823`).  A file object without a `SectionObjectPointer` makes `NtCreateSection` fail with
+`STATUS_INVALID_FILE_FOR_SECTION` (`ntsection.c:1495`), so those images cannot be loaded from this volume at all.
+
+**So the shape of the deliverable is narrow and should be stated that way.**  With the driver as it stands, F2FS
+can hold a boot partition in which the loader finds the kernel and boot drivers -- but **not a system root**,
+because the system root's contents are images the OS loads.  A volume without execution is a data volume, and a
+volume holding `\Windows` needs sections.
+
+One corner is not established and is not asserted: whether a boot-driver image is ever demand-paged *from the
+file* after the loader hands it over.  If it is, `f2fs.sys`'s own image would need sections on the very volume it
+is implementing (the classic bootstrapping circle), and NT's boot path would have to keep those images resident.
+That is a question for a boot measurement, not an inference from the code read here.
