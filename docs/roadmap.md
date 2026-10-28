@@ -226,6 +226,17 @@ the next round hunting a defect in the wrong layer with a reproduction that was 
 remains real and unexplained, and the standing hypothesis (device path, 64 KiB chunks or unbuffered I/O) is
 still what the guest run has to decide -- with one fewer host shape to try.
 
+**And one guest run was destroyed by its own author.**  A write-back run with the 12 MiB file was launched, and
+its verdict files are empty because a `find /var/tmp/torture-work -name '*.img' -delete` (run to make space for
+the control) matched images belonging to the run that was *in flight*.  The run's facts say the copy completed
+and the mode was write-back, and nothing else survived.
+
+Two rules out of that, both cheap and both learned the hard way today already: **never delete under a directory
+a run is writing to**, and give every run its own work root (`/var/tmp/wb-measure/run-*` did; the shared
+`torture-work/` root is what made the collision possible).  The guest experiment -- one large file under
+write-back, and `write_block` counted against the blocks the inode names -- still has to be run, on a root
+nobody else is cleaning.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
