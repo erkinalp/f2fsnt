@@ -5358,6 +5358,39 @@ mod tests {
         assert_eq!(first, None, "block {addr} must hold the payload, not zeros or a neighbour's data");
     }
 
+    /// **The SIT on disk must count every block the checkpoint counts.**  `fsck.f2fs` compares the two directly
+    /// (`valid_block_count matching with CP`), and the guest measured them 69 apart: the tree and the checkpoint
+    /// said 186, the on-disk SIT said 117.  This is the comparison, host-side, so the defect can be bisected by
+    /// operation instead of inferred from an image.
+    #[test]
+    fn the_sit_on_disk_counts_every_block_the_checkpoint_does() {
+        let dev = fresh_volume();
+        let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let counted = {
+            let mut w = Writer::open(&dev).expect("open");
+            let ino = w.create_file(3, b"counted.bin", &[]).expect("create");
+            // A create, a rewrite (the write converts the empty file), a commit: the shape the guest's copy makes.
+            w.write_at(ino, 0, &payload).expect("write");
+            w.commit().expect("commit");
+            w.counters().valid_blocks
+        };
+        let sb = crate::superblock::Superblock::read(&dev).expect("superblock");
+        let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).expect("checkpoint");
+        let sit = crate::sit::Sit::load(&dev, &sb.geometry, &ck).expect("sit");
+        assert_eq!(
+            ck.raw.valid_block_count,
+            counted,
+            "the checkpoint should publish the count the writer kept"
+        );
+        assert_eq!(
+            sit.valid_blocks(),
+            counted,
+            "the SIT on disk must hold exactly the blocks the checkpoint counts: {} vs {}",
+            sit.valid_blocks(),
+            counted
+        );
+    }
+
     /// **A write stamps the session's clock, not a constant.**  Twenty sites used to record one fixed instant, so
     /// a file written today claimed to have been modified at the same moment as every other file on the volume,
     /// and a sort by date was meaningless.  The nanoseconds go into the inode's own fields.
@@ -5552,3 +5585,4 @@ mod tests {
         assert_eq!(n, 8192, "and the whole length");
     }
 }
+

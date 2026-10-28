@@ -31,9 +31,25 @@ from a *copy* of the image and briefly concluded the opposite; that copy had alr
 `fsck.f2fs -f`.  The copy is not evidence -- an editing tool's output never is.)
 
 Next step is a measurement, not a theory: reproduce it host-side with a short sequence (format, create, write,
-commit) and bisect by operation, checking after each commit that the SIT bits the tree references are set.  The
-reader already has both halves of that comparison; the missing piece is a per-inode walk that asserts the SIT bit
-for every block it names.
+commit) and bisect by operation, checking after each commit that the SIT bits the tree references are set.
+
+**Host-side bisect, first pass (and two things it established).**  `the_sit_on_disk_counts_every_block_the
+_checkpoint_does` now pins the invariant -- the checkpoint's `valid_block_count`, the writer's own counter and
+`Sit::load`'s total must be one number -- and it **passes** for a create, a conversion write and a commit.  A
+bisect over create, write, rewrite, `set_basic`, rename, `end_of_file` extend and shrink, unlink, mkdir and rmdir
+also kept all three equal after every single commit.  So either the guest exercises an operation the bisect does
+not, or **the reader and the writer share a convention that `fsck` does not** -- the consistent-but-wrong pair this
+project keeps meeting.  Only the reference can tell those apart, which is why the next attempt used `fsck`.
+
+That attempt hit a second defect, and it is on the critical path for Phase D: **`f2fsnt install` lays out a disk
+and formats a volume, and the volume it produces has no F2FS superblock at its own printed offset** -- `f2fsnt
+info` and `fsck.f2fs` both say so after extracting bytes `0x2200000..0xfe00000` from the image it just built, and
+its own `--verify` reported "no superblock copy carries the F2FS magic" before that.  `install` is the host tool
+that builds and populates a boot volume, so it cannot be left in that state, and until it is fixed it cannot serve
+as the host-side reproducer either.
+
+Order of work in Phase A is therefore: fix `install`'s volume (it formats at the wrong offset or loses the write),
+use it to reproduce `[0x75]` against `fsck`, fix the SIT persistence, then the attributes and the full dataset.
 | DOS attributes stored or refused | `COPY`/installers set them; silently dropping one is the class of defect that lands on the OS author | probe: `SetFileAttributes` → `GetFileAttributes` round trip |
 | the full dataset (326 files, ~10 MB) completes | a system volume holds far more than the 26-file subset | `scripts/torture/run.sh` without `--many`, `verify.py` pass |
 
