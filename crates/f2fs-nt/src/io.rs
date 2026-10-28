@@ -175,11 +175,18 @@ impl IrpBlockDevice {
 
 /// How many block operations have been sampled: enough to cover the first writes of a copy and the reads that
 /// follow them, few enough to leave the serial log readable.
-static SAMPLES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static WRITE_SAMPLES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static READ_SAMPLES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Whether this block operation is one of the first few worth logging.
-fn claims_sample() -> bool {
-    SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24
+/// **Separate budgets, deliberately.**  One shared counter was measured to be useless: mounting reads a dozen
+/// blocks before the first write arrives, so every sample went to a read and the writes -- the half the question is
+/// about -- were never logged.
+fn claims_write_sample() -> bool {
+    WRITE_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
+}
+
+fn claims_read_sample() -> bool {
+    READ_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
 }
 
 /// Logs a block operation's address and its first two bytes.
@@ -213,7 +220,7 @@ impl BlockDevice for IrpBlockDevice {
         }
         let offset = self.offset_of(block)?;
         let result = self.issue(ffi::IRP_MJ_READ, buf.as_mut_ptr().cast::<c_void>(), buf.len(), Some(offset));
-        if claims_sample() && result.is_ok() {
+        if claims_read_sample() && result.is_ok() {
             sample("read", block, buf);
         }
         result
@@ -231,7 +238,7 @@ impl BlockDevice for IrpBlockDevice {
             )));
         }
         let offset = self.offset_of(block)?;
-        if claims_sample() {
+        if claims_write_sample() {
             sample("write", block, buf);
         }
         self.issue(ffi::IRP_MJ_WRITE, buf.as_ptr().cast_mut().cast::<c_void>(), buf.len(), Some(offset))
