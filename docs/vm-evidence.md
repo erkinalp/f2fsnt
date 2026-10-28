@@ -4974,3 +4974,117 @@ What is open **as of the seventh round (2026-10-28)**:
 * **The core's own gaps**, which no amount of guest testing closes: roll-forward recovery (an in-place
   dentry whose node id the surviving checkpoint no longer maps is not reconciled) and a third level of
   indirect nodes (refused rather than approximated, which puts the ceiling at 4 GiB).
+
+## 2026-10-28, the LiberNT round: the live medium never reaches a prompt, and the F2FS disk is not the reason
+
+The tenth round's harness was pointed at **LiberNT**, the ReactOS-derived tree that `scripts/torture/README.md`
+describes building.  A boot CD exists (`/var/tmp/libernt-src/output-GCC-i386-debug/bootcd.iso`,
+423,624,704 bytes, `96d01226ef2765282f60f6d8edccceb9053e1892243e1139c032f83d047494bd`).  This round asked one
+thing of it: **does it reach a prompt, and can `f2fs.sys` load and mount a volume there?**  The answer is that
+no prompt is reachable, eight boots deep, and every measurement that could blame the driver does not.
+
+The driver was built from HEAD `7a5562c5f96021f019760b9c2db1441b8733f88f` with `OPT_LEVEL=0 JOBS=2
+./scripts/build-driver.sh i686`, `DRIVER IMAGE OK`, 17 `ntoskrnl` imports, 1,065,443 bytes,
+`d2f6dd96330614afa4f1f096d2e3069a62b1f25a4ef44173c004bbbbc960d016`.  The probe is `probe.c`, plain C,
+`-static`: `GetFileAttributesA`, `CreateFileA`, `ReadFile` with every status printed, `FindFirstFileA` on the
+parent, and a `GetLogicalDrives` listing.  The volume is 256 MiB of MBR disk with one partition at LBA 2048 +
+522,240 sectors, `mkfs.f2fs 1.16.0` (label `LIBERNT-RUN`) + `sload.f2fs` of `hello.txt` (17 bytes) and
+`sub/note.txt` (57 bytes); partition `cc1ecbc3166e6f9f03bef0cefbca0ae935411c9aa7dfbc6e10490b956ea7c9b9`,
+**identical before the first boot and after the last**.
+
+What happened, in eight boots, `-enable-kvm -M pc -smp 1 -boot d`, VNC `:25`, own monitor socket:
+
+| drives | RAM | entry | result |
+| --- | --- | --- | --- |
+| F2FS disk + tools CD | 1024 | default | `0x0000001E` bugcheck in `fastfat.sys`, ~15 s in |
+| the ISO alone | 1024 | default | **the same bugcheck** |
+| F2FS disk + tools CD | 2048 | default | **the same bugcheck** |
+| F2FS disk + tools CD | 512 | default | frozen on the boot logo after the RAM disk was built |
+| F2FS disk + tools CD | 1024 | `Boot without RAM disk with debugging` | kernel boots, GUI half-starts, no shell |
+| the same + `Safe mode with command prompt` | 1024 | | `0x0000007B` INACCESSIBLE_BOOT_DEVICE |
+| F2FS disk + tools CD | 1024 | `Boot with debugging` | the assert, readable |
+
+The bugcheck screen, verbatim, on the boot that had our disk attached:
+
+```
+*** STOP: 0x0000001E (0x80000003, 0x80650934, 0xC0C68004, 0x00000000)
+Backtrace:
+#00 ntoskrnl.exe+0x250834
+#01 ntoskrnl.exe+0x23260d
+#02 ntoskrnl.exe+0x232a1a
+#03 ntoskrnl.exe+0x22f0ef
+#04 ntoskrnl.exe+0x9cdbd
+#05 fastfat.sys+0x27a90
+#06 fastfat.sys+0x27e56
+#07 fastfat.sys+0x1109f
+```
+
+`0x80000003` is `STATUS_BREAKPOINT`, so this is a debug-build `ASSERT`, not a fault.  `fastfat.sys+0x27a90` is
+the return address of the request-completion call in `FatCompleteRequest_Real` (disassembled out of the ISO's
+own `fastfat.sys`, `30a72e162d205376428d3de7fe58359c5bd171ad9b17d7bbe660ed258dadff53`, ImageBase 0x10000; the
+two inlined asserts in that function name `fatdata.c:758` and `fatdata.c:774`).  The boot option
+`Startup options -> Boot with debugging` (`DEBUG DEBUGPORT=FILE DEBUGPORT=SCREEN`) puts the kernel debugger on
+the screen and the assertion finally says what it is, at 14.3 s:
+
+```
+*** Assertion failed: Irp->Type == IO_TYPE_IRP
+*** Source File: /ntoskrnl/io/iomgr/irp.c, line 1609
+
+Break, Ignore, Terminate Process or Terminate Thread (bipt)? [bipt] ?
+```
+
+`IofCompleteRequest` is refusing an IRP whose `Type` is not `IO_TYPE_IRP`: a stale, freed or mis-typed IRP
+reaches completion inside fastfat's own request path.  Answering `i` does not recover the boot -- the kernel
+prints the prompt and then proceeds to `*** Fatal System Error: 0x0000001e` within half a second, so the
+screen debug channel is output-only in practice.
+
+**Why this is not ours, in three measurements rather than an argument.**  One: the ISO alone, with no F2FS
+disk and no tools CD, produces the identical bugcheck -- same eight frames, only the stack address in the
+third parameter moves (`0xC0CA7004`).  Two: on the path where the kernel does run (no RAM disk), it boots all
+the way to SMSS and a desktop **with the F2FS disk on `ide0-hd1` the whole time**, and nothing in its log
+mentions the disk, which is correct -- no driver claims it.  Three: the partition is byte-identical after
+every boot, so the guest never wrote to it.  The crashing path is LiberNT's own live medium: FreeLoader builds
+a 499,396,608-byte FAT32 RAM disk in RAM (4 KiB clusters, 121,681 clusters) and fills it from the ISO
+(`RamDiskBuildWritableImage: formatting FAT32 (499396608 bytes)`), and the kernel's fastfat then trips over
+an IRP-completion invariant on it.  Nothing in this round's media carries that path's weight.
+
+The rest of the no-RAM-disk boot is worth recording because it is what "a desktop" means here -- the kernel
+reached the window manager and this is all the session could say:
+
+```
+svchostexe - Application Error
+The application failed to initialize properly (0xc0000022). Click on OK to terminate the application.
+```
+
+with `win32ss/user/ntuser/sysparams.c:2636 err: UserSystemParametersInfo called without active window
+station, and it requires an interactive one` four times behind it.  `0xc0000022` is `STATUS_ACCESS_DENIED`
+with a read-only CD as the system volume, and **no interactive window station means no keyboard focus for a
+GUI shell**: no `cmd`, no `sc`.  Adding `Safe mode with command prompt` -- the only route to cmd.exe as the
+shell -- gives `*** Fatal System Error: 0x0000007b (0xC0807F9C 0xC0000034 0x00000000 0x00000000)` instead,
+because SafeBoot blocks the storage stack the CD boot volume needs.
+
+**The mode LiberNT itself recommends was not measured.**  Its own boot menu prints
+
+```
+BIOS boot is not maintained and may crash. Use UEFI with CSM disabled.
+```
+
+and the ISO ships exactly one EFI loader, `/efi/boot/bootia32.efi` (1,466,064 bytes) -- 32-bit UEFI, to match
+the i386 kernel.  This host has only X64 OVMF (`ovmf 2025.11-3ubuntu7.3`), and `apt-get download qemu-efi-i386`
+answers `E: qemu-efi-i386 paketi bulunamadı`; installing system firmware is outside a round's permission.  So
+the one path LiberNT says to use is the one path this host cannot take, and the warning on their menu predicts
+the class of failure that was hit.
+
+**What was never reached, precisely.**  `sc` was never typed at -- whether LiberNT's shell has it, and whether
+its SCM will load a service created at runtime (the thing that made ReactOS's live environment refuse,
+above), is unmeasured.  `dir D:\` never ran.  `probe.exe` never ran: no `GetFileAttributesA`, no read, no
+`D:` letter -- its output is not "failed", it does not exist.  The driver image was never handed to the
+loader, so the 17-import link argument checked against LiberNT's own `ntoskrnl.spec` stays the only evidence
+that it *could* load.
+
+One host hazard belongs next to trap 1: `pkill -9 -f '^qemu-system-i386'` kills **every**
+`qemu-system-i386`, and a torture round was running beside this one (`-vnc :23`).  Two early cleanups used
+that pattern and very likely killed that round's VM mid-boot; from then on every shutdown went through the
+monitor socket and the pid in `qemu-<tag>.pid`.  The artefact set, including a small RFB client written
+because QEMU's `screendump` needs a 2.3 MB Netpbm and the root filesystem was at 0 bytes free for part of the
+round, is `/var/tmp/libernt-run/` (`REPORT.md`, `hashes.txt`).  It is not committed.
