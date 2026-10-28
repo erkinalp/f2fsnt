@@ -369,9 +369,21 @@ whose source and destination checksums must both be zero.  A check that cannot p
 measuring what it claims, so its verdict -- and the earlier `hash-src` verdict -- say nothing about the volume yet.
 
 That leaves the instrument needing the same treatment as the driver: **it must be shown to pass where the
-filesystem is known good.**  The next step is therefore a write-through run with this probe.  If write-through
-passes, the instrument is trustworthy and the write-back failures mean something; if it fails too, the check is
-still wrong and no amount of write-back measurement will help.
+filesystem is known good.**  `run-20261028T144918Z` -- write-through, same dataset, same probe:
+
+    write mode=write-through (parameter present, not 1)
+    SUMMARY phase=in files=26 ok=26 failed=0 dirs_ok=14 bytes=244566
+    verify-d-after1-1: OK: 26 files, 244566 bytes, every digest matches
+
+**The probe is validated.**  The cause of the false failures was one line: the readback block declared its own
+`src_crc = 0`, shadowing the checksum accumulated during the copy, so the comparison ran `~0` against the
+destination's real CRC and no file could ever pass.  The zero-byte file was the canary -- it must always pass, and
+while it failed the check was telling us about itself.
+
+So the probe now demonstrably passes on a good filesystem and compares content rather than byte counts, which
+means its verdict on write-back is evidence rather than noise.  That run is the next action, and its in-phase
+summary is the discriminating bit: `ok=26` there with failing host digests puts the defect after the session's
+view, while content failures put it in the write path itself.
 
 The host-side digests remain the authority in the meantime, and they have not moved: **25 of 26 entries mismatch**
 under write-back, and the write-through control on the same dataset passes.
