@@ -577,6 +577,47 @@ static HANDLE open_source(const wchar_t *root, const char *iso_rel, const char *
     return INVALID_HANDLE_VALUE;
 }
 
+/* A content checksum, because a byte count cannot tell a correct copy from a copy of zeros.
+ *
+ * This is the hole the write-back round fell into: the driver published correct sizes with empty payloads, and
+ * the probe reported 26 files ok because it only compared lengths.  CRC-32 is enough here -- the question is
+ * "are these the same bytes", not "are these adversarial bytes". */
+static unsigned crc32_update(unsigned crc, const unsigned char *p, size_t n)
+{
+    size_t i;
+    int k;
+    for (i = 0; i < n; ++i) {
+        crc ^= p[i];
+        for (k = 0; k < 8; ++k) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (unsigned)-(int)(crc & 1u));
+        }
+    }
+    return crc;
+}
+
+/* The checksum of a whole file, read from the beginning.  Fails if the file cannot be rewound or read. */
+static int crc32_of_handle(HANDLE h, char *buf, DWORD size, unsigned *out)
+{
+    LARGE_INTEGER zero;
+    DWORD got = 0;
+    unsigned crc = 0xFFFFFFFFu;
+    zero.QuadPart = 0;
+    if (!SetFilePointerEx(h, zero, NULL, FILE_BEGIN)) {
+        return 0;
+    }
+    for (;;) {
+        if (!ReadFile(h, buf, size, &got, NULL)) {
+            return 0;
+        }
+        if (got == 0) {
+            break;
+        }
+        crc = crc32_update(crc, (const unsigned char *)buf, got);
+    }
+    *out = ~crc;
+    return 1;
+}
+
 /* Read with rbuf-byte requests, write with wbuf-byte requests, then set the end of file exactly.
  * The staging buffer is the larger of the two, so a small read still produces a large write. */
 static int copy_one(const wchar_t *src_root, const wchar_t *dst_root, const char *iso_rel,
@@ -708,6 +749,36 @@ static int copy_one(const wchar_t *src_root, const wchar_t *dst_root, const char
         err = GetLastError();
         failed = 1;
         stage = "close-dst";
+    }
+
+    /* **Compare the bytes, not just the length.**  The destination is reopened read-only after its write handle
+     * is closed (the create asked for share mode 0, so the handles cannot coexist).  A mismatch here is the
+     * failure this probe could not see before: same size, different content. */
+    if (!failed) {
+        wchar_t rpath[PATH_CAP];
+        HANDLE back = INVALID_HANDLE_VALUE;
+        unsigned src_crc = 0, dst_crc = 0;
+        join_path(rpath, PATH_CAP, dst_root, rel, 2);
+        back = CreateFileW(rpath, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (back == INVALID_HANDLE_VALUE) {
+            err = GetLastError();
+            failed = 1;
+            stage = "reopen-read";
+        } else if (!crc32_of_handle(src, buffer, wbuf, &src_crc)) {
+            failed = 1;
+            stage = "hash-src";
+        } else if (!crc32_of_handle(back, buffer, wbuf, &dst_crc)) {
+            failed = 1;
+            stage = "hash-dst";
+        } else if (src_crc != dst_crc) {
+            failed = 1;
+            stage = "content";
+            note("FILE CONTENT rel=%s src_crc=%08x dst_crc=%08x bytes=%llu", rel, src_crc, dst_crc,
+                 written_total);
+        }
+        if (back != INVALID_HANDLE_VALUE) {
+            CloseHandle(back);
+        }
     }
 
     {

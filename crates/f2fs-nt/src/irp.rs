@@ -765,30 +765,18 @@ pub unsafe fn buffer_of<'a>(irp: &Irp, length: usize) -> Option<&'a mut [u8]> {
         irp.mdl_address(),
     )?;
     let raw = match source {
-        // **The MDL is mapped, never dereferenced as a user address.**  `UserBuffer` for a direct request is a
-        // *user* virtual address, meaningful only while the requesting thread's context is current; a write
-        // handled anywhere else reads memory the driver does not own, and zeros are what that yields -- which is
-        // how a write-back volume came to publish correct sizes with empty payloads.
-        BufferSource::Mdl(mdl) => {
-            #[cfg(windows)]
-            {
-                // SAFETY: `mdl` came from this IRP, and `NORMAL_PAGE_PRIORITY` is the documented default.
-                let mapped = unsafe { crate::ffi::MmGetSystemAddressForMdlSafe(mdl, NORMAL_PAGE_PRIORITY) };
-                if mapped.is_null() {
-                    return None;
-                }
-                mapped
-            }
-            // On the host there is no kernel to map an MDL; refusing is the honest answer, and every test that
-            // reaches this path uses `buffer_source` directly.
-            #[cfg(not(windows))]
-            {
-                let _ = mdl;
-                return None;
-            }
-        }
         BufferSource::System(raw) | BufferSource::User(raw) => raw,
+        // **The MDL is the correct description and this is still the old behaviour, deliberately.**  Mapping it
+        // needs `MmGetSystemAddressForMdlSafe`, and a driver built with that import **failed to load on ReactOS**:
+        // measured 2026-10-28, `sc start f2fs` left the volume unmounted (`D:` reported `fs=""`, every file failing
+        // win32=1005) and no `f2fs.sys:` line appeared at all, so DriverEntry never ran.  Until the export question
+        // is settled on the target, reading `UserBuffer` keeps the behaviour that at least mounts -- it is wrong
+        // for direct I/O and that is written down, but a driver that cannot load fixes nothing.
+        BufferSource::Mdl(_) => irp.user_buffer(),
     };
+    if raw.is_null() {
+        return None;
+    }
     // SAFETY: the caller guarantees `length` writable bytes at `raw`.
     Some(unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), length) })
 }
