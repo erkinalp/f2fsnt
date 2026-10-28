@@ -5639,3 +5639,30 @@ So the line is exact: **reactos can boot its kernel and boot drivers from a sect
 maps them; the first image NT loads afterwards from that volume is the one that needs sections.**  For a system
 root that first image is `smss.exe`, so a system root still needs sections.  This is ReactOS's implementation;
 Windows' winload path is a different codebase and is not claimed here.
+
+## 2026-10-28, timestamps: one constant at twenty sites, and the nanoseconds had a field all along
+
+Round `wb-r51/run-20261028T193630Z`, write-back: **30 of 31**, six host verifications pass, both shutdowns clean.
+The two timestamp checks and one new one:
+
+| check | result |
+| --- | --- |
+| `SetFileTime` then `GetFileTime`, to the 100 ns tick | ok — exact, through the inode's `i_*_nsec` fields |
+| two writes 1.5 s apart | ok — two different times, the later one later |
+| everything else in the ordinary-program suite | 28 ok |
+| byte-range locks | still `win32=1` (`IRP_MJ_LOCK_CONTROL` unserved) |
+
+Two defects, and the second was found by the first fix:
+
+1. **`CREATE_TIMESTAMP` (1_791_916_481) was stamped at twenty sites**, so every file on the volume recorded one
+   fixed instant.  Not a resolution problem: a write *should* move the write time, and it moved it to a constant.
+2. **The nanoseconds were never read or written**, though `i_atime_nsec`, `i_ctime_nsec` and `i_mtime_nsec` are in
+   the inode.  `unix_from_nt_time` now returns `(seconds, nanos)`, `BasicChange` carries the fractions, and
+   `query::basic` reports them.
+
+And the fix was wrong at first in exactly the way this project keeps discovering: setting the writer's clock when
+it **opened** froze a write-back session -- whose writer lives for the whole mount -- at the mount's time, so two
+files written 1.5 s apart still carried one value.  The probe's "does the clock advance" check failed, the message
+said "a constant, not a clock", and the real cause was a clock sampled once.  `with_writer` now sets it per
+request.  A round trip of a value the caller *set* could never have caught either defect, and neither could a
+"near now" check: the constant is a date close to the build date, so it passed as current.
