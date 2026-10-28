@@ -4204,6 +4204,342 @@ checks asserted -- but the provenance is now stated instead of assumed.
 Also measured in passing: `f2fsnt check` is read-only, and `fsck.f2fs -f` **rewrites its input**, so a
 verdict taken on an original image destroys the thing it described.
 
+## 2026-10-28, the ninth round: `GetFileAttributes` returns, and the crash is not reproducible
+
+One question, and it was worth boots rather than an assumption.
+
+`GetFileAttributes` page-faulted the kernel once, on `18564fc`, and the mechanism was never
+established.  That commit predates every fix of 2026-10-28 -- including the IRP-completion one, and a
+request that is never completed is exactly the kind of thing that leaves a `QueryOnly` open packet
+half-built.  Every round since **routed around the call** on the strength of the old warning, so the
+warning had been repeating itself for every round since without a measurement underneath it.  `STATUS.md`
+said so plainly: "it has never been re-tested on the current driver and may already be gone.  The next
+round should call it rather than route around it."
+
+**It is gone.  All five calls return, on two images.**  Nothing faulted, the kernel stayed alive, the
+console prompt came back after each call, and the boot's regression checks passed in both boots.
+
+### (1) Two images, two boots
+
+The image was built at `0ecda07`, which was `HEAD` when the build started.  Six commits landed from
+another session while this round was running, so `HEAD` became `a9036cf` -- and because they touch
+`crates/f2fs-nt/src/dispatch.rs` and `irp.rs`, the very files the query path lives in, the round was
+**rebuilt and re-booted** rather than arguing from a diff.  Both boots are reported; the second one is
+the current driver.
+
+| | boot 1 | boot 2 |
+| --- | --- | --- |
+| commit | `0ecda07` | `a9036cf` |
+| image | `F2FS.SYS`, 1,012,297 bytes | `F2FS2.SYS`, 1,025,948 bytes |
+| sha256 | `7c6c21f4e06c6480877cd774a2ec6812946860ba7bf819b08bf3b2fbc2240a47` | `2d126b67a7579a9fbf39a91129193295975efca5da1998773b55a0f0532e5492` |
+| `DRIVER IMAGE OK`, 17 `ntoskrnl` imports | yes | yes |
+| guest's own `dir` of it | **1,012,297** | **1,025,948** |
+| volume | `fs.img` | `fs2.img` |
+| boot | `reactos10.qcow2`, :19 | `reactos11.qcow2`, :19 |
+| trace | `serial-boot1.log`, 854 lines | `serial-boot2.log`, 717 lines |
+
+Boot 1's `sha256` is the **same as the seventh and eighth rounds'**, because
+`git diff --stat 91e4bd3..0ecda07 -- crates/ scripts/ tools/` is empty -- every commit between that
+image and `0ecda07` is documentation.  The concurrent commits are visible in the second image's extra
+13,651 bytes.  For the record, `git diff 0ecda07..a9036cf` changes `set_information` (rename) and
+deletes three unused security accessors; `query_information` and `irp::buffer_of` are textually
+untouched.  That is an *observation*, not the reason boot 2 exists -- the reason is that the honest
+answer to "the current driver" is a measurement, and boot 2 is that measurement.  Two further commits
+landed after boot 2 (`d4ec6e7`, `485f5c2`, the newest being `485f5c2` when this was written) and touch
+only `nt-shim/` and `docs/`: `git diff --stat a9036cf..485f5c2 -- crates/ scripts/ tools/` is empty, so
+boot 2's image is still what the tree builds for the driver.
+
+### (2) The five calls
+
+Run from the command prompt on `E:`, **after** `dir D:\`, `dir D:\*.txt` and `type D:\hello.txt` had
+already completed, so the volume had taken completed requests first (which is also the "retry after a
+`type`" case the brief asked about, already satisfied).  Each call is announced and flushed *before*
+it is made, so a hang would leave the guilty call as the last line on screen.
+
+Boot 1, transcribed from `boot1-vp15.png`:
+
+```
+=== vp15: GetFileAttributes on the current driver ===
+ntdll=7c920000 NtQueryAttributesFile=7c96ff23
+[1] calling GetFileAttributesA("D:\hello.txt") ...
+[1] returned attr=0x00000020 (INVALID=-1) GetLastError=126
+[2] calling GetFileAttributesA("D:\sub") ...
+[2] returned attr=0x00000010 (INVALID=-1) GetLastError=126
+[3] calling NtQueryAttributesFile("D:\hello.txt") ...
+[3] returned st=0xc000003b attr=0x00000000 creation=00
+[4] calling NtQueryAttributesFile("D:\sub") ...
+[4] returned st=0xc000003b attr=0x00000000 creation=00
+[5] calling GetFileAttributesExA("D:\hello.txt") ...
+[5] returned ok=1 attr=0x00000020 size=0,17 GetLastError=126
+[6] calling GetFileAttributesExA("D:\sub") ...
+[6] returned ok=1 attr=0x00000010 size=0,4096 GetLastError=126
+[7] control FindFirstFileA("D:\*") records=7 (want 7)
+=== done ===
+```
+
+`0x20` is `FILE_ATTRIBUTE_ARCHIVE` and `0x10` is `FILE_ATTRIBUTE_DIRECTORY`, so the file and the
+directory are each described correctly, and neither return is `0xFFFFFFFF`.  `[7]` is the call the
+runbook calls safe, run **after** all of the above in the same boot, still returning the seven
+records.  `GetLastError=126` is printed after *successful* calls and is stale leftover state from
+earlier console activity; it carries no meaning here.
+
+Boot 2, the same binary on the `a9036cf` image (`boot2-vp15.png`), line for line:
+
+```
+[1] returned attr=0x00000020 (INVALID=-1) GetLastError=126
+[2] returned attr=0x00000010 (INVALID=-1) GetLastError=126
+[3] returned st=0xc000003b attr=0x00000000 creation=00
+[4] returned st=0xc000003b attr=0x00000000 creation=00
+[5] returned ok=1 attr=0x00000020 size=0,17 GetLastError=126
+[6] returned ok=1 attr=0x00000010 size=0,4096 GetLastError=126
+[7] control FindFirstFileA("D:\*") records=7 (want 7)
+=== done ===
+```
+
+### (3) A defect in my own probe, and the corrected call
+
+Calls `[3]` and `[4]` are **wrong**, and the record keeps them: `0xc000003b` is
+`STATUS_OBJECT_PATH_SYNTAX_BAD`, because the probe passed the DOS path `D:\hello.txt` straight into an
+`OBJECT_ATTRIBUTES` where an NT name needs the `\??\` prefix that `RtlDosPathNameToNtPathName_U`
+supplies for the Win32 wrappers.  They were rejected **before any request reached the driver** -- the
+trace has no `create` for either (see `query-census.txt`).  So VP15 did not measure the syscall it was
+written to measure, and a second probe does, using the same `\??\` path form for both classes.  Boot 1
+(`boot1-vp16.png`):
+
+```
+=== vp16: the Basic (40-byte) class through a valid NT path ===
+basic=7c96ff23 full=7c96ffc8 sizeof(FILE_BASIC)=40 sizeof(NETWORK_OPEN)=56
+[1] NtQueryAttributesFile("\??\D:\hello.txt") ...
+[1] st=0x00000000 attr=0x00000020 create=01dd666b:64d1fc80 write=01dd666b:64d1fc80 chg=01dd666b:64d1fc80
+[2] NtQueryAttributesFile("\??\D:\sub") ...
+[2] st=0x00000000 attr=0x00000010 create=01dd666b:64d1fc80 write=01dd666b:64d1fc80 chg=01dd666b:64d1fc80
+[3] NtQueryFullAttributesFile("\??\D:\hello.txt") ...
+[3] st=0x00000000 attr=0x00000020 alloc=0,4096 eof=0,17
+[4] NtQueryFullAttributesFile("\??\D:\sub") ...
+[4] st=0x00000000 attr=0x00000010 alloc=0,8192 eof=0,4096
+=== done ===
+```
+
+Boot 2 (`boot2-vp16.png`) is identical, including the timestamps.  `[1]` and `[2]` are the point of
+the round.  They **poison the output struct with `0xAA` before the call**, and every field comes back
+valid -- status, attributes and three real `FILETIME`s -- so the copy wrote the structure rather than
+leaving it as it found it; a zero `ReturnLength` would have shown as `0xAAAAAAAA`.
+
+### (4) The driver's own trace around it
+
+The driver prints one line per IRP entry (`f2fs.sys: entry major=N irql=0`) and **does not print the
+information class**, so the class is bound here by the call that precedes each request, not by the
+trace.  Every attribute call produced exactly one request: one `create`, one `major=5`, one cleanup,
+one close.
+
+```
+f2fs.sys: entry major=0 irql=0
+f2fs.sys: create resolved text='/hello.txt' disposition=1
+f2fs.sys: create completing ino=5 action=1
+f2fs.sys: entry major=5 irql=0
+f2fs.sys: entry major=18 irql=0
+f2fs.sys: entry major=2 irql=0
+```
+
+Both boots carry **twelve** `entry major=5` in the whole session, and the eight belonging to the two
+probes are one per call -- lines 573, 584, 595, 606 for VP15's four successful calls and 688, 699,
+710, 721 for VP16's four (boot 1; boot 2 is 571, 582, 593, 604 and 682, 693, 704, 715).
+`query-census.txt` and `query-census-boot2.txt` print all twelve with what caused each.  Three things
+are worth stating separately:
+
+* `IRP_MJ_QUERY_INFORMATION` **does arrive** for `GetFileAttributes` -- a `create` and a `major=5`
+  appear for each call, so the request is made rather than answered from the create's own work;
+* the request is **completed** -- `major=18` (cleanup) and `major=2` (close) follow, and the caller
+  got its buffer back, which is the specific thing a never-completed request would have prevented;
+* the trace of VP15's `[3]`/`[4]` is **empty**: no `create`, no `major=5`, nothing.  That is how the
+  path-syntax defect in (3) was caught from the driver side rather than inferred from a status code.
+
+### (5) Why the Basic class is the one that matters
+
+The old KDB dump named three frames, the innermost being
+`ntoskrnl/io/iomgr/file.c:1274 (IopParseDevice)`.  ReactOS 0.4.16's own source (`ros-file.c` here is
+`ntoskrnl/io/iomgr/file.c`) puts a name on that line and on why it is the only reachable copy:
+
+```c
+        if (OpenPacket->QueryOnly)                                  /* file.c:1254 */
+        {
+            if (!OpenPacket->FullAttributes)                        /* file.c:1257 */
+            {
+                FileBasicInfo = ExAllocatePoolWithTag(NonPagedPool, sizeof(*FileBasicInfo), TAG_IO);
+                Status = IoQueryFileInformation(FileObject, FileBasicInformation,
+                                                sizeof(*FileBasicInfo), FileBasicInfo, &ReturnLength);
+                if (NT_SUCCESS(Status))
+                {
+                    RtlCopyMemory(OpenPacket->BasicInformation,     /* file.c:1274 -- the fault */
+                                  FileBasicInfo, ReturnLength);
+                }
+```
+
+So `ReturnLength` is **the `Information` value the driver reports**, and the destination is the
+caller's `FILE_BASIC_INFORMATION`.  The `FullAttributes` branch just below queries
+`FileNetworkOpenInformation` straight into `OpenPacket->NetworkInformation` with **no copy at all**,
+which is why `GetFileAttributesExA` was never the dangerous half.  The third KDB frame,
+`file.c:3980 (NtQueryAttributesFile)`, is this line:
+
+```c
+    return IopQueryAttributesFile(ObjectAttributes, FileBasicInformation,
+                                  sizeof(FILE_BASIC_INFORMATION), FileInformation);   /* file.c:3980 */
+```
+
+and `IopQueryAttributesFile` sets `OpenPacket.BasicInformation = FileInformation`,
+`QueryOnly = TRUE`, and `FullAttributes = (FileInformationSize != sizeof(FILE_BASIC_INFORMATION))`
+(`file.c:2375-2389`).  That is the whole discriminator: `NtQueryAttributesFile` is `IsBasic = TRUE`
+and takes the copy; `NtQueryFullAttributesFile` is the same helper with `FileNetworkOpenInformation`
+and does not.  Because the old dump shows a probe calling `GetFileAttributesA` and faulting at `:3980`,
+the Win32 wrapper resolves to `NtQueryAttributesFile` in this build -- and it still does, which is why
+`[1]` and `[2]` above are the crash path and not a cousin of it.
+
+What the current driver reports for that class is `Served::wrote(bytes.len())` with
+`Query::Basic => 40` (`serve.rs`), i.e. the number of bytes it actually wrote; a poisoned struct
+coming back fully populated is what that looks like from the caller's side.
+
+### (6) The regression checks
+
+Both boots, all four:
+
+* **`dir D:\`** -- seven rows, the seed's own sizes, `4 File(s) 12,477 bytes`, `3 Dir(s)
+  239,075,328 bytes free`, prompt back on the next line, before the probes (`boot1-dir.png`) and
+  again after every one of them (`boot1-dir-last.png`, `boot2-dir-last.png`).
+* **`dir D:\*.txt`** -- exactly `big.txt`, `hello.txt`, `seq.txt`, `3 File(s) 12,467 bytes`,
+  `0 Dir(s)`, no `notes.md` and no `sub` (`boot1-dirtxt.png`).
+* **`type D:\hello.txt`** -- prints `F2FS-ON-NT hello` once and returns (`boot1-type.png`).
+* **the volume is clean after a clean shutdown** -- `f2fs.sys: clean shutdown; volume marked clean`,
+  then `Entering sleep state S5`, in both boots:
+
+```
+$ f2fsnt check vol-for-check.img
+checked 8 inodes, 20696 bytes, 14 live blocks in 119 segments
+no problems found
+
+$ fsck.f2fs -f fsck-vol-after-boot-dd.img
+Info: CKPT version = 6c8ce649
+Info: checkpoint state = 105 :  trimmed compacted_summary unmount
+
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+[FSCK] SIT valid block bitmap checking                [Ok..]
+[FSCK] Hard link checking for regular file            [Ok..] [0x0]
+[FSCK] valid_block_count matching with CP             [Ok..] [0xe]
+[FSCK] valid_node_count matching with CP (de lookup)  [Ok..] [0x8]
+[FSCK] valid_node_count matching with CP (nat lookup) [Ok..] [0x8]
+[FSCK] valid_inode_count matched with CP              [Ok..] [0x8]
+[FSCK] free segment_count matched with CP             [Ok..] [0x6f]
+[FSCK] next block offset is free                      [Ok..]
+[FSCK] fixing SIT types
+[FSCK] other corrupted bugs                           [Ok..]
+Done: 0.012340 secs
+```
+
+  State **105**, ten `[Ok..]` lines, no `[ASSERT]`, no `has wrong ext`, and **no fault marker
+  anywhere** in either log (`Assertion failed`, `kdb:>`, `Entered debugger`, `PANIC`,
+  `Page Fault`, `0xc0000005`, `last-chance`: all zero occurrences).
+
+| | boot 1 | boot 2 |
+| --- | --- | --- |
+| `f2fsnt check` after the boot | no problems, 8 / 20,696 / 14 | no problems, 8 / 20,696 / 14 |
+| `fsck.f2fs -f` after the boot | exit 0, state **105**, CKPT `6c8ce649`, ten `[Ok..]` | exit 0, state **105**, CKPT `541332bd`, ten `[Ok..]` |
+| pristine control | state **181**, CKPT `6c8ce647` | state **181**, CKPT `541332bb` |
+
+  The checkpoint version moves by two after each boot (`...c647` -> `...c649`, `...32bb` -> `...32bd`),
+  so each extracted volume is the one its session produced.  State 105 is
+  `trimmed compacted_summary unmount`; the pristine 181 is the same plus `nat_bits`.  Each extraction
+  was `cmp`-verified byte for byte against its disk's partition range.
+
+### What this round proves, and what it does not
+
+It proves:
+
+* **`GetFileAttributesA` no longer page-faults the kernel.**  Measured on two images -- `0ecda07` and
+  `a9036cf` -- twice per target (the wrapper and the syscall beneath it), on a file and on a
+  directory, with the volume having already taken completed requests.  It returns `0x20` for the file
+  and `0x10` for the directory, in both boots.
+* **The Basic `QueryOnly` path itself is clean**, not merely avoided: `NtQueryAttributesFile` with a
+  valid `\??\` name returns `STATUS_SUCCESS` with a **fully written** `FILE_BASIC_INFORMATION`, so the
+  `RtlCopyMemory` at `file.c:1274` ran and its `ReturnLength` was consistent with 40 bytes.
+* **`GetFileAttributesExA` was never the dangerous half**, and it still answers correctly: 17 bytes
+  for `hello.txt`, 4096 for `sub`, through `FileNetworkOpenInformation` with no copy in
+  `IopParseDevice`.
+* **The request is completed**, which is the reason `STATUS.md` gave for suspecting the crash had
+  already gone: every attribute call shows `create` -> `major=5` -> cleanup -> close, one query per
+  call, with the caller's buffer returned.
+* **The volume is unharmed and the regression checks hold**, in both boots, with each extracted
+  partition clean by both checkers.
+
+It does **not** prove:
+
+* **why `18564fc` faulted.**  The mechanism is still not established.  What is now established is the
+  *shape* of the suspect: the only copy on that path takes its length from the driver's reported
+  `Information`, so a reported length that is garbage, or larger than the 40-byte destination, is
+  sufficient -- and the completion fix is exactly what would make that number real again.  That is a
+  consistent story, not a measurement, and it is not offered as the explanation.
+* **anything about Windows.**  Only ReactOS's I/O manager and its `kernel32` were measured.
+* **the class by trace.**  The driver does not print the information class, so each class is bound by
+  the call identity and by `IopQueryAttributesFile`'s source, not by a byte in the log.
+* **that no other class can overrun that copy.**  One class was measured.  A wrong `Information` on
+  another class reaches the same `RtlCopyMemory` and is unmeasured.
+* **that `GetFileAttributesA` returns on a path that does not exist, on a reparse point, or on a UNC
+  name** -- one volume, two names, one attribute class, two images.
+
+The exact commands that worked, for the runbook to quote: `E:\VP15.EXE` (calls
+`GetFileAttributesA("D:\hello.txt")` and on `D:\sub`) and `E:\VP16.EXE` (calls
+`NtQueryAttributesFile` and `NtQueryFullAttributesFile` through `\??\` names).  **`docs/vm-runbook.md`
+trap 7 and the `STATUS.md` bullet still carry the old warning and are now wrong**; they were left
+untouched because this round's mandate was this file.
+
+### Artifacts
+
+All under `/var/tmp/vm-work10/`, this round's own directory; `/var/tmp/vm-work3/` through `vm-work9/`
+were read and not written.  `disk10.img` and `disk11.img` are 256 MB MBR disks (their 512-byte tables
+`cmp`-identical to the eighth round's), and `vol-after-boot.img` / `vol-after-boot2.img` are their
+partitions extracted with `dd bs=512 skip=2048 count=522240 conv=sparse`, each `cmp`-verified against
+its disk's partition range.  Two boots; `README.md` there indexes every file with a `sha256`
+(`hashes.txt` is the full table).
+
+* the images: `F2FS.SYS` (`7c6c21f4...`, 1,012,297 bytes, `0ecda07` -- **the same `sha256` as the
+  seventh and eighth rounds'**, `code-diff-91e4bd3-HEAD.txt` empty) and `F2FS2.SYS` (`2d126b67...`,
+  1,025,948 bytes, `a9036cf`), each with its `build2-driver.log`/`build-driver.log` (`DRIVER IMAGE
+  OK`, 17 `ntoskrnl` imports) and `build*-head.txt`/`build*-sha256.txt`;
+* the volume states: `fs.img` (`0b446888...`, pristine) and `fs2.img` (`48bfe8e0...`, pristine),
+  `disk10.img` before (`ba8a2238...`) and after (`a36cda74...`) boot 1, `disk11.img` before
+  (`374141bb...`) and after (`db714d84...`) boot 2 -- QEMU writes the clean-shutdown checkpoint to
+  them -- `vol-after-boot.img` (`f4341a84...`), `vol-after-boot2.img` (`d8886142...`), and the boots'
+  overlays `reactos10.qcow2`, `reactos11.qcow2`;
+* every verdict: `host-check-pristine.txt`, `host-check-pristine2.txt`, `host-check-after-boot.txt`,
+  `host-check-after-boot2.txt`, `fsck-pristine.txt`, `fsck-pristine2.txt`, `fsck-after-boot.txt`,
+  `fsck-after-boot2.txt`, `mkfs.txt`, `mkfs2.txt`, `sload.txt`, `sload2.txt`, `seed-hashes.txt`;
+* the guest traces: `serial-boot1.log` (`d780cb9b...`, 854 lines, twelve `major=5`) and
+  `serial-boot2.log` (717 lines, twelve), with `query-census.txt` / `query-census-boot2.txt`, which
+  print every `major=5` line with what caused it and both probe windows in full; the before/after
+  slices `serial-before-vp15.log` and `serial-before-vp16.log` are the diffs boot 1's census came
+  from;
+* the probes, scratch and not repo code: `VP15.EXE`/`vp15.c` (the five calls plus the `FindFirstFile`
+  control, with the bad-path defect preserved) and `VP16.EXE`/`vp16.c` (the corrected `\??\` calls
+  with the `0xAA` poison), plus `drive10.py` (the monitor driver, keyboard only) and `seed/`;
+* the data CDs: `drv13.iso` (boot 1: image + `VP15.EXE`), `drv14.iso` (boot 1, + `VP16.EXE`, swapped
+  in mid-boot with `change ide1-cd0` because `info block` puts the single `-cdrom` at `ide1-cd0`), and
+  `drv15.iso` (boot 2: the `a9036cf` image + both probes);
+* the screenshots quoted: `boot1-copy.png`, `boot1-scstart.png`, `boot1-dir.png`, `boot1-dirtxt.png`,
+  `boot1-type.png`, `boot1-vp15.png`, `boot1-dirE.png`, `boot1-vp16.png`, `boot1-dir-last.png`,
+  `boot2-copy.png`, `boot2-checks.png`, `boot2-vp15.png`, `boot2-vp16.png`, `boot2-dir-last.png`,
+  and the 2x crops the digits were read from (`crop-boot1-vp15*.png`, `crop-boot1-vp16.png`,
+  `crop-boot2-vp15.png`, `crop-boot2-vp16.png`), plus `boot1-a.png`, `boot1-run.png`, `boot2-a.png`
+  as boot provenance;
+* the reference source quoted: `ros-file.c` (`3eb41374...`, ReactOS 0.4.16 `ntoskrnl/io/iomgr/file.c`,
+  the file.c:1274 / :3980 / :2375-2389 quotes) and `ros-fileinfo.c` (the same version's
+  `dll/win32/kernel32/client/file/fileinfo.c`, whose `GetFileAttributesExW` calls
+  `NtQueryFullAttributesFile` -- the measurement that says the `Ex` variant never takes the copy).
+
+Also measured in passing: **`fsck.f2fs -f` left boot 1's volume byte-identical** (`f4341a84...` before
+and after), so runbook trap 11's "it rewrites its input" means it opens for write and rewrites when it
+fixes something; on a clean volume it changed nothing.  And a concurrent session was committing to
+this repository during the round: the six commits between `0ecda07` and `a9036cf` are why there are
+two images, and the second boot is what makes the answer a statement about the current driver rather
+than about a snapshot of it.
+
 ## What this evidence does *not* cover
 
 **This file is a log, not a summary.**  Each dated section describes one round and is written in that round's
