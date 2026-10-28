@@ -1,0 +1,105 @@
+# Reusing LiberNT/ReactOS's test suites against the F2FS driver
+
+`rosautotest` and the `kmtests`/`apitests` trees already contain file tests written by people who had a
+working filesystem to test against.  This file maps **what is in LiberNT's tree** to what this driver does,
+so the reusable parts are found instead of rewritten -- and so the parts that would prove nothing are not run
+and counted as coverage.
+
+Everything below was read from `modules/rostests/` in `/var/tmp/libernt-src` (the checkout used for PR #103),
+not from memory.  Nothing here has been run against an F2FS volume: the inventory is real, the execution is
+owed.
+
+## What exists, and what it is actually for
+
+| suite | what it tests | usable for F2FS? |
+|---|---|---|
+| `kmtests/ntos_io/IoFilesystem.c` | an FSD, through the kernel API: the `FILE_ALL_INFORMATION` matrix, relative names, query-attributes-missing, and three cache-manager cases | **the one worth adapting** -- but it currently *skips* a third filesystem (below) |
+| `kmtests/ntos_io/IoCreateFile.c` | `IoCreateFile`/object-manager path parsing against the system volume | partly; it is about name parsing, not about a foreign volume |
+| `apitests/kernel32/FindFiles.c` | `FindFirstFile`/`FindNextFile` semantics | **yes, directly** -- it exercises exactly the code path that took four fixes in `docs/vm-evidence.md` |
+| `apitests/kernel32/LockFileEx.c` | `IRP_MJ_LOCK_CONTROL` | yes, and it will fail: byte-range locks are not implemented |
+| `apitests/kernel32/{GetTempFileName,GetModuleFileName}.c` | Win32 helpers, little FSD surface | marginal |
+| `kmtests/ntos_fsrtl`, `novp_fsrtl` | `FsRtl*` library routines | **no** -- kernel library, not an FSD |
+| `kmtests/fltmgr` | the filter manager | **no** -- we are not a filter |
+| `kmtests/npfs` | the named-pipe filesystem | **no** as a test; **yes as a model** (a third-party FSD in the same tree) |
+| `kmtests/kernel32/kernel32_drv.c` | IRP filtering on a *device* (`TestDirectoryControl`, `TestQueryInformation`, `TestSetInformation`) | **no** |
+
+## `IoFilesystem.c`: the closest thing to an FSD test, and why it skips
+
+1,068 lines, by Thomas Faber.  Its entry point is five calls, and the second line is the one that matters:
+
+```c
+if (skip(!IsWinPE(), "…requires an installed OS, not WinPE\n"))  return;
+TestAllInformation();          /* also detects the filesystem */
+if (skip(g_Filesystem != Unknown, "…requires a FAT32 or NTFS SystemRoot backing store\n")) return;
+TestRelativeNames();
+TestQueryAttributesMissing();
+TestSharedCacheMap();
+TestReadAfterSmallWrites();
+TestCachedReadCleanup();
+```
+
+`g_Filesystem` is set by probing `\SystemRoot\system32\ntoskrnl.exe` and classifying it as `NTFS`, `FAT32`
+or `Unknown`.  **`Unknown` is the skip**, so an F2FS root would run exactly one function and then retire.
+Pointing it at this driver means three changes, in increasing order of honesty:
+
+1. classify F2FS (a `FSType` member and a branch in the detection), and
+2. decide what `Unknown` means -- it exists because the *path matrix* expectations differ per filesystem, not
+   because F2FS is unknown;
+3. accept that the last three cases are **cache manager** tests (`TestSharedCacheMap`,
+   `TestReadAfterSmallWrites`, `TestCachedReadCleanup`) and this driver has no cache manager: it is
+   write-through with no `Cc` involvement.  Those cases should be studied for what they assert and then
+   *declared inapplicable*, not silently passed.
+
+That leaves two functions that are worth more than anything we would write ourselves:
+
+* **`TestAllInformation`** -- the `FILE_ALL_INFORMATION` query matrix.  This is the class-coverage surface
+  where two of the night's bugs lived (`FileAttributeTagInformation` for `DeleteFile`, class 7 for free
+  space), and it enumerates the sub-classes a driver should answer.
+* **`TestRelativeNames`** -- opens with `FILE_OBJECT.RelatedFileObject` and a name relative to it.
+
+### `TestRelativeNames` would find a hole on its first run
+
+`IRP_MJ_CREATE` with a non-null `RelatedFileObject` is **refused today**:
+
+```rust
+// crates/f2fs-nt/src/dispatch.rs:159
+if !related.is_null() {
+    // A relative name means "relative to the directory this handle is open on", and this
+    // driver does not track that yet.  Resolving it against the volume root instead would
+    // open a different file than the caller named.
+    return unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) };
+}
+```
+
+So this is not a test that *might* find something: it is a documented refusal that no guest probe has ever
+pressed on, because the probes all used absolute DOS paths.  It is also the reason `FileRenameInformation`
+refuses a non-null `RootDirectory` (`26c0908`): the same missing feature, reached from the other side.
+
+## The user-mode side is where the recent work gets checked
+
+`apitests/kernel32/FindFiles.c` is the most valuable suite in the tree for the code that changed on
+2026-10-28, because it is exactly the surface of the four directory defects: `FindFirstFile` asking for one
+entry at a time, the wildcard codes, the filtered cursor, and `ERROR_FILE_NOT_FOUND` versus
+`ERROR_NO_MORE_FILES`.  Our evidence for those is eight hand-written probes; theirs is a maintained test.
+
+`LockFileEx.c` will fail, and should: byte-range locks are `IRP_MJ_LOCK_CONTROL`, not implemented, and
+`docs/nt-integration.md` lists it as an unimplemented major.
+
+## How to point them at an F2FS volume
+
+Both suites want a *path*, and both currently get it implicitly:
+
+* the kmtest reads `\SystemRoot` and `C:\` as constants (e.g. the name matrix at `IoFilesystem.c:422`, `:456`);
+* the apitests use whatever directory they are invoked in, with `TestDirectory` as the override used by
+  `apitests/sandbox/helper.c` and `kmtests/kernel32/kernel32_drv.c`.
+
+So the smallest honest change is to parameterise the kmtest's volume (`C:` and `\SystemRoot` become variables
+set from a test parameter) and to run the apitests with `TestDirectory=D:\`.  That is a change to *their*
+tree, which is a conversation with LiberNT rather than something to do unilaterally -- and it is the right
+kind of contribution to offer, because it turns our eight probes into their maintained suite.
+
+## What this plan does not claim
+
+Nothing here has been executed against F2FS.  The inventory and the code references are from the tree; the
+"would find" statements are about code paths that are *refused in the source*, which is a weaker and safer
+claim than a test result.  When any of it runs, the results belong in `docs/vm-evidence.md` as a dated round.

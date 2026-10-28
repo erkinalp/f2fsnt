@@ -7,7 +7,8 @@ An F2FS filesystem for Windows NT and ReactOS, written from scratch in
 idiomatic Rust against the Linux reference implementation.
 
 See `docs/vm-evidence.md` for the runtime transcript that backs the driver claims, `docs/windows11-bringup.md`
-for the checklist to get the driver loaded on Windows at all (it has never been), `docs/nt-integration.md` for the driver, partition/volume and
+for the checklist to get the driver loaded on Windows at all (it has never been), `docs/rosautotest-plan.md`
+for which of LiberNT's existing file tests can be pointed at this driver, `docs/nt-integration.md` for the driver, partition/volume and
 ReactOS-`\WINDOWS` design, and `docs/verification.md` for what is verified and
 what is not.  Licensing and attribution: see `NOTICE`.
 
