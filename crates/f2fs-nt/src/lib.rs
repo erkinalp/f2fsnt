@@ -69,16 +69,65 @@ pub mod info;
 pub mod irp;
 pub mod path;
 pub mod perform;
-/// The measured NT structures, one module per architecture.
+/// The measured NT structures, **one module per ABI** -- and a build failure for anything else.
 ///
-/// `#[path]` rather than a `#[cfg]` inside one file, so each architecture's numbers live together
-/// and a diff of one cannot be mistaken for the other's.
-#[cfg(target_pointer_width = "64")]
+/// `#[path]` rather than a `#[cfg]` inside one file, so each ABI's numbers live together and a diff of one
+/// cannot be mistaken for the other's.
+///
+/// # Why the ABI and not the pointer width
+///
+/// This module used to select on `target_pointer_width`, which was true for the two targets that existed
+/// (i386 and everything 64-bit) and became a trap as soon as a third was contemplated: a 64-bit ARM or
+/// RISC-V build would have **silently** received the x86-64 numbers.  For ARM64 that is right by argument
+/// rather than by accident -- Windows's ARM64 target is the same **LLP64** ABI, so every field this module
+/// describes has the same size and alignment -- but "right by a good argument" and "right by measurement"
+/// are different claims, and the argument stops holding the moment `long` is eight bytes.
+///
+/// That is not hypothetical: LiberNT's `xdk/ntbasedef.h:370` is `typedef unsigned long ULONG`, so on an
+/// LP64 target `ULONG` doubles and every structure here changes shape.  RISC-V has no Windows ABI to
+/// inherit, so it is exactly the case where the answer is unknown rather than assumed.
+///
+/// Hence: the list below is **closed**.  An architecture that is not in it does not get a guess -- it gets
+/// a compile error that names the problem, so the person adding a fourth target learns it here instead of
+/// from a filesystem that reads every field at the wrong offset.
+///
+/// 64-bit Windows ABI: x86-64, and aarch64 because Windows-on-ARM64 is LLP64 with the same alignment rules
+/// for the types these structures contain (`target_arch = "aarch64"` under `target_os = "windows"`).
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "windows"),
+))]
 #[path = "measured_x64.rs"]
 pub mod measured;
-#[cfg(target_pointer_width = "32")]
+
+/// 32-bit Windows ABI: x86 only.  `target_pointer_width = "32"` on another architecture (32-bit ARM) would
+/// have been silently accepted here before, and AAPCS32 does not align these types as i386 does.
+#[cfg(all(target_arch = "x86", target_pointer_width = "32"))]
 #[path = "measured_i386.rs"]
 pub mod measured;
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "windows"),
+    all(target_arch = "x86", target_pointer_width = "32"),
+)))]
+compile_error!(
+    "f2fs-nt: no measured NT layout for this target, and none can be guessed.\n\
+     \n\
+     The structures this driver reads (IRP, IO_STACK_LOCATION, FILE_OBJECT, ...) are laid out by the\n\
+     target's C ABI, and this crate carries only the tables that were measured with a compiler:\n\
+     \n\
+       * i386 / x86 (32-bit Windows ABI)      -> measured_i386.rs\n\
+       * x86_64, and aarch64 on Windows        -> measured_x64.rs  (both LLP64)\n\
+     \n\
+     To add this target: compile a probe like tools/nt-offsets/off.c with the target's own C compiler\n\
+     against the *target's own* kernel headers, emit the same constants, and add measured_<abi>.rs with\n\
+     a branch in this file.  Do not reuse a table because the pointer width matches.\n\
+     \n\
+     For a RISC-V or 32-bit ARM target, check sizeof(long) and sizeof(ULONG) first: if long is eight\n\
+     bytes then ULONG is eight too, every structure containing one changes shape, and the table has to\n\
+     be measured rather than inherited."
+);
 
 pub mod pool;
 pub mod query;
