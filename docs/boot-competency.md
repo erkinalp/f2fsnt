@@ -58,11 +58,31 @@ So the reproducer had to be the writer's own pattern, and three increasingly fai
 | `mkfs.f2fs` start, same, writer per request, commit per file | clean |
 | `mkfs.f2fs` start, **a writer per request with a commit per create, per 64 KiB write and per `SetEndOfFile`** | clean |
 
-The last one is the closest model of write-through, and it is `[Ok]` on every line.  The drift therefore comes
-from something the *driver* does that these do not, and the suspects are now specific rather than general: the
-read path a copy performs after each file, the commit `cleanup` makes on close, the clean-shutdown path, and
-`FILE_OVERWRITE_IF` (the trace shows the guest's copy using dispositions 2 and 5, where a recreate may free and
-re-allocate).  Host-measured, the copy pattern is sound; guest-only, it is not.
+The last one is the closest model of write-through, and it is `[Ok]` on every line.
+
+**A tiny dataset showed that the drift is structural, not proportional to data.**  `--many 1 --max-size 1024`:
+13 files, 4004 bytes, 14 directories, 28 inodes.  Our reader reports 99 live blocks from the checkpoint *and* 99
+from the SIT, so our own audit passes; `fsck`'s first run says `[Fail] [0x2b]` -- 43.  So the reference and this
+driver disagree about the **SIT content itself**, not merely about a counter, and the disagreement is present on a
+volume with four kilobytes of data in it.
+
+**And a trap worth writing down, because it cost an hour of circles:** `fsck.f2fs -f` *repairs* what it finds.  Run
+it a second time on the same copy and every line is `[Ok]` -- with `valid_block_count [0x2b]`, the value it just
+wrote.  Every reading after the first is of a **repaired** volume, and I briefly concluded from one that the
+volume was clean and from another that our counter was over-counting.  The rule this project already had --
+never measure through an editing tool -- applies to `fsck` too: copy, run once, read that output, discard.
+
+What the first run says, on the unrepaired image:
+
+* our checkpoint says 99 live blocks, and our `Sit::load` agrees with it;
+* `fsck` computes 43 and calls the SIT bitmap wrong, then rewrites the checkpoint to 43.
+
+Since both of our halves agree with each other and disagree with the reference, the next question is not about
+counters at all: **does this driver write the SIT to the blocks and copies the reference reads?**  `sit_addr` takes
+the checkpoint's per-block copy bit; a wrong bit, a wrong block index, or a wrong `SIT_ENTRY_PER_BLOCK` would make
+our writer's SIT invisible to `fsck` while remaining self-consistent to our own reader -- the consistent-but-wrong
+pair this project keeps meeting.  That comparison (our `sit_addr` against the reference's, on a volume where the
+two differ) is the next measurement, and it is a one-file experiment rather than a guest round.
 | DOS attributes stored or refused | `COPY`/installers set them; silently dropping one is the class of defect that lands on the OS author | probe: `SetFileAttributes` → `GetFileAttributes` round trip |
 | the full dataset (326 files, ~10 MB) completes | a system volume holds far more than the 26-file subset | `scripts/torture/run.sh` without `--many`, `verify.py` pass |
 
