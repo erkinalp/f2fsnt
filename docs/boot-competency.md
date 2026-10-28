@@ -116,6 +116,27 @@ two differ) is the next measurement, and it is a one-file experiment rather than
 
 ## Phase B -- byte-range locks
 
+**Gathered for the implementation, read from the reference rather than assumed:**
+
+* the kernel exports all seven calls (`ntoskrnl.spec`): `FsRtlAllocateFileLock` (202), `FsRtlFastCheckLockForRead`
+  (231), `FsRtlFastCheckLockForWrite` (232), `FsRtlFreeFileLock` (237), `FsRtlInitializeFileLock` (252),
+  `FsRtlProcessFileLock` (306), `FsRtlUninitializeFileLock` (327);
+* **`FsRtlFastCheckLockForRead`/`ForWrite` return TRUE when the I/O is allowed** -- read from
+  `ntoskrnl/fsrtl/filelock.c:895-960`: the no-conflict path returns TRUE, and a found lock returns TRUE when its
+  key and process match the caller's.  A driver that inverted that would refuse every unlocked read;
+* the requesting process comes from `IoGetCurrentProcess()`, and it must be passed to the check as well as the file
+  object, because the lock is per (process, file object, range, shared/exclusive) and not per handle;
+* the table is per **inode**, which is what fastfat's FCB does: two handles on one file must see one lock state, and
+  closing a handle must release only that file object's locks (`FsRtlUninitializeFileLock` on the last close);
+* `IRP_MJ_LOCK_CONTROL` (0x11) is already recorded in `majors.rs` as a scaffold with exactly this intent, so the
+  honesty table moves with the code rather than ahead of it;
+* the guest's `LockFileEx`/`UnlockFileEx` check (`scripts/torture/guest/torture.c`, stage `lock`) is the measurement,
+  and today it is the only failure in the ordinary-program suite (32 of 33).
+
+What is still needed before code: the `Parameters.LockControl` offsets (length, key, byte offset, flags) from
+`tools/nt-offsets/off.c`, because this driver reads stack-location fields by measured offset and refuses to guess.
+
+
 | item | why it blocks a boot | how it is measured |
 | --- | --- | --- |
 | `IRP_MJ_LOCK_CONTROL` via the FsRtl `FILE_LOCK` package, one table **per inode** (fastfat's FCB), enforced in read/write with the file object and the requesting process | services and installers that lock before rewriting a file fail without it | probe `LockFileEx`/`UnlockFileEx`, and a second handle's write conflicting |
