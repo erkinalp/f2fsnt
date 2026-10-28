@@ -692,13 +692,34 @@ pub fn query_security(
     {
         Some(stored) => stored,
         None => {
-            let descriptor = crate::security::Descriptor::from_mode(
-                inode.mode(),
-                inode.uid(),
-                inode.gid(),
-                inode.is_dir(),
-            );
-            descriptor.encode().0
+            // **The POSIX ACL is the second source.**  A volume whose ACL was written by Linux has a DACL
+            // that the mode bits only approximate -- named users and a mask do not fit in nine bits -- so
+            // the ACL is read first and projected into a descriptor.  Only when there is no ACL either does
+            // the answer fall back to the mode projection, which is the weakest of the three but always
+            // available.
+            let acl = fs
+                .xattr(&inode, b"system.posix_acl_access")
+                .map_err(map_error)?;
+            let from_acl = acl.and_then(|raw| {
+                let acl = f2fs_core::acl::PosixAcl::parse(&raw).ok()?;
+                let owner = f2fs_core::ntsec::Sid::unix_uid(inode.uid());
+                let group = f2fs_core::ntsec::Sid::unix_gid(inode.gid());
+                f2fs_core::ntsec::acl_to_sd(&acl, &owner, &group)
+                    .ok()
+                    .and_then(|sd| sd.encode().ok())
+            });
+            match from_acl {
+                Some(bytes) => bytes,
+                None => {
+                    let descriptor = crate::security::Descriptor::from_mode(
+                        inode.mode(),
+                        inode.uid(),
+                        inode.gid(),
+                        inode.is_dir(),
+                    );
+                    descriptor.encode().0
+                }
+            }
         }
     };
     if bytes.len() > buffer.len() {
@@ -1630,6 +1651,55 @@ mod tests {
                 "an ACE still names the owner the header no longer declares"
             );
         }
+    }
+
+    /// A query reads the POSIX ACL before it falls back to the mode projection.
+    ///
+    /// The discriminator is a **named user**: no arrangement of nine mode bits can produce an ACE for a
+    /// second identity, so if the ACL is read the ACE is there and if it is not, it cannot be.  This is the
+    /// "read both" half of the design -- a volume whose ACL was written by Linux answers with that ACL
+    /// rather than with an approximation of it.
+    #[test]
+    fn a_query_reads_the_posix_acl_before_falling_back_to_the_mode() {
+        use f2fs_core::acl::{
+            AclEntry, PosixAcl, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_READ, ACL_UNDEFINED_ID, ACL_USER,
+            ACL_USER_OBJ, ACL_WRITE,
+        };
+        let state = state();
+        let acl = PosixAcl {
+            entries: alloc::vec![
+                AclEntry::named(ACL_USER_OBJ, ACL_READ | ACL_WRITE, ACL_UNDEFINED_ID),
+                AclEntry::named(ACL_USER, ACL_READ, 1000),
+                AclEntry::named(ACL_GROUP_OBJ, ACL_READ, ACL_UNDEFINED_ID),
+                AclEntry::named(ACL_MASK, ACL_READ, ACL_UNDEFINED_ID),
+                AclEntry::named(ACL_OTHER, 0, ACL_UNDEFINED_ID),
+            ],
+        };
+        {
+            let mount = state.volume.mount.as_ref().expect("mounted");
+            let mut writer = open_writer(mount.device()).expect("writer");
+            writer
+                .set_xattr(
+                    3,
+                    f2fs_core::xattr::INDEX_POSIX_ACL_ACCESS,
+                    b"",
+                    &acl.encode(),
+                )
+                .expect("write the acl");
+            writer.commit().expect("commit");
+        }
+
+        let mut buffer = [0u8; 1024];
+        let n = query_security(&state, 3, &mut buffer).expect("the query answers");
+        let sd = f2fs_core::ntsec::SecurityDescriptor::parse(&buffer[..n])
+            .expect("the answer is a descriptor");
+        let named = f2fs_core::ntsec::Sid::unix_uid(1000);
+        assert!(
+            sd.dacl
+                .as_ref()
+                .is_some_and(|aces| aces.iter().any(|ace| ace.sid == named)),
+            "the named user from the ACL is in the descriptor; nine mode bits could not produce it"
+        );
     }
 
     /// A mask that does not name a part does not touch it.
