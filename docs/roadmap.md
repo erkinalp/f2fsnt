@@ -306,6 +306,28 @@ That also means the probe's `guest_files_ok_out 26` was reporting 26 byte counts
 files whose bytes were zeros -- which is exactly the instrument hole recorded above, observed rather than
 predicted.
 
+### The MDL hole is now a mechanism, not just a defect
+
+"Why is the content zeros rather than the data?" has one candidate that produces exactly that: the buffer the
+driver hands the writer contains zeros while its **length is right**.  `Writer::write_at` derives the size from
+`offset + data.len()`, so a zero-filled buffer of the right length gives **correct sizes and zero payloads** --
+precisely what 25 of 26 files show.
+
+`irp::buffer_of` gets there honestly: when `IRP_BUFFERED_IO` is clear it uses `UserBuffer`, and the driver never
+reads `MdlAddress`.  For a direct, unbuffered request the bytes live behind the MDL; `UserBuffer` is a *user*
+virtual address, valid only while the requesting thread's context is current.  A write handled in any other
+context reads unmapped or unrelated memory -- and zeros are what that most often yields.
+
+The fix is small, and the reason it has **not** been written is the more important half: it needs `MdlAddress` at
+its own *measured* offset, and this tree's IRP offsets are measured rather than remembered
+(`measured_x64.rs`, `measured_i386.rs`).  Adding one from recollection is exactly the mistake that produced the
+`objattr24` defect -- a struct short two fields, a registry read that silently never returned, a write-back mode
+that never switched on and looked just like an unconfigured volume.  So the next step is a measurement: extend
+the offset tool's report with the MDL field on both targets, then read it rather than assume it.
+
+Until then this stays a hypothesis with a mechanism, which is worth more than the previous "the device path" --
+it is testable, it explains the symptom exactly, and it is the only candidate left that does.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
