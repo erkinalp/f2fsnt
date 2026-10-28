@@ -184,10 +184,35 @@ digests: **`C:\STARTUP-IN.LOG` was empty** -- the copy-in tool produced no outpu
 found 26 entries with correct sizes. A tool that never logged is a tool that may never have run, and files
 whose sizes are right and whose bytes are zero are what a *create* leaves behind, not what a write leaves.
 
-So before another driver theory: run the **same 26-file dataset with `--write-mode 0`**. If it fails the same
-way, the harness is broken for this dataset (and the earlier passing rounds used a different one) and no part
-of the last two rounds' conclusion about write-back survives. If it passes, the driver is implicated and the
-next step is the raw-block read.
+**The control settles it.** The same 26-file dataset with `--write-mode 0`:
+
+    write mode=write-through (parameter present, not 1)
+    verify-d-after1-1: OK: 26 files, 244566 bytes, every digest matches
+
+So the harness is sound, the dataset is sound, the switch works in both directions, and **write-back really
+loses every payload while keeping every size**.  The earlier rounds' conclusion survives its control.
+
+The host cannot reproduce it, and that is now informative rather than frustrating:
+
+| host reproduction | result |
+|---|---|
+| one 16 KiB write, cleanup, remount | passes |
+| four 16 KiB writes, successive offsets | passes |
+| four 64 KiB writes (the guest's chunk) | passes |
+| **26 creates interleaved with 26 deferred writes** (the guest's shape) | passes |
+
+Four shapes, including the exact chunk size and the exact interleaving, all publish byte-exact content through
+`VecDevice`.  What the host does not model is the **device**: the guest goes through `IrpBlockDevice`, which
+issues real read/write IRPs, while every host test uses an in-memory device that completes synchronously.
+
+So the standing hypothesis is an **ordering or completion bug in the driver's device path** -- a data-block write
+that is issued and not awaited, or awaited in the wrong order relative to the commit.  Write-through would hide
+it: the commit-per-write cadence gives every write time to land, and write-back removes that slack.  That is
+exactly the shape of a defect that passes 117 host tests and loses data on one guest run.
+
+The next experiment is therefore on the guest, not here: a write-back run with a **single** large file (so
+interleaving cannot be the explanation), checking whether its payload survives; and a counter of
+`write_block` calls against blocks the inode names.
 
 Two facts that make this a real refactor rather than a rename:
 

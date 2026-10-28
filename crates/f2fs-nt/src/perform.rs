@@ -2879,4 +2879,40 @@ mod tests {
             );
         }
     }
+
+    /// The guest's actual shape: **26 files**, each created and then written, one writer throughout.
+    ///
+    /// Every create commits (`Durability::Now`) and every write defers, so each create is also the publication
+    /// point for the previous file's data.  That interleaving is what no host test covered: the write-through
+    /// control on the same 26-file dataset passes, and write-back loses every payload while keeping every size,
+    /// which is what a commit that advances metadata without the data behind it would look like.
+    #[test]
+    fn many_creates_interleaved_with_deferred_writes_all_survive_cleanup() {
+        let (mut state, _ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        let chunk: alloc::vec::Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let mut made = alloc::vec::Vec::new();
+        for index in 0..26u32 {
+            let name = alloc::format!("/f{index:02}.bin");
+            let (action, step) =
+                create::decide(FILE_OPEN_IF, 0, Presence::Missing).expect("a decision");
+            let outcome = create(&mut state, &name, action, step, 0).expect("create");
+            // The payload differs per file, so a mixed-up block cannot pass by coincidence.
+            let mut payload = chunk.clone();
+            payload[0] = index as u8;
+            write(&mut state, outcome.ino, 0, &payload, false).expect("write");
+            made.push((outcome.ino, payload));
+        }
+        cleanup(&mut state).expect("cleanup commits");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        for (index, (ino, payload)) in made.iter().enumerate() {
+            let inode = fresh.inode(*ino).expect("inode");
+            assert_eq!(inode.size(), payload.len() as u64, "file {index}: size");
+            let mut buf = alloc::vec![0u8; payload.len()];
+            let n = fresh.read(&inode, 0, &mut buf).expect("read");
+            assert_eq!(&buf[..n], &payload[..], "file {index}: content");
+        }
+    }
 }
