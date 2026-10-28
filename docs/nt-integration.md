@@ -259,8 +259,12 @@ driver must support, at minimum:
 * **`IRP_MJ_SHUTDOWN`** — flush the checkpoint so the volume is cleanly unmounted
   (`CP_UMOUNT_FLAG`), which our core already models.
 * **Registry and event-log workloads** — many small synchronous writes, renames
-  (`IRP_MJ_SET_INFORMATION`/`FileRenameInformation`) and hard links, which F2FS
-  supports natively.
+  (`IRP_MJ_SET_INFORMATION`/`FileRenameInformation`) and hard links (`FileLinkInformation`).  Both classes are
+  **served** now (`26c0908` rename, `2a5045a` link) and neither has run on a guest; the workload they are
+  named for is still unmeasured.  A hard link writes the shape the Linux driver writes -- one more dentry
+  for the same inode plus `i_links` -- and `a_hard_link_reproduces_the_shape_sload_writes` checks it by
+  taking a `sload.f2fs`-made volume, removing one name, putting it back through our writer and asking
+  `fsck.f2fs`.
 * **No ADS, no object IDs, no compression.**
 
 ---
