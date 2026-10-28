@@ -769,7 +769,12 @@ static int copy_one(const wchar_t *src_root, const wchar_t *dst_root, const char
     if (!failed) {
         wchar_t rpath[PATH_CAP];
         HANDLE back = INVALID_HANDLE_VALUE;
-        unsigned src_crc = 0, dst_crc = 0;
+        /* **No `src_crc` here.**  Declaring one shadowed the checksum accumulated during the copy, so the
+         * comparison ran `~0` against the destination's real CRC and every file failed -- including the
+         * zero-byte one, where both sides are zero and cannot differ.  A shadowing declaration inside the block
+         * that uses it is the kind of mistake no compiler warns about and no review catches, which is why the
+         * empty file is the check's own canary: it must always pass. */
+        unsigned dst_crc = 0;
         join_path(rpath, PATH_CAP, dst_root, rel, 2);
         back = CreateFileW(rpath, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (back == INVALID_HANDLE_VALUE) {
