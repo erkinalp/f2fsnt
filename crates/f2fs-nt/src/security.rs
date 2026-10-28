@@ -458,4 +458,5 @@ mod tests {
         let back = parse(&bytes).expect("parses");
         assert_eq!(back.mode, 0o707, "the other class gets rwx, not the owner's bits");
     }
+
 }

@@ -574,27 +574,79 @@ pub fn set_security(
         writer.commit().map_err(map_error)?;
     }
 
-    // The NT half: the caller's descriptor, stored verbatim -- but **only when the mask names every part
-    // this driver applies**.  The reason is a real limitation, not caution: the stored descriptor carries
-    // its own owner and group, and a partial set (the common `DACL_SECURITY_INFORMATION` alone) would then
-    // have QUERY reporting an owner the inode never received.  Merging a partial descriptor into the stored
-    // one means rewriting the owner/group SIDs inside a self-relative structure, which needs a descriptor
-    // *decoder* this crate does not have yet -- `security::parse` reduces to mode/uid/gid and discards the
-    // ACE list.  Until that exists, a partial set falls back to the mode projection, which is what this
-    // driver did for every set before today.
-    let full = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
-    if information & full == full {
-        let mut writer = open_writer(mount.device()).map_err(map_error)?;
-        writer
-            .set_xattr(
-                ino,
-                f2fs_core::xattr::INDEX_TRUSTED,
-                SECURITY_DESCRIPTOR_SUFFIX,
-                descriptor,
-            )
-            .map_err(map_error)?;
-        writer.commit().map_err(map_error)?;
-    }
+    // **The NT half: the caller's descriptor, with the owner and group renamed to the inode's.**
+    //
+    // Ownership lives in `i_uid`/`i_gid`, so the stored descriptor's owner and group become their RFC 2307
+    // form (`S-1-22-1-<uid>`, `S-1-22-2-<gid>`) -- the only identity a POSIX filesystem can carry, and the
+    // one WSL1/Interix/Samba present.  Everything else the caller sent is preserved: ACE order, types,
+    // masks, flags and *other* trustees go through `ntsec::SecurityDescriptor` untouched.
+    //
+    // **The rename has to be global, not just the header.**  An ACE that names the old owner is a reference
+    // to the header's owner; substituting the header alone leaves an ACE naming a trustee the descriptor no
+    // longer declares, and the NT-side parser refuses exactly that as unrepresentable.  Measured: it came
+    // back as `UnrepresentableAce` with the ACE bytes identical and only the two SID subauthorities changed.
+    // So the substitution is applied to every ACE whose SID equals the old owner or group.
+    //
+    // A consumer that reads only the DACL sees no change; one that compares an ACE's trustee to the owner
+    // sees them agree, which is the invariant the descriptor is supposed to keep.
+    let caller = f2fs_core::ntsec::SecurityDescriptor::parse(descriptor)
+        .map_err(|_| status::STATUS_INVALID_SECURITY_DESCR)?;
+    let stored = {
+        let fs = mount.open()?;
+        let inode = fs.inode(ino).map_err(map_error)?;
+        fs.xattr(&inode, SECURITY_DESCRIPTOR_XATTR).map_err(map_error)?
+    };
+    let base = stored
+        .as_deref()
+        .and_then(|bytes| f2fs_core::ntsec::SecurityDescriptor::parse(bytes).ok());
+    let (uid_now, gid_now) = {
+        let fs = mount.open()?;
+        let inode = fs.inode(ino).map_err(map_error)?;
+        (inode.uid(), inode.gid())
+    };
+    let new_owner = f2fs_core::ntsec::Sid::unix_uid(uid_now);
+    let new_group = f2fs_core::ntsec::Sid::unix_gid(gid_now);
+    // The DACL: the caller's when the mask names one, otherwise whatever is stored (and the caller's as the
+    // last resort, when nothing is).
+    let dacl = if information & DACL_SECURITY_INFORMATION != 0 {
+        caller.dacl.clone()
+    } else {
+        base.as_ref().and_then(|b| b.dacl.clone()).or(caller.dacl.clone())
+    };
+    // Rename the trustee everywhere it is referenced, using the descriptor the ACEs came from.
+    let source = if information & DACL_SECURITY_INFORMATION != 0 {
+        &caller
+    } else {
+        base.as_ref().unwrap_or(&caller)
+    };
+    let remap = |sid: &f2fs_core::ntsec::Sid| -> f2fs_core::ntsec::Sid {
+        if source.owner.as_ref() == Some(sid) {
+            new_owner.clone()
+        } else if source.group.as_ref() == Some(sid) {
+            new_group.clone()
+        } else {
+            sid.clone()
+        }
+    };
+    let dacl = dacl.map(|aces| {
+        aces.into_iter()
+            .map(|mut ace| {
+                ace.sid = remap(&ace.sid);
+                ace
+            })
+            .collect::<Vec<_>>()
+    });
+    let merged = f2fs_core::ntsec::SecurityDescriptor {
+        owner: Some(new_owner),
+        group: Some(new_group),
+        dacl,
+    };
+    let bytes = merged.encode().map_err(map_error)?;
+    let mut writer = open_writer(mount.device()).map_err(map_error)?;
+    writer
+        .set_xattr(ino, f2fs_core::xattr::INDEX_TRUSTED, SECURITY_DESCRIPTOR_SUFFIX, &bytes)
+        .map_err(map_error)?;
+    writer.commit().map_err(map_error)?;
     Ok(())
 }
 
@@ -1541,6 +1593,43 @@ mod tests {
         assert_eq!(acl.entry(f2fs_core::acl::ACL_USER_OBJ).map(|e| e.perm), Some(0o6));
         assert_eq!(acl.entry(f2fs_core::acl::ACL_GROUP_OBJ).map(|e| e.perm), Some(0o4));
         assert_eq!(acl.entry(f2fs_core::acl::ACL_OTHER).map(|e| e.perm), Some(0o0));
+    }
+
+    /// A partial set stores a **self-consistent** descriptor: the owner is renamed everywhere it is named.
+    ///
+    /// Measured while building this: substituting only the header's owner left ACEs naming a trustee the
+    /// descriptor no longer declared, and the NT-side parser refused the result as `UnrepresentableAce` --
+    /// with the ACE bytes byte-identical and only the two SID subauthorities changed.  The stored descriptor
+    /// therefore has to rename the owner and group in every ACE that references them, or it describes a
+    /// file whose own DACL refers to somebody else.
+    #[test]
+    fn a_partial_set_renames_the_owner_everywhere_it_is_named() {
+        use f2fs_core::ntsec::{SecurityDescriptor as CoreSd, Sid as CoreSid};
+        let mut state = state();
+        // The caller's descriptor names uid 7 and gid 8; the inode's owner is whatever format gave the root.
+        let (bytes, _) = crate::security::Descriptor::from_mode(0o600, 7, 8, false).encode();
+        set_security(&state, 3, DACL_SECURITY_INFORMATION, &bytes).expect("applies");
+
+        let mount = state.volume.mount.as_ref().expect("still mounted");
+        let fs = mount.open().expect("fresh view");
+        let inode = fs.inode(3).expect("inode");
+        let stored = fs
+            .xattr(&inode, SECURITY_DESCRIPTOR_XATTR)
+            .expect("read")
+            .expect("a DACL set stores a descriptor");
+        let sd = CoreSd::parse(&stored).expect("the stored descriptor parses");
+
+        // The header names the inode's owner, not the caller's.
+        assert_eq!(sd.owner, Some(CoreSid::unix_uid(u32::from(inode.uid()))), "owner from the inode");
+        // And no ACE still names the caller's uid -- that is the invariant whose absence made the
+        // descriptor unrepresentable.
+        let caller_owner = CoreSid::unix_uid(7);
+        if let Some(aces) = &sd.dacl {
+            assert!(
+                aces.iter().all(|ace| ace.sid != caller_owner),
+                "an ACE still names the owner the header no longer declares"
+            );
+        }
     }
 
     /// A mask that does not name a part does not touch it.
