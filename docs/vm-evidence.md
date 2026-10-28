@@ -5699,3 +5699,9 @@ after the second directory where 6 exist) and passes with it, and the SIT it che
 Why this survived so long: **every host mimic committed once**, and the guest's write-through mode commits on
 *every request*.  A test that cannot fail is not evidence -- and neither is a test whose commit pattern differs
 from the mode under test.
+
+**Guest confirmation, round `wb-r52/run-20261028T200155Z`** (write-back, 26 files, the RW suite): `fsck.f2fs`
+reports **every check `[Ok]`**, including `valid_block_count matching with CP [0x75]` -- and 117 is simply the
+correct count in hex, which is what the "0x75" in every earlier round had been pointing at: the *right* number in
+the *wrong* place, or rather the right number where our broken counter had said 186.  The ordinary-program suite is
+30 of 31 (byte-range locks remain), six host verifications pass, both shutdowns clean.
