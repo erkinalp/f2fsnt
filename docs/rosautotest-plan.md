@@ -15,7 +15,7 @@ owed.
 |---|---|---|
 | `kmtests/ntos_io/IoFilesystem.c` | an FSD, through the kernel API: the `FILE_ALL_INFORMATION` matrix, relative names, query-attributes-missing, and three cache-manager cases | **the one worth adapting** -- but it currently *skips* a third filesystem (below) |
 | `kmtests/ntos_io/IoCreateFile.c` | `IoCreateFile`/object-manager path parsing against the system volume | partly; it is about name parsing, not about a foreign volume |
-| `apitests/kernel32/FindFiles.c` | `FindFirstFile`/`FindNextFile` semantics | **yes, directly** -- it exercises exactly the code path that took four fixes in `docs/vm-evidence.md` |
+| `apitests/kernel32/FindFiles.c` | `FindFirstFile`/`FindNextFile` **path and pattern validity**, on `C:` | **no, not as it stands**: it `SetCurrentDirectory("C:\\")` in its own bodies (20 calls) and assumes the OS directory is "of the form `C:\OSDir`" |
 | `apitests/kernel32/LockFileEx.c` | `IRP_MJ_LOCK_CONTROL` | yes, and it will fail: byte-range locks are not implemented |
 | `apitests/kernel32/{GetTempFileName,GetModuleFileName}.c` | Win32 helpers, little FSD surface | marginal |
 | `kmtests/ntos_fsrtl`, `novp_fsrtl` | `FsRtl*` library routines | **no** -- kernel library, not an FSD |
@@ -92,12 +92,30 @@ So this is not a test that *might* find something: it is a documented refusal th
 pressed on, because the probes all used absolute DOS paths.  It is also the reason `FileRenameInformation`
 refuses a non-null `RootDirectory` (`26c0908`): the same missing feature, reached from the other side.
 
-## The user-mode side is where the recent work gets checked
+## The honest answer to "which of these test our driver": none
 
-`apitests/kernel32/FindFiles.c` is the most valuable suite in the tree for the code that changed on
-2026-10-28, because it is exactly the surface of the four directory defects: `FindFirstFile` asking for one
-entry at a time, the wildcard codes, the filtered cursor, and `ERROR_FILE_NOT_FOUND` versus
-`ERROR_NO_MORE_FILES`.  Our evidence for those is eight hand-written probes; theirs is a maintained test.
+Read the suites' own bodies and the pattern is the same as `IoFilesystem`'s: **they target the system volume.**
+`FindFiles.c` changes the current directory to `C:\` in its own test functions (20 calls: `:132`, `:177`,
+`:323`, and the wide variants), and its assertions are largely a *path and pattern validity* matrix --
+`C:\foobar\system32\..\*`, `\nul\*`, `\system32\..\*` -- rather than an enumeration of a volume it was handed.
+`LockFileEx.c` needs a file it creates where it runs.  `IoFilesystem.c` opens `\SystemRoot` throughout.
+
+So a pass from any of them today is a statement about **NTFS on `C:`**, and counts as no evidence about this
+driver.  That is not a criticism of the tests -- a suite in a tree with one volume tests that volume -- but it
+does mean "reuse the existing file tests" is not a matter of pointing them somewhere.
+
+**The way it *does* work is the other direction:** make F2FS the *system* volume, and every one of these suites
+becomes a test of it without an edit.  That is exactly what `contrib/freeldr-f2fs/` and PR #103 are for -- a
+boot-stage F2FS reader so an install can live on F2FS.  The test suite we want to reuse is, by construction, a
+test of the boot volume, which makes the boot reader the prerequisite for using it rather than an unrelated
+deliverable.
+
+If someone would rather parameterise a suite instead, it is a per-test edit (the volume is baked into the
+bodies, not into a variable), and the expectations have to be re-derived for a data volume rather than copied.
+
+What we can say about the directory work from 2026-10-28 is therefore still what our own probes say: eight
+hand-written ones, recorded in `docs/vm-evidence.md`, not a maintained suite.  That is a weaker footing, and
+the plan should not pretend otherwise.
 
 `LockFileEx.c` will fail, and should: byte-range locks are `IRP_MJ_LOCK_CONTROL`, not implemented, and
 `docs/nt-integration.md` lists it as an unimplemented major.
