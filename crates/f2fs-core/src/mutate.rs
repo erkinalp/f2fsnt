@@ -295,6 +295,10 @@ if group < 2 {
 /// NT's convention is that a zero timestamp means "unchanged", which is why every field is optional
 /// here: `SetFileTime` may name only the access time, and writing the other two from zeros would move a
 /// file's timestamps to 1601.
+///
+/// **The resolution is one second.**  An F2FS inode carries seconds *and* a nanosecond field, and this
+/// writer populates only the seconds, so a caller's sub-second part is lost.  That is recorded here rather
+/// than discovered later: filling the nanosecond fields is what would fix it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BasicChange {
     /// `LastAccessTime`, in Unix seconds.

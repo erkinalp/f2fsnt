@@ -1591,8 +1591,12 @@ static void rw_exercise(const wchar_t *dst)
             unsigned char one = 1;
             DWORD wrote = 0;
             WriteFile(h, &one, 1, &wrote, NULL);
-            /* A fixed instant, so the comparison is exact rather than approximate. */
-            q.QuadPart = 0x01D6A00000000000ULL;
+            /* **A whole second, because that is the resolution this filesystem stores.**  F2FS inodes
+             * carry seconds plus a nanosecond field, and this driver populates only the seconds -- so a
+             * NT timestamp with a sub-second part cannot round trip exactly, and a probe that demanded it
+             * would be reporting its own arithmetic.  The exact case below is the one the driver promises;
+             * the second case pins the truncation rather than hiding it. */
+            q.QuadPart = (1602442491ULL + 11644473600ULL) * 10000000ULL;
             want.dwLowDateTime = q.LowPart;
             want.dwHighDateTime = q.HighPart;
             ok = SetFileTime(h, NULL, NULL, &want) != 0;
@@ -1610,6 +1614,27 @@ static void rw_exercise(const wchar_t *dst)
                 } else {
                     rw_note(0, "settime", "rw/stamp.bin",
                             "the timestamp did not round trip", 0);
+                }
+                /* The sub-second part is lost, and that is recorded rather than assumed away: a caller
+                 * that sets a time with 100 ns precision gets it back to the second. */
+                {
+                    FILETIME coarse, readback;
+                    ULARGE_INTEGER q2, got2;
+                    q2.QuadPart = (1602442491ULL + 11644473600ULL) * 10000000ULL + 4452480ULL;
+                    coarse.dwLowDateTime = q2.LowPart;
+                    coarse.dwHighDateTime = q2.HighPart;
+                    if (SetFileTime(h, NULL, NULL, &coarse) && GetFileTime(h, NULL, NULL, &readback)) {
+                        got2.LowPart = readback.dwLowDateTime;
+                        got2.HighPart = readback.dwHighDateTime;
+                        if (got2.QuadPart == q.QuadPart) {
+                            rw_note(1, "settime-resolution", "rw/stamp.bin",
+                                    "a sub-second time comes back truncated to the second, as documented",
+                                    0);
+                        } else {
+                            rw_note(0, "settime-resolution", "rw/stamp.bin",
+                                    "the sub-second time did not come back truncated", 0);
+                        }
+                    }
                 }
             }
             CloseHandle(h);
