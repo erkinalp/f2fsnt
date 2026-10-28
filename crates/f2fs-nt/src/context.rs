@@ -28,13 +28,18 @@ use crate::serve::VolumeFacts;
 ///   NT's `FlushFileBuffers` contract asks for.  Reads go through `Writer::view()`, which replays the writer's
 ///   uncommitted NAT entries, so they see it too.
 ///
-/// **`WriteBack` is implemented and tested but not selectable, and one reason is a measured bug.**  It needs
-/// one writer for the mount's lifetime, and that is only safe when *every* mutating path shares it: a writer
-/// reads the checkpoint when it opens, so two live writers each publish a state that omits the other's log
-/// entries.  Every path but `perform::write` opens its own, and on ReactOS that cost a volume -- the file's
-/// bytes survived a reboot while the checkpoint dropped the inodes the create path had made.  Until the
-/// create path shares the writer, write-through (a writer per request, never cached) is the correct mode, and
-/// it is the default.
+/// **`WriteBack` is selectable, and it is measured.**  It needs one writer for the mount's lifetime, and that is
+/// only safe when *every* mutating path shares it: a writer reads the checkpoint when it opens, so two live
+/// writers each publish a state that omits the other's log entries.  Every mutating path goes through
+/// `perform::with_writer` for exactly that reason.  On ReactOS 2026-10-28 write-back passed a torture round end
+/// to end -- 26 of 26 files copied in with their contents compared, clean shutdown, reboot, 26 of 26 copied out,
+/// every digest matching under the host reader on all three extracted volumes -- with the mode verified as
+/// present in the guest (`WriteBack REG_DWORD 0x1`, read back from the registry before the service started).
+///
+/// Two defects had to be fixed for that, and both were a write-back session reading state its own deferred writes
+/// had not published: `SetEndOfFile` deciding a file's current length from a fresh mount (which zero-filled every
+/// file), and the session's view resolving an inode to its *first* buffered NAT entry instead of its latest.
+/// Write-through remains the default because it is the safe one, not because write-back does not work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WriteMode {
     /// Commit per write.

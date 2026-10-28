@@ -744,14 +744,32 @@ static int copy_one(const wchar_t *src_root, const wchar_t *dst_root, const char
             BOOL queried;
             final_size.QuadPart = -1;
             queried = GetFileSizeEx(dst, &final_size);
-            /* Measured: this driver refuses SetEndOfFile on every file (win32=87), and the size
-             * query on the same handle answers the snapshot taken when the file was created -- 0 --
-             * not the size the writes have given it.  The write path is what sets i_size, and the
-             * host's verification is the authority, so a refused SetEndOfFile is recorded as a
-             * warning with both facts, never allowed to turn a copied file into a failure. */
-            note("FILE WARN rel=%s stage=set-eof win32=%lu size_query=%s answered=%lld written=%llu",
+            /* **Where the refusal comes from, because win32=87 alone cannot say.**  `SetEndOfFile` is
+             * built on the file position (`NtSetInformationFile` with the current position, or an
+             * explicit `SetFilePointer` first), so a refusal can be the I/O manager's pre-check
+             * rather than the driver's EndOfFile handler.  Asking for the position separates the
+             * two: a failed seek with 87 means the failure is upstream of the driver's handler, and
+             * a working seek with a failing retry means the handler itself refused.  Both are
+             * recorded, with the position and whether a second attempt behaves differently. */
+            LARGE_INTEGER zero_pos, at;
+            DWORD seek_err = 0, retry_err = 0;
+            BOOL seek_ok, retry_ok;
+            zero_pos.QuadPart = 0;
+            at.QuadPart = -1;
+            seek_ok = SetFilePointerEx(dst, zero_pos, &at, FILE_CURRENT);
+            if (!seek_ok) {
+                seek_err = GetLastError();
+            }
+            retry_ok = SetEndOfFile(dst);
+            if (!retry_ok) {
+                retry_err = GetLastError();
+            }
+            note("FILE WARN rel=%s stage=set-eof win32=%lu size_query=%s answered=%lld written=%llu "
+                 "seek=%s seek_err=%lu pos=%lld retry=%s retry_err=%lu",
                  rel, (unsigned long)eof_err, queried ? "ok" : "failed",
-                 (long long)final_size.QuadPart, written_total);
+                 (long long)final_size.QuadPart, written_total, seek_ok ? "ok" : "failed",
+                 (unsigned long)seek_err, (long long)at.QuadPart, retry_ok ? "ok" : "failed",
+                 (unsigned long)retry_err);
             ++g_seteof_refused;
         }
     }

@@ -92,7 +92,7 @@ unsafe fn complete(irp: &mut Irp, served: serve::Served) -> NTSTATUS {
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a device this driver created.
-unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+unsafe extern "system" fn query_information(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the caller is the I/O manager, as documented above.
     let Some((irp, stack)) = (unsafe { unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
@@ -126,6 +126,26 @@ unsafe extern "system" fn query_information(_device: Pvoid, irp_ptr: Pvoid) -> N
         if !file_object.is_null() {
             // SAFETY: the I/O manager keeps the file object live for the duration of its request.
             facts.position = unsafe { (*file_object).current_byte_offset() };
+        }
+    }
+    // **A size is live too.**  `FileFacts` is captured when the handle is opened, so a file created empty and
+    // then written reported `EndOfFile = 0` for the life of the handle -- measured on ReactOS as
+    // `GetFileSizeEx` answering 0 on every file, in both write modes, with the copies still byte-exact because
+    // the write path sets `i_size` on the volume.  The classes that carry a size are re-asked here rather than
+    // served from the snapshot; the rest are honestly a snapshot of the create, as the comment below says.
+    if matches!(
+        query,
+        serve::Query::Standard | serve::Query::EndOfFile | serve::Query::NetworkOpen | serve::Query::Basic
+    ) {
+        let Some(state) = (unsafe { device_state_of(device) }) else {
+            return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+        };
+        match crate::perform::file_facts(state, file.ino) {
+            Ok(live) => {
+                facts.standard = live.standard;
+                facts.basic = live.basic;
+            }
+            Err(status) => return unsafe { fail(irp, status) },
         }
     }
     let served = serve::serve(query, &facts, buffer);
@@ -271,10 +291,10 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     };
     // The handle's state, which every later request on this handle reads.  Without it a query on
     // this handle would be refused, which is exactly what filling it is for.
-    let Some(mount) = state.volume.mount.as_ref() else {
+    if state.volume.mount.is_none() {
         return unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) };
-    };
-    let facts = match crate::perform::file_facts(mount, outcome.ino) {
+    }
+    let facts = match crate::perform::file_facts(state, outcome.ino) {
         Ok(facts) => facts,
         Err(status) => return unsafe { fail(irp, status) },
     };

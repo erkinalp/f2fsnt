@@ -1216,10 +1216,25 @@ pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::
 /// The mapped status for an inode that cannot be read, or
 /// [`status::STATUS_NOT_IMPLEMENTED`] without a mount.
 pub fn file_facts(
-    mount: &Mount,
+    state: &crate::context::DeviceState,
     ino: u32,
 ) -> core::result::Result<crate::serve::FileFacts, i32> {
-    let fs = mount.open()?;
+    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+    // **The rule the read path follows, applied to a query**: prefer the live view, because a fresh mount cannot
+    // see what this session has not committed.  A snapshot taken here and kept in the file context is still a
+    // snapshot, which is why `query_information` re-asks this function for the classes that carry a size.
+    let live;
+    let fresh;
+    let fs = match state.writer.as_ref() {
+        Some(writer) => {
+            live = writer.view().map_err(map_error)?;
+            &live
+        }
+        None => {
+            fresh = mount.open()?;
+            &fresh
+        }
+    };
     let inode = fs.inode(ino).map_err(map_error)?;
     let name = {
         let mut bytes = Vec::new();
@@ -1952,6 +1967,17 @@ mod tests {
         (crate::context::DeviceState { volume, writer: None }, ino)
     }
 
+    /// The same volume and file, **in write-back mode**.
+    ///
+    /// The tests about deferred reads were written on the default volume, which is write-through -- so every
+    /// write in them was committed before the next call and the deferred path they name was never exercised.
+    /// A write-back test that runs in write-through mode proves nothing about the mode.
+    fn rw_write_back_volume_with_file() -> (crate::context::DeviceState, u32) {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        (state, ino)
+    }
+
     fn read_back(volume: &crate::context::DeviceState, ino: u32, expect: &[u8], what: &str) {
         let mut buffer = alloc::vec![0u8; expect.len()];
         let read = read(volume, ino, 0, &mut buffer).expect("read back");
@@ -2205,11 +2231,7 @@ mod tests {
         let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
         let outcome = create(&mut state, "/facts.bin", action, step, 0).expect("create");
-        // The mount borrow is taken after the create, which needs the state mutably.
-        let facts = {
-            let mount = state.volume.mount.as_ref().expect("mounted");
-            file_facts(mount, outcome.ino).expect("facts")
-        };
+        let facts = file_facts(&state, outcome.ino).expect("facts");
         assert_eq!(facts.index, u64::from(outcome.ino), "the file id is the inode number");
         assert_eq!(facts.standard.end_of_file, 0, "a new file is empty");
         assert_eq!(facts.standard.number_of_links, 1);
@@ -2380,7 +2402,7 @@ mod tests {
     /// _payload` in `f2fs-core` pins the mechanism, and fails when the decision reads a fresh mount.
     #[test]
     fn an_end_of_file_after_a_deferred_write_keeps_the_payload() {
-        let (mut state, ino) = rw_volume_with_file();
+        let (mut state, ino) = rw_write_back_volume_with_file();
         let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
         // `false` is a plain data write, which write-back defers.
         assert_eq!(write(&mut state, ino, 0, &payload, false).expect("write"), 4096);
@@ -2393,7 +2415,7 @@ mod tests {
     /// decision reads through the session.
     #[test]
     fn an_end_of_file_past_a_deferred_write_extends_with_zeros() {
-        let (mut state, ino) = rw_volume_with_file();
+        let (mut state, ino) = rw_write_back_volume_with_file();
         let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
         assert_eq!(write(&mut state, ino, 0, &payload, false).expect("write"), 4096);
         set_end_of_file(&mut state, ino, 8192).expect("extend");
@@ -2411,10 +2433,27 @@ mod tests {
     /// which writes in 4096-byte chunks.
     #[test]
     fn a_second_deferred_write_is_visible_to_the_next_read() {
-        let (mut state, ino) = rw_volume_with_file();
+        let (mut state, ino) = rw_write_back_volume_with_file();
         assert_eq!(write(&mut state, ino, 0, b"first", false).expect("first write"), 5);
         assert_eq!(write(&mut state, ino, 5, b"second", false).expect("second write"), 6);
         read_back(&state, ino, b"firstsecond", "two deferred writes");
+    }
+
+    /// **A file that was created empty and then written is not 0 bytes to a query.**  `FileFacts` is captured
+    /// when the handle is opened, so serving `EndOfFile` from that snapshot answered 0 for the life of the
+    /// handle -- measured on ReactOS as `GetFileSizeEx` returning 0 on every file in both write modes, while the
+    /// copies stayed byte-exact because the write path sets `i_size` on the volume.  `query_information` now
+    /// re-asks this function for the classes that carry a size, and this is the function it re-asks.
+    #[test]
+    fn file_facts_report_the_size_a_deferred_write_gave_the_file() {
+        let (mut state, ino) = rw_write_back_volume_with_file();
+        assert_eq!(file_facts(&state, ino).expect("facts first").standard.end_of_file, 0);
+        write(&mut state, ino, 0, b"hello", false).expect("write");
+        assert_eq!(
+            file_facts(&state, ino).expect("facts after").standard.end_of_file,
+            5,
+            "a query must report the length the write gave the file, not the length at create"
+        );
     }
 
     /// The two refusals: a directory, and a volume with no mount.
