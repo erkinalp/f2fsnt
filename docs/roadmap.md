@@ -237,6 +237,29 @@ a run is writing to**, and give every run its own work root (`/var/tmp/wb-measur
 write-back, and `write_block` counted against the blocks the inode names -- still has to be run, on a root
 nobody else is cleaning.
 
+### "Never issued" is now ruled out by reading the code
+
+`Writer::write_one_block` (`mutate.rs:1726`) writes the data block **immediately**:
+
+    let (addr, blkoff) = self.alloc_data_block()?;
+    self.dev.write_block(u64::from(addr), &content)?;
+
+Only the inode and its NAT entry are buffered until commit.  So in write-back the payload is on the device
+before the pointer is, and a crash would lose the *pointer*, not the data -- the opposite of the guest's
+symptom, where the sizes published and the bytes are zero.
+
+That leaves one shape standing: **the published inode names blocks that no longer hold the data**, i.e. the
+allocator handed the same block out twice inside one dirty interval, or the pointer was rewritten to a block
+whose content was never the payload.  In write-through a single write-and-commit cannot alias anything; in
+write-back a session may allocate dozens of blocks between commits, so an allocator/SIT bookkeeping slip has
+room to appear there and nowhere else -- which is exactly why five host shapes pass and one guest run loses
+everything.
+
+The next experiment is therefore precise and host-side: a **recording device** that logs every
+`(block, address)` write, then compare the addresses against the block list of the published inode.  Duplicate
+addresses inside one session are the bug; distinct addresses are not, and the search moves to the pointer
+rewrite instead.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
