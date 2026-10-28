@@ -1,0 +1,55 @@
+# What "boot filesystem competency" requires
+
+The goal is a ReactOS/Windows installation whose **system volume is F2FS**, booting to a user session with this
+driver doing all disk I/O after the loader hands over.  This file is the checklist, kept in dependency order, with
+each item stating how it is measured.  It exists so that progress is a measurement rather than a belief.
+
+What already works, and is measured: data I/O (30 of 31 ordinary operations, `docs/vm-evidence.md`), metadata
+(rename, rmdir, delete-on-close, timestamps with a real clock), and crash-consistent checkpoints under write-back
+(26 of 26 files in, reboot, 26 of 26 out, six host verifications).  What is missing is everything that turns a
+volume someone can write to into one an operating system can *run from*.
+
+## Phase A -- the volume must be self-consistent
+
+| item | why it blocks a boot | how it is measured |
+| --- | --- | --- |
+| `fsck.f2fs` reports `valid_block_count matching with CP [Fail] [0x75]` | a boot volume that a checker calls inconsistent is a volume whose repair path runs at every mount, or fails | `fsck.f2fs` on the extracted image, write-back **and** write-through, zero not-ok lines |
+| DOS attributes stored or refused | `COPY`/installers set them; silently dropping one is the class of defect that lands on the OS author | probe: `SetFileAttributes` → `GetFileAttributes` round trip |
+| the full dataset (326 files, ~10 MB) completes | a system volume holds far more than the 26-file subset | `scripts/torture/run.sh` without `--many`, `verify.py` pass |
+
+## Phase B -- byte-range locks
+
+| item | why it blocks a boot | how it is measured |
+| --- | --- | --- |
+| `IRP_MJ_LOCK_CONTROL` via the FsRtl `FILE_LOCK` package, one table **per inode** (fastfat's FCB), enforced in read/write with the file object and the requesting process | services and installers that lock before rewriting a file fail without it | probe `LockFileEx`/`UnlockFileEx`, and a second handle's write conflicting |
+
+## Phase C -- sections: the hinge
+
+Without sections, no image can be loaded from the volume: the kernel refuses `NtCreateSection` for a file object
+with no `SectionObjectPointer` (`ntsection.c:1495`), the loader has no fallback (`ldremul.c:59-62`), and process
+creation begins from a section (`ps/process.c:1619`).  A data volume is possible without this; a **system volume
+is not**.  What adopting `Cc` changes in write-back is enumerated in `docs/vm-evidence.md`; the phases are:
+
+| item | why it blocks a boot | how it is measured |
+| --- | --- | --- |
+| `SectionObjectPointer` per file object + `CcInitializeCacheMap`, and cached read/write paths | `smss.exe` and every DLL are image sections | `CreateFileMapping`/`MapViewOfFile` on a data file, then a mapped image loaded from the volume |
+| the **non-cached** path kept alive | early-boot I/O (registry hives, boot drivers) may run before or without the cache manager | a boot that reaches `smss` with cached I/O disabled |
+| flush chain: `CcFlushCache` **then** commit on FLUSH, last close, shutdown | a clean shutdown that leaves dirty pages discards them and marks the volume clean anyway | dirty page written through a mapping, clean shutdown, remount, content intact |
+| `FILE_WRITE_THROUGH` as a range flush | the per-handle durability promise | probe: write-through handle, no flush, clean shutdown, content intact |
+| paging-I/O reentrancy against the request gate | the cache manager re-enters the driver from inside a handler; the gate is not recursive | a mapped read that misses the cache, under load |
+| a per-inode stream registry | the volume flush at shutdown has to enumerate live streams | shutdown with several files dirty |
+
+## Phase D -- the boot itself
+
+| item | why it blocks a boot | how it is measured |
+| --- | --- | --- |
+| `f2fs.sys` loaded as a **boot driver** from the volume | the loader maps boot drivers itself (`peloader.c:407`), so this works without sections -- and it is what makes the rest possible | the guest's serial log showing `f2fs.sys: registered as a filesystem` before `smss` |
+| a real image boots from the volume | everything above is a prerequisite, not a substitute | `scripts/e2e/f2fs-boot.sh all --boot-files ...`, reaching a user session |
+| crash consistency on a boot volume | a power cut must not make the machine unbootable | kill the VM mid-write, reboot, `fsck` clean and the system starts |
+
+## What this plan does not claim
+
+- **Pagefile on the volume** needs sections too (the memory manager maps it), so it stays elsewhere until Phase C.
+- **Executables on the volume** need Phase C; until then the volume holds data and a split boot partition only.
+- **Windows** is not claimed at any point: the measurements are on ReactOS, and where a behaviour is ReactOS's
+  implementation rather than NT's, `docs/vm-evidence.md` says so.
