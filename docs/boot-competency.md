@@ -188,3 +188,21 @@ is not**.  What adopting `Cc` changes in write-back is enumerated in `docs/vm-ev
 - **Executables on the volume** need Phase C; until then the volume holds data and a split boot partition only.
 - **Windows** is not claimed at any point: the measurements are on ReactOS, and where a behaviour is ReactOS's
   implementation rather than NT's, `docs/vm-evidence.md` says so.
+
+**Phase A closed, 2026-10-29 (`wb-full2/run-20261028T204836Z`).**  The full 326-file, 9.7 MB dataset copies in and
+back out (326/326, `seteof_refused=0`), the ordinary-program suite is 32 of 33 (byte-range locks are Phase B's), and
+`fsck.f2fs` reports **all ten checks `[Ok]`** -- including `valid_node_count matching with CP`, which was the last
+counter: `write_dnode` counted every move of a direct node as a new node, so a 4 MiB file's node was counted 12
+times where one exists.
+
+The three defects this phase found were all one shape -- **a value that was consistent between our halves and wrong
+against the reference**:
+
+| defect | how it hid |
+| --- | --- |
+| `CREATE_TIMESTAMP` at twenty sites, nanoseconds unread | a round trip of a value the caller *set* cannot tell a clock from a constant, and the constant was a date near the build date, so "near now" passed |
+| NAT cache and journal stale after `commit` | one leaked block per rewrite after any commit; every host mimic committed once, while write-through commits per request |
+| `write_dnode` counting moves | the tree, the SIT and the block count all agreed; only `valid_node_count` was high, and only on files past 3.78 MiB |
+
+Each was found by measuring against `fsck.f2fs` on a volume built host-side or in the guest, and each has a test
+that fails without the fix.  **A test that cannot fail is not evidence** applied three times in one phase.
