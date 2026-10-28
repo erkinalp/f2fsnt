@@ -3742,6 +3742,409 @@ partition extracted with `dd bs=512 skip=2048 count=522240`.
   `crop-vp12.png`, `crop-dir-nomatch.png`, `crop-dir-root-last.png`).
 
 
+## 2026-10-28, the eighth round: a null `FileName` is reachable, and it lists the directory in one call
+
+`27fd6e8` made a **first** directory query with `FileName = NULL` mean "no filter".  Before it the
+zeroed parameter slot read as a zero-length embedded `UNICODE_STRING`, and a zero-length pattern
+matches no name, so "list everything" came back empty.  The scenario is the fifth round's probe **G**:
+a first `NtQueryDirectoryFile` with `FileName = NULL`, a 64 KiB buffer and `ReturnSingleEntry = FALSE`.
+This round is one question -- does that call return the directory now?  It does: `STATUS_SUCCESS`,
+**`Information = 752`, seven records, in one call**.  The boot also corrects the register's *witness*:
+the fifth round's probe G passed a pointer to an uninitialised `UNICODE_STRING`, not `NULL`, so it
+measured the empty-string case and this boot's A and B are the first deliberate null measurements
+(section 2).
+
+The round is two boots on a fresh volume and read-only -- the second exists only because probe `VP13`
+did not call `FindFirstFile` at all, leaving the round's mandated `GetLastError()` check without a
+number; `VP14` supplies it and repeats the null query.  Nothing was changed in the repository except
+this file, no git command that writes was run, and every artefact is indexed with a `sha256` in
+`/var/tmp/vm-work9/README.md`.
+
+### The image
+
+Built from **`e426921`** with the documented command, `git status --porcelain -- crates/ scripts/
+tools/` empty at build time (`build-crates-status.txt` is an empty file):
+
+```
+$ cd /home/erkinalp/f2fsnt && OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686
+built 1012297 bytes -> target/i686-pc-windows-gnu/release/f2fs.sys
+  machine=0x14c PE32+=False subsystem=1 entry=0x1060
+  ntoskrnl.exe imports: 17 -> DbgPrint ExAllocatePoolWithTag ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest IoCallDriver IoCompleteRequest IoCreateDevice IoFreeIrp
+    IoGetFileObjectGenericMapping IoRegisterFileSystem IoRegisterShutdownNotification
+    KeInitializeEvent KeSetEvent KeWaitForSingleObject SeAccessCheck SeCaptureSubjectContext
+    SeReleaseSubjectContext
+DRIVER IMAGE OK
+```
+
+`sha256 7c6c21f4e06c6480877cd774a2ec6812946860ba7bf819b08bf3b2fbc2240a47`, **1,012,297 bytes** --
+**the same `sha256` the seventh round recorded**, and that is not a coincidence to be glossed over:
+`git diff --stat 91e4bd3..e426921 -- crates/ scripts/ tools/` is empty, so everything that landed
+since the seventh round's image is documentation, and the code under test is exactly the code that
+image already carried.  The seventh round said that image "also contains `27fd6e8` ... which this boot
+did **not** exercise"; this round exercises it.  The guest's own `dir` reports the build's byte count:
+
+```
+C:\Documents and Settings\Administrator>copy /y E:\F2FS.SYS C:\ReactOS\system32\drivers\F2FS.SYS
+        1 file(s) copied.
+
+C:\Documents and Settings\Administrator>dir C:\ReactOS\system32\drivers\F2FS.SYS
+
+ Directory of C:\ReactOS\System32\drivers
+
+10/27/2026  05:34 PM             1,012,297 F2FS.SYS
+    1 File(s)        1,012,297 bytes
+    0 Dir(s)     268,410,880 bytes free
+```
+
+`sc start f2fs` -> `TYPE : 2 FILE_SYSTEM_DRIVER`, `STATE : 4 RUNNING`; the serial log's `registered as
+a filesystem; majors=17 handlers=15` is the shape the sixth and seventh rounds measured.
+
+### The volume
+
+Constructed exactly as the fifth, sixth and seventh rounds' so the expected counts are the same
+numbers: `truncate -s 267386880`, `mkfs.f2fs -f -l VMVOL`, then the same six-file seed through
+`sload.f2fs -f seed -t /` -- `hello.txt` (17 bytes, inline), `big.txt` (6400), `seq.txt` (6050),
+`notes.md` (10 bytes, deliberately **not** `.txt`), `sub/one.txt` (8), `sub/two.txt` (19); the seed's
+six hashes are the ones this round's own `README.md` table lists, byte for byte.  Placed at LBA 2048
+of a 256 MB MBR disk whose first sector is `disk8.img`'s first sector byte for byte (flag `0x80`,
+type `0x83`, start `0x800`, 522,240 sectors).  The pristine control, before the first boot:
+
+```
+$ f2fsnt check fs.img
+checked 8 inodes, 20696 bytes, 14 live blocks in 119 segments
+no problems found
+
+$ fsck.f2fs -f fsck-pristine.img
+Info: CKPT version = 55a0b2c9
+Info: checkpoint state = 181 :  trimmed nat_bits unmount
+... all ten [FSCK] lines [Ok..], exit 0 ...
+```
+
+Both boots were shut down with `system_powerdown` on the monitor and each ended with `f2fs.sys: clean
+shutdown; volume marked clean`, then `Entering sleep state S5`, QEMU exiting about 3 s later; neither
+log contains `*** Assertion failed`, `kdb:>` or `PANIC --` (`grep -ci` is 0 for each), and
+`GetFileAttributes` was not called in either.
+
+### (1) the case under test: `FileName = NULL` returns 7 records, one call
+
+Probe `VP13.EXE`.  Its `run()` takes `how`, and `how == 0` passes the **literal** `NULL` for
+`FileName` -- the pointer is printed, so "genuinely null" is not an assumption.  Five scenarios, each
+followed by one continuation with `FileName = NULL` and `RestartScan = FALSE`:
+
+```
+=== vp13 (FileName=NULL first query, then the empty-string discriminator) ===
+sizeof(USTRING)=8
+A D:\ FileName=NULL ptr=00000000 len=65536 single=0 restart1=1
+   #1 st=00000000 info=752 recs=7 chain=ok: . .. big.txt hello.txt notes.md seq.txt sub
+   calls=2 total=7 info1=752 recs1=7 per=7,0 last_st=80000006 chain=ok
+B D:\ FileName=NULL ptr=00000000 len=65536 single=0 restart1=0
+   #1 st=00000000 info=752 recs=7 chain=ok: . .. big.txt hello.txt notes.md seq.txt sub
+   calls=2 total=7 info1=752 recs1=7 per=7,0 last_st=80000006 chain=ok
+C D:\ FileName=&empty ptr=0022fed8 len=65536 single=0 restart1=1
+   #1 st=c000000f info=0 recs=0 chain=ok
+   calls=1 total=0 info1=0 recs1=0 per=0 last_st=c000000f chain=ok
+D D:\ FileName=* ptr=0022fed8 len=65536 single=0 restart1=1
+   #1 st=00000000 info=752 recs=7 chain=ok: . .. big.txt hello.txt notes.md seq.txt sub
+   calls=2 total=7 info1=752 recs1=7 per=7,0 last_st=80000006 chain=ok
+E D:\sub FileName=NULL ptr=00000000 len=65536 single=0 restart1=1
+   #1 st=00000000 info=424 recs=4 chain=ok: . .. one.txt two.txt
+   calls=2 total=4 info1=424 recs1=4 per=4,0 last_st=80000006 chain=ok
+=== done ===
+```
+
+(The console wraps `seq.txt` mid-name, `seq.` then `txt`; the transcript above is unwrapped.  `st` and
+`last_st` are the raw `NTSTATUS`: `80000006` is `STATUS_NO_MORE_FILES`, `c000000f` is
+`STATUS_NO_SUCH_FILE`, the driver's own measured constant in `status.rs`.)
+
+**A is the answer.**  A first `NtQueryDirectoryFile` with `FileName = NULL`, a 64 KiB buffer and
+`ReturnSingleEntry` clear returns **`STATUS_SUCCESS`, `Information = 752`, 7 records in one call**, and
+the names are the directory's: `. .. big.txt hello.txt notes.md seq.txt sub` -- the same seven
+`dir D:\` prints.  `752` is the arithmetic from the sixth round, not just the driver's claim: the
+seven records are `96 + 104 + 112 + 112 + 112 + 112 + 104`, `align8(94 + 2 x name_length)` each, and
+the sum matches the byte count the caller was given.  No name appears twice, the chain inside the
+buffer terminates on a zero `NextEntryOffset` (`chain=ok`), and the **second** call answers
+`STATUS_NO_MORE_FILES` with `bytes=0`, so the enumeration terminates rather than looping.  **B** is the
+same measurement with `RestartScan = FALSE` -- a first query does not need the flag, and it does not
+change the answer.  **E** is the same call on `D:\sub`: `424` bytes, 4 records.  **D** is the control
+the sixth round measured (`"*"`, `752`, 7).
+
+The driver's trace is the same story with the parameter slot visible:
+
+```
+f2fs.sys: dirctl: entered
+f2fs.sys: params @8=0x00000000 @12=0x00000003 @16=0x00000000 @20=0xb18e6c88 ptr=0xb19ecb24
+f2fs.sys: cursor from=0 bytes=752 next=7 single=false
+f2fs.sys: qdir: finishing
+f2fs.sys: dirctl: entered
+f2fs.sys: params @8=0x00000000 @12=0x00000003 @16=0x00000000 @20=0xb18e6c88 ptr=0xb19ecb24
+f2fs.sys: cursor from=7 bytes=0 next=7 single=false
+```
+
+`@8` is `Parameters.QueryDirectory.FileName` (`measured::QD_NAME`, i386 offset 8), the slot
+`27fd6e8` reads.  For these two queries its **first word is zero**, and there is **no `pattern:` line**
+-- the note the driver prints only when it has taken a pattern (`pattern: embedded` / `pattern:
+indirect`) -- so the call went down the `None` branch and the listing is unfiltered.  The whole boot
+holds 19 queries; the census in `query-census.txt` shows three of them with `@8=0x00000000` starting at
+`from=0`, which are A, B and E.
+
+### (2) the case is reachable -- and the fifth round's probe G was not this case
+
+The brief asks for the case to be reachable at the driver at all, since ReactOS could have normalised a
+null into something else.  It does not, and the source says why.  `NtQueryDirectoryFile`
+(`ntoskrnl/io/iomgr/iofunc.c`, ReactOS 0.4.16, `sha256 b59c52b1...`) starts with
+`volatile PVOID AuxBuffer = NULL`, captures the caller's string **only inside `if (FileName)`**, and
+then stores what it captured:
+
+```c
+    volatile PVOID AuxBuffer = NULL;                       /* iofunc.c:2014 */
+    ...
+            if (FileName)                                  /* iofunc.c:2034 */
+            {
+                CapturedFileName = ProbeForReadUnicodeString(FileName);
+                ...
+                AuxBuffer = ExAllocatePoolWithTag(NonPagedPool,
+                                                  CapturedFileName.Length +
+                                                  sizeof(UNICODE_STRING), TAG_IOBUF);
+                ...
+                SearchPattern = (PUNICODE_STRING)AuxBuffer;
+                SearchPattern->Buffer = (PWCHAR)((ULONG_PTR)AuxBuffer + sizeof(UNICODE_STRING));
+                SearchPattern->Length = CapturedFileName.Length;
+                SearchPattern->MaximumLength = CapturedFileName.Length;
+            }
+    ...
+    StackPtr->Parameters.QueryDirectory.FileName = AuxBuffer;   /* iofunc.c:2235 */
+```
+
+So a null `FileName` arrives as a **literal null** in the parameter slot -- nothing is allocated, and
+no empty `UNICODE_STRING` is manufactured -- which is exactly what `params @8=0x00000000` and the
+absent `pattern:` note measure.  The empty string is a *different* input, and the same source shows
+how it differs: `FileName != NULL` with `Length == 0` still allocates an `UNICODE_STRING` whose `Buffer`
+is non-null, so the slot holds a **pointer**.  Scenario **C** is that input, and the trace labels it:
+
+```
+f2fs.sys: params @8=0xb1e620c8 @12=0x00000003 @16=0x00000000 @20=0xb18e6c88 ptr=0xb19ecb24
+f2fs.sys: pattern: indirect
+f2fs.sys: cursor from=0 bytes=0 next=0 single=false
+```
+
+`pattern: indirect`, `bytes=0`, `st=c000000f` (`STATUS_NO_SUCH_FILE`) -- an empty pattern still matches
+nothing, and it is visibly not the null path.  That is the discrimination the brief asked for: the two
+cases are distinct at the driver, the one that returns seven records is the null one, and the empty
+one still returns nothing.
+
+**And the fifth round's probe G did not pass a null pointer.**  `vp10b.c`'s `run()` declares
+`USTRING u` and fills it only `if (pat)`, so `run("G", "D:\\", NULL, 65536, 0)` passes `&u` with `u`
+**uninitialised** (`calls == 0 ? &u : NULL`) -- a pointer, not `NULL`.  ReactOS therefore captured a
+zero-length string and allocated a `UNICODE_STRING` around it (the `if (FileName)` branch above), which
+is the **empty-string** case, scenario C here.  That is a defect in the witness, not in the claim: the
+null case is all over that round's log anyway, because the pre-`27fd6e8` driver had no test for the
+slot's first word and printed what it made of it on **every** query.  Each of that log's 37 queries
+whose `FileName` was NULL -- `params @8=0x00000000`, which the I/O manager writes only when it was
+given no name -- was read as an embedded string with `Length = 0` (`37 of 37`):
+
+```
+f2fs.sys: params @8=0x00000000 @12=0x00000003 @16=0x00000000 @20=0xb18dd970 ptr=0xb19dd80c
+f2fs.sys: pattern: embedded
+f2fs.sys: rd: entries=7
+f2fs.sys: cursor from=0 bytes=0 next=0 single=false
+```
+
+The null queries in that log that **restarted** the scan -- the fifth round's `VP10.EXE` passed
+`RestartScan = TRUE` on every call -- came back `bytes=0`, which is the bug.  So the before and the
+after are visible on the same channel: the same `@8=0x00000000` input that printed `pattern: embedded`
+and returned nothing now prints no `pattern:` note and returns `752`.  What was missing is a
+*deliberate* first-query null measurement on the fixed image, and that is A, B, and the second boot's
+repeat.
+
+### (3) the four regression checks
+
+* **`dir D:\` still lists, 7 rows, no assertion, prompt returns** -- run first thing after the mount and
+  again after the probes, in both boots:
+
+```
+C:\Documents and Settings\Administrator>dir D:\
+
+ Directory of D:\
+
+10/27/2026  05:28 PM        <DIR>          .
+10/27/2026  05:28 PM        <DIR>          ..
+10/27/2026  04:32 PM             6,400 big.txt
+10/27/2026  04:32 PM                17 hello.txt
+10/27/2026  04:32 PM                10 notes.md
+10/27/2026  04:32 PM             6,050 seq.txt
+10/27/2026  04:32 PM        <DIR>          sub
+               4 File(s)         12,477 bytes
+               3 Dir(s)     239,075,328 bytes free
+```
+
+  Seven rows, every size the seed's own, `12,477` is `6,400 + 17 + 10 + 6,050`, the free figure is
+  `58,368 x 4,096`, and the prompt is back on the next line with no `*** Assertion failed` anywhere in
+  either log.  The second one is `dir-root-last.png`, taken after `VP13` and `dir D:\*.nomatch`.
+
+* **`dir D:\*.txt` is still exactly the three `.txt` files** -- `big.txt`, `hello.txt`, `seq.txt`,
+  `3 File(s) 12,467 bytes`, `0 Dir(s)`, no `notes.md`, no `sub`, no duplicate:
+
+```
+C:\Documents and Settings\Administrator>dir D:\*.txt
+
+ Directory of D:\
+
+10/27/2026  04:32 PM             6,400 big.txt
+10/27/2026  04:32 PM                17 hello.txt
+10/27/2026  04:32 PM             6,050 seq.txt
+               3 File(s)         12,467 bytes
+               0 Dir(s)     239,075,328 bytes free
+```
+
+* **`FindFirstFile("D:\*.nomatch")` still gives `GetLastError()` 2** -- three returns in the second
+  boot, plus the console view and the walks in the same probe:
+
+```
+=== vp14 (the GetLastError checks, plus the null query again) ===
+nomatch call 1: returned recs=0 err=2 (want 2)
+nomatch call 2: returned recs=0 err=2 (want 2)
+nomatch call 3: returned recs=0 err=2 (want 2)
+D:\*: n= . .. big.txt hello.txt notes.md seq.txt sub total=7 dups=0 last_err=18 (18=ERROR_NO_MORE_FILES)
+D:\*.txt: n=big.txt hello.txt seq.txt total=3 dups=0 last_err=18 (18=ERROR_NO_MORE_FILES)
+null query: ptr=00000000 st=00000000 info=752 recs=. .. big.txt hello.txt notes.md seq.txt sub (n=7)
+=== done ===
+```
+
+  `err=2` with `returned recs=0` and no `handle` means the call answered `INVALID_HANDLE_VALUE`
+  immediately, three times, so it does not loop; `last_err=18` on both walks is the continuation past
+  the end still answering `STATUS_NO_MORE_FILES`.  `dir D:\*.nomatch` printed its console view in the
+  first boot -- `Directory of D:\` then `File not found` -- and the last line of `vp14` is the null
+  query **repeated on a re-mounted volume**, in a second boot, answering `752`/7 again.
+
+* **The extracted partition is clean after each clean shutdown** -- after boot 1, and again after
+  boot 2, on the volume the boot itself produced:
+
+```
+$ f2fsnt check vol-after-boot.img
+checked 8 inodes, 20696 bytes, 14 live blocks in 119 segments
+no problems found
+
+$ fsck.f2fs -f fsck-after-boot.img
+Info: CKPT version = 55a0b2cb                     # 55a0b2cd after boot 2
+Info: checkpoint state = 105 :  trimmed compacted_summary unmount
+
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+[FSCK] SIT valid block bitmap checking                [Ok..]
+[FSCK] Hard link checking for regular file            [Ok..] [0x0]
+[FSCK] valid_block_count matching with CP             [Ok..] [0xe]
+[FSCK] valid_node_count matching with CP (de lookup)  [Ok..] [0x8]
+[FSCK] valid_node_count matching with CP (nat lookup) [Ok..] [0x8]
+[FSCK] valid_inode_count matched with CP              [Ok..] [0x8]
+[FSCK] free segment_count matched with CP             [Ok..] [0x6f]
+[FSCK] next block offset is free                      [Ok..]
+[FSCK] fixing SIT types
+[FSCK] other corrupted bugs                           [Ok..]
+Done: 0.005536 secs                                # exit 0
+```
+
+  State **105**, all ten `[FSCK]` lines `[Ok..]`, no `[ASSERT]`, no `has wrong ext`, and no `nat_bits`
+  line (the pristine control has one, with state 181).  The checkpoint version moves
+  `55a0b2c9` (pristine) -> `55a0b2cb` (after boot 1) -> `55a0b2cd` (after boot 2), so each volume
+  checked is the one its session produced.  Each extraction was verified byte for byte against the
+  disk's partition range (`cmp`), not merely sized.
+
+### What this round proves, and what it does not
+
+It proves:
+
+* **The null `FileName` case is reachable, and it lists the directory.**  A first
+  `NtQueryDirectoryFile` with `FileName = NULL`, 64 KiB, `ReturnSingleEntry = FALSE` returns
+  `STATUS_SUCCESS`, `Information = 752`, 7 records -- `. .. big.txt hello.txt notes.md seq.txt sub` --
+  in one call, and the next call answers `STATUS_NO_MORE_FILES`; measured twice (A, B) with and
+  without `RestartScan`, in one boot, and once more in a second boot on a re-mounted volume.
+* **It is the null pointer doing the work, not an empty string.**  `FileName = NULL` puts a zero word
+  in `Parameters.QueryDirectory.FileName` (`iofunc.c:2014/2034/2235`), the driver prints no `pattern:`
+  note for it, and the same boot's genuinely empty `UNICODE_STRING` takes the `pattern: indirect` path
+  and still returns nothing (`st=c000000f`, `bytes=0`).
+* **The register's one unconfirmed directory fix is now confirmed**, with the four regression checks
+  unchanged: `dir D:\` seven rows before and after, `dir D:\*.txt` three rows, `FindFirstFile` no-match
+  `err=2` three times, and both volumes clean (`f2fsnt check` no problems, `fsck` state 105, ten
+  `[Ok..]` lines).
+
+It does **not** prove:
+
+* **anything about Windows.**  Only ReactOS's I/O manager and `kernel32` were measured.  The zero-word
+  guard is the same test in the driver's two layouts, but Windows' parameter slot was never read, and
+  on the *documented* layout a deliberately empty **embedded** `UNICODE_STRING` would now mean "no
+  filter" where it used to mean "match nothing" -- unreachable on ReactOS, which never writes an
+  embedded struct, and unmeasured on Windows;
+* anything about a listing larger than one 64 KiB buffer, about `FileName = NULL` on an enumeration
+  that is **continued** with a real pattern, or about two enumerations on one directory at once;
+* anything about **writes**: no file was created, overwritten or deleted in either boot, so the write
+  path is where the fifth round left it;
+* anything about **case-insensitive** matching -- every name on this volume is lower case;
+* that the fifth round's probe G was the null case: it passed `&u` with `u` uninitialised, so its
+  figure is the **empty-string** one (section 2).  The null case's pre-fix behaviour is in that round's
+  log as its 37 `@8=0x00000000` queries, not as G.
+
+### Artifacts
+
+All under `/var/tmp/vm-work9/`, this round's own directory; `/var/tmp/vm-work3/` through `vm-work8/`
+were read and not written.  `disk9.img` is the 256 MB MBR disk, and each `vol-*.img` is its partition
+extracted with `dd bs=512 skip=2048 count=522240 conv=sparse` (the holes change only the host
+representation: `cmp` against the partition range is exact).  Two boots, because probe `VP13` left one
+mandated check unmeasured; `README.md` there indexes every file with a `sha256`.
+
+* the image: `F2FS.SYS` (`7c6c21f4...`, `e426921`, 1,012,297 bytes), with `build-driver.log`,
+  `build-commit.txt`, `build-crates-status.txt` (empty), `code-diff-91e4bd3-HEAD.txt` (empty);
+* the volume states: `fs.img` (`46a736fa...`, pristine -- see the note below; an earlier read of the
+  same file gave `fbf4eb1e...`), `disk9.img` (`859c1b48...`), `vol-after-boot.img` (`d82b3f13...`),
+  `vol-after-boot2.img` (`9e1560ff...`), the two boots' system overlay `reactos9.qcow2`
+  (`65af0a3b...`);
+* every verdict: `host-check-pristine.txt`, `host-check-after-boot.txt`, `host-check-after-boot2.txt`,
+  `fsck-pristine.txt` and `fsck-pristine-dd.txt`, `fsck-after-boot.txt` and `fsck-vol-after-boot-dd.txt`,
+  `fsck-after-boot2.txt` and `fsck-vol-after-boot2-dd.txt`, `mkfs.txt`, `sload.txt` -- the `cp`-made and
+  `dd`-made copies of each volume produce the same `CKPT version` and the same state, so the verdicts do
+  not depend on which copy was checked;
+* the guest traces: `serial-boot1.log` (`db1af42b...`, 974 lines, 19 directory queries) and
+  `serial-boot2.log` (`a7706439...`, 721 lines, 13), with the per-query census in `query-census.txt`
+  and `query-census-boot2.txt` (every query's `@8`, its `pattern:` note if any, and its cursor line);
+* the probes, scratch and not repo code: `VP13.EXE`/`vp13.c` (`4cae9a77...`/`74e2914b...`, the five
+  scenarios) and `VP14.EXE`/`vp14.c` (`e019ea40...`/`347d4fad...`, the `GetLastError` checks and the
+  null query again), plus `drive9.py` (`330f3668...`, the monitor driver, keyboard only) and `seed/`;
+* the data CDs: `drv11.iso` (`291f1ce5...`, image + `VP13.EXE`) and `drv12.iso` (`3c2c7f75...`,
+  + `VP14.EXE`);
+* the reference source quoted in section 2, pinned: `ros-iofunc.c` (`b59c52b1...`,
+  ReactOS 0.4.16 `ntoskrnl/io/iomgr/iofunc.c`) and `ros-dirctrl.c` (`c5c84a9e...`,
+  `drivers/filesystems/fastfat/dirctrl.c`, whose `UniArgFileName && Length % sizeof(WCHAR)` test is the
+  null-tolerating rule `27fd6e8` cites);
+* the screenshots quoted: `t60.png`, `run.png`, `cmd.png`, `copy.png`, `dir-driver.png`, `scstart.png`,
+  `dir-root.png`, `dir-txt.png`, `vp13.png`, `dir-nomatch.png`, `dir-root-last.png`,
+  `boot2-cmd.png`, `boot2-dir.png`, `boot2-vp14.png`, and the 2x crops the quotes were read from
+  (`crop-vp13.png`, `crop-boot2-vp14.png`, `crop-boot2-dir.png`).
+
+Two host-side facts found while hashing, neither of which involves the driver: `f2fsnt check` does
+**not** modify the image it is given (a `dd`-made copy hashes the same before and after, `46a736fa` ->
+`46a736fa`), while `fsck.f2fs -f` does rewrite its input -- which is why every volume is checked on a
+copy.  And GNU `cp` on this host's f2fs root filesystem drops **two bytes** from `fs.img` reproducibly
+(offsets 206,290,016 and 206,293,152, `0x10` in the source, `0x00` in every `cp` copy), which is the
+whole of the `46a736fa` / `fbf4eb1e` difference; `dd` copies the same file faithfully and the two
+byte-states pass both checkers identically, but every hash in this section was therefore taken on the
+file itself and every copy used for a verdict was made with `dd`, not `cp`.
+
+### A host trap this round found while hashing, which matters for every earlier copy
+
+The root filesystem was 100 % full when this round began, and under that pressure GNU `cp` on this host's
+f2fs root **reproducibly drops two bytes** from a 255 MB image (offsets 206,290,016 and 206,293,152: `0x10`
+in the source, `0x00` in every `cp` copy, with or without `--sparse=always`).  `dd` and a Python copy are
+faithful, and every verdict here was reproduced on `dd`-made copies.
+
+Two consequences, both worth carrying forward.  **First**, an image must be copied with `dd` (or byte-exact
+in Python) before it is hashed or handed to a checker -- a `cp` copy can differ from its source and the
+difference will look like a driver bug or a moving hash.  **Second**, earlier rounds' `fsck.f2fs` copies
+were made with `cp`, so their verdicts were reached on volumes that may differ from the originals by a
+couple of bytes in free space.  That does not change any conclusion -- free-space bytes are not what those
+checks asserted -- but the provenance is now stated instead of assumed.
+
+Also measured in passing: `f2fsnt check` is read-only, and `fsck.f2fs -f` **rewrites its input**, so a
+verdict taken on an original image destroys the thing it described.
+
 ## What this evidence does *not* cover
 
 **This file is a log, not a summary.**  Each dated section describes one round and is written in that round's
@@ -3756,7 +4159,10 @@ What is open **as of the seventh round (2026-10-28)**:
   returned nothing.  `27fd6e8` reads a zeroed slot as "no filter"; the seventh round's image contains
   that fix but the round was single-question and did not run the `NULL` scenario, so it has not been
   measured on a guest.  It does not loop and is not reachable from `dir` or `FindFirstFile`, and it
-  predates `e709304`.
+  predates `e709304`.  (This list is the **seventh** round's; the eighth round, below, measured the
+  null case -- `STATUS_SUCCESS`, `Information = 752`, seven records -- and found that the fifth round's
+  probe G had in fact passed a pointer to an uninitialised `UNICODE_STRING`, so the null pointer had
+  never reached the driver before that boot.)
   (The other one -- a pattern matching nothing answering `STATUS_NO_MORE_FILES` instead of
   `STATUS_NO_SUCH_FILE` -- is fixed in `7eacca4` and **confirmed in the seventh round**: the initial
   empty query now reaches Win32 as `ERROR_FILE_NOT_FOUND` (2), while a continuation past the end still
