@@ -155,10 +155,17 @@ The crash window is therefore decided and implemented: `Durability::Now` for eve
 * both copies reported completion and both shutdowns were clean, so this is not a truncated run: the files
   exist and their contents are wrong.
 
-So write-back is selectable and **loses data**.  The prime suspect is the deferred write's publication: the
-data blocks and the inode are committed by whoever holds the writer, and the last handle closing goes through
-`cleanup`, which is a different call path from `flush`.  That is the next thing to read, with a
-`--write-mode 0` run on the same 26-file dataset as the control that proves the harness still passes.
+So write-back is selectable and **loses data**.  And the run localises it precisely: the guest's **own**
+comparison passed -- `guest_files_ok_out 26`, `guest_files_fail_out 0` -- while the image fails.  The bytes are
+right when read through the driver (which reads through `writer.view()`, i.e. the pending state) and wrong when
+read from the checkpoint.  So the write path is fine and **the publication is not**: the deferred inode/NAT
+updates never reach a checkpoint, even though both shutdowns were clean.
+
+That also explains why the unit test passes: `a_write_back_write_survives_cleanup_and_a_remount` exercises
+`cleanup` directly, and the guest run goes through the real close-and-shutdown sequence.  The next two things
+are a `--write-mode 0` control on the same 26-file dataset (re-proving the harness), and then the question of
+which of `cleanup` and the shutdown handler actually publishes -- the handler commits only if the IRP reaches
+the same `DeviceState` that holds the writer, and that is now the suspicious part.
 
 Two facts that make this a real refactor rather than a rename:
 
