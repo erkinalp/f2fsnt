@@ -347,6 +347,22 @@ is negative and useful: **the request buffer is not the cause**.  `write_one_blo
 the MDL is now mapped correctly, and the bytes still do not reach the checkpoint -- so the defect is on the volume
 side: something between "the session applied this write" and "the checkpoint published it".
 
+**The instrument is still broken, and that is now the blocking item.**  `run-20261028T144240Z`, with the
+`ERROR_HANDLE_EOF` fix in place, still fails every file at `stage=hash-src` with `win32=0` -- so
+`crc32_of_handle` returns 0 without an error code set, which is one of its own failure paths and not the
+filesystem's verdict.  The host-side digests are unchanged (25 of 26), so the loss itself is unaffected; what is
+missing is the in-phase reading that would say whether the *live view* was correct.
+
+Two candidate causes, both checkable in minutes and neither checkable by reasoning:
+
+1. **the media carried an old `TORTURE.EXE`** -- the run should be shown to contain the binary with the fixed
+   checksum, by hash, before its verdict means anything;
+2. **`SetFilePointerEx` on a CDFS handle fails** (win32 left 0 because the caller maps my failures without error
+   codes), in which case the rewind is the bug and the checksum has to be taken during the copy instead of after it.
+
+The second is the cheaper fix and the better design regardless: computing the source checksum *while copying* needs
+no rewind and no second read of a CD.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
