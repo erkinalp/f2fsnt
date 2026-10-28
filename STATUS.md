@@ -245,6 +245,24 @@ it is a claim.
   * nothing **enforces** a descriptor on create/read/write, which is the other half of what the
     `FILE_PERSISTENT_ACLS` bit promises ("preserves **and** enforces").  Preservation is now real; enforcement
     is absent, and a bit that says both would be half a lie.
+* **Every file created through the driver carries a fixed mtime fourteen days early.**  Measured on a
+  guest: `1791916481` = 2026-10-13 18:34:41 UTC for every created file, in both boots, and a hard link does
+  not touch mtime at all.  The cause is `CREATE_TIMESTAMP` in the core, a reproducibility constant that keeps
+  built images byte-comparable -- correct for tests and the oracle, wrong for a mounted volume, where the
+  caller's clock is the only answer.  The fix is a timestamp parameter (or `Writer::set_times`) plus
+  `KeQuerySystemTime` at the call site; it is not done yet because it changes every created-image hash in the
+  test suite, which is a migration rather than a patch.
+* **`IO_OPEN_TARGET_DIRECTORY` is not consumed, and consuming it would make Win32 renames work.**  ReactOS
+  0.4.16's `NtSetInformationFile` routes a rename whose `FileName[0]` is a backslash through
+  `IopOpenLinkOrRenameTarget`, which opens the *target* with `IO_OPEN_TARGET_DIRECTORY` (0x4) and only then
+  sends `IRP_MJ_SET_INFORMATION`.  This build's create path does not consume that flag -- it compares only
+  `IO_FORCE_ACCESS_CHECK` and `IO_NO_PARAMETER_CHECKING` -- so the open fails and no set-information request
+  is ever issued (`major=6` count: zero against 63 creates).  **A control proves it is ReactOS's and not
+  ours**: `ren C:\t1.txt t2.txt` fails identically on the guest's own FAT volume.  The opportunity is that
+  an FSD is *supposed* to handle the flag by opening the target's **parent** and returning a handle to it;
+  doing so would let `MoveFile` work on F2FS volumes on this OS.  Not attempted: it is a create-path change
+  with its own semantics (`FileObject` for a directory, `RelatedFileObject`-style use by the caller) and it
+  deserves its own round rather than being bolted onto a validation pass.
 * **Roll-forward recovery** is not implemented: an in-place dentry whose node id the surviving checkpoint no
   longer maps is not reconciled.  **A third level of indirect nodes** is refused with a clear error rather
   than approximated, which puts the ceiling at 4 GiB.
