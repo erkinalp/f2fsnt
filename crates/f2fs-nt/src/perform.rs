@@ -740,6 +740,30 @@ pub fn query_security(
     Ok(bytes.len())
 }
 
+/// Runs `body` against **the filesystem this request may see**: the session's live view when a writer is
+/// open, the checkpoint otherwise.
+///
+/// One rule, one home.  A fresh `F2fs::mount` sees only committed state, so in write-back a read, a size
+/// query and an allocation check would all be answering from a checkpoint the session has moved past -- and
+/// two of those, measured, did: `SetEndOfFile` decided a file's length from a fresh mount and zero-filled
+/// every file, and `GetFileSizeEx` answered the create-time size on every handle.
+fn with_view<T>(
+    state: &crate::context::DeviceState,
+    body: impl FnOnce(&F2fs<'_>) -> core::result::Result<T, i32>,
+) -> core::result::Result<T, i32> {
+    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+    match state.writer.as_ref() {
+        Some(writer) => {
+            let view = writer.view().map_err(map_error)?;
+            body(&view)
+        }
+        None => {
+            let fresh = mount.open()?;
+            body(&fresh)
+        }
+    }
+}
+
 /// Reads from a file, at the byte offset a request carries.
 ///
 /// The offset is a byte offset into the file rather than a block number, because that is what a read
@@ -771,29 +795,17 @@ pub fn read(
     };
     trace_num("read: ino", ino);
     trace_num("read: length", u32::try_from(buffer.len()).unwrap_or(u32::MAX));
-    // **Prefer the live view**: it replays the entries the writer has set since the last commit, which a
-    // fresh mount cannot see.  With no writer there is nothing uncommitted and the checkpoint is the truth.
-    let live;
-    let fresh;
-    let fs = match state.writer.as_ref() {
-        Some(writer) => {
-            live = writer.view().map_err(map_error)?;
-            &live
+    with_view(state, |fs| {
+        trace("read: mounted");
+        let inode = fs.inode(ino).map_err(map_error)?;
+        trace("read: inode");
+        if inode.is_dir() {
+            return Err(status::STATUS_INVALID_DEVICE_REQUEST);
         }
-        None => {
-            fresh = mount.open()?;
-            &fresh
-        }
-    };
-    trace("read: mounted");
-    let inode = fs.inode(ino).map_err(map_error)?;
-    trace("read: inode");
-    if inode.is_dir() {
-        return Err(status::STATUS_INVALID_DEVICE_REQUEST);
-    }
-    let result = fs.read(&inode, offset, buffer).map_err(map_error);
-    trace("read: done");
-    result
+        let result = fs.read(&inode, offset, buffer).map_err(map_error);
+        trace("read: done");
+        result
+    })
 }
 
 /// Writes into a file at the byte offset a request carries.
@@ -887,17 +899,35 @@ pub fn set_end_of_file(
     if state.volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     }
+    // Traced because a refusal here is invisible in Win32's error code alone: `SetEndOfFile` answers
+    // `win32=87` whether the length was refused by the core, by the writer, or by a read of the inode.
+    // The serial log carries these (`serial-*.log`), and each marker names the branch.
+    trace_num("eof: ino", ino);
+    trace_num("eof: want_lo", size as u32);
     let changed = with_writer(state, Durability::Deferred, |writer| {
         // The inode is read *here*, in the session, so a deferred write is visible and a request for the
         // length the file already has stays a no-op instead of becoming a zero-filling "extension".
-        let inode = writer.read_inode(ino).map_err(map_error)?;
+        let inode = match writer.read_inode(ino) {
+            Ok(inode) => inode,
+            Err(error) => {
+                trace_num("eof: read-inode-failed", ino);
+                return Err(map_error(error));
+            }
+        };
+        trace_num("eof: current_lo", inode.size() as u32);
         if inode.is_dir() {
+            trace_num("eof: refused-dir", ino);
             return Err(status::STATUS_INVALID_DEVICE_REQUEST);
         }
         if size == inode.size() {
+            trace_num("eof: noop", ino);
             return Ok(false);
         }
-        writer.end_of_file(ino, size).map_err(map_error)?;
+        if let Err(error) = writer.end_of_file(ino, size) {
+            trace_num("eof: resize-failed", ino);
+            return Err(map_error(error));
+        }
+        trace_num("eof: resized", ino);
         Ok(true)
     })?;
     if changed {
@@ -906,6 +936,46 @@ pub fn set_end_of_file(
         // turn a caller's no-op into a flush of the session's deferred data.
         commit_pending(state)?;
     }
+    Ok(())
+}
+
+/// Acknowledges `FileAllocationInformation`: a request to reserve space, which this driver cannot reserve.
+///
+/// **This arm exists because `SetEndOfFile` sends it.**  ReactOS's `SetEndOfFile` is three requests -- query
+/// the position, set the end of file, then set the *allocation* size
+/// (`dll/win32/kernel32/client/file/fileinfo.c:943-1005`) -- and refusing the third made *every* `SetEndOfFile`
+/// fail with `win32=87` even though the first two had succeeded.  Traced on the guest: the end-of-file handler
+/// logged `eof: noop` (its success path) on both of the calls that arrive per file, while Win32 still answered
+/// FALSE.  That is the probe's `seteof_refused=26`, in both write modes, and it threw away the result of the
+/// request that had already done the work.
+///
+/// **The promise this makes is deliberately weaker than NT's, and it is the honest one here**: blocks are
+/// allocated when they are written, and F2FS has no reservation concept this could bind, so answering success
+/// means "the file may grow to this size, allocated as it is written" rather than "this space is set aside".  The
+/// alternative was measured and is worse: refusing takes `SetEndOfFile` away from every application.  A caller
+/// that relies on the reservation to avoid a later `ERROR_DISK_FULL` is not served by this driver yet, and the
+/// comment says so rather than pretending.
+///
+/// # Errors
+/// A directory, an unreadable inode, or a volume that is not writable.
+pub fn acknowledge_allocation(
+    state: &mut crate::context::DeviceState,
+    ino: u32,
+    size: u64,
+) -> core::result::Result<(), i32> {
+    let _held = crate::gate::enter();
+    require_writable(&state.volume)?;
+    if state.volume.mount.is_none() {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
+    // Read the inode through the session: a request for a file this session created must not be refused, and a
+    // directory must be refused the way every other mutating request refuses one.
+    let inode = with_view(state, |fs| fs.inode(ino).map_err(map_error))?;
+    if inode.is_dir() {
+        return Err(status::STATUS_INVALID_DEVICE_REQUEST);
+    }
+    trace_num("alloc: ino", ino);
+    trace_num("alloc: size_lo", size as u32);
     Ok(())
 }
 
@@ -1005,7 +1075,7 @@ fn trace(label: &str) {
 
 /// Prints a label and a number, for placing a fault in a loop.
 #[cfg(windows)]
-fn trace_num(label: &str, value: u32) {
+pub(crate) fn trace_num(label: &str, value: u32) {
     use core::fmt::Write;
     let mut line = crate::allocator::PanicBuffer::new();
     let _ = write!(line, "f2fs.sys: {label}={value}\n");
@@ -1220,22 +1290,17 @@ pub fn file_facts(
     ino: u32,
 ) -> core::result::Result<crate::serve::FileFacts, i32> {
     let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
-    // **The rule the read path follows, applied to a query**: prefer the live view, because a fresh mount cannot
-    // see what this session has not committed.  A snapshot taken here and kept in the file context is still a
-    // snapshot, which is why `query_information` re-asks this function for the classes that carry a size.
-    let live;
-    let fresh;
-    let fs = match state.writer.as_ref() {
-        Some(writer) => {
-            live = writer.view().map_err(map_error)?;
-            &live
-        }
-        None => {
-            fresh = mount.open()?;
-            &fresh
-        }
-    };
-    let inode = fs.inode(ino).map_err(map_error)?;
+    // **The rule the read path follows, applied to a query**: the live view, because a snapshot kept in the
+    // file context is still a snapshot -- which is why `query_information` re-asks this function for the
+    // classes that carry a size.
+    let (inode, ea_size) = with_view(state, |fs| {
+        let inode = fs.inode(ino).map_err(map_error)?;
+        let ea_size = match fs.xattr_stream(&inode) {
+            Ok(Some(stream)) => stream.entries().map(|e| e.len()).unwrap_or(0) as u32,
+            _ => 0,
+        };
+        Ok((inode, ea_size))
+    })?;
     let name = {
         let mut bytes = Vec::new();
         if inode.ino != mount.root_ino {
@@ -1243,10 +1308,6 @@ pub fn file_facts(
             bytes.extend_from_slice(&inode.i.i_name[..inode.i.i_namelen as usize]);
         }
         crate::dirquery::name_utf16(&bytes)
-    };
-    let ea_size = match fs.xattr_stream(&inode) {
-        Ok(Some(stream)) => stream.entries().map(|e| e.len()).unwrap_or(0) as u32,
-        _ => 0,
     };
     Ok(crate::serve::FileFacts {
         basic: crate::query::basic(&inode),
@@ -2453,6 +2514,30 @@ mod tests {
             file_facts(&state, ino).expect("facts after").standard.end_of_file,
             5,
             "a query must report the length the write gave the file, not the length at create"
+        );
+    }
+
+    /// **`FileAllocationInformation` is acknowledged, and a directory is not.**  ReactOS's `SetEndOfFile` sends
+    /// this class *after* the end-of-file request, so refusing it made every `SetEndOfFile` fail with win32=87
+    /// while the request that did the work had succeeded.  The reservation it asks for is not performed -- this
+    /// driver allocates on write -- and the test says only what is true: the class is accepted for a file, and a
+    /// directory is still refused the way every mutating request refuses one.
+    #[test]
+    fn an_allocation_request_is_acknowledged_for_a_file_and_refused_for_a_directory() {
+        let (mut state, ino) = rw_volume_with_file();
+        acknowledge_allocation(&mut state, ino, 8192).expect("a file's allocation request is acknowledged");
+        // The file is untouched: no length was set and no block was allocated for a request that reserves nothing.
+        assert_eq!(file_facts(&state, ino).expect("facts").standard.end_of_file, 0, "the length is unchanged");
+        assert_eq!(
+            acknowledge_allocation(&mut state, 3, 8192),
+            Err(status::STATUS_INVALID_DEVICE_REQUEST),
+            "a directory has no allocation to set"
+        );
+        let mut bare = crate::context::DeviceState::default();
+        assert_eq!(
+            acknowledge_allocation(&mut bare, 1, 8192),
+            Err(status::STATUS_NOT_IMPLEMENTED),
+            "no mount, no allocation"
         );
     }
 

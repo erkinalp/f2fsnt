@@ -76,6 +76,13 @@ pub const FILE_MODE_INFORMATION: u32 = 16;
 pub const FILE_ALIGNMENT_INFORMATION: u32 = 17;
 /// `FileEndOfFileInformation`.
 pub const FILE_END_OF_FILE_INFORMATION: u32 = 20;
+
+/// `FileAllocationInformation`, the class **`SetEndOfFile` sends after the end-of-file one**.
+///
+/// `ndk/iotypes.h:469-470` numbers this 19 and the end-of-file class 20, and
+/// `dll/win32/kernel32/client/file/fileinfo.c:943-1005` sends both -- the position query, then the end of file,
+/// then this.  Refusing it was what made every `SetEndOfFile` fail on the guest.
+pub const FILE_ALLOCATION_INFORMATION: u32 = 19;
 /// `FileNetworkOpenInformation`.
 pub const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
 /// `FileIdBothDirectoryInformation`.
@@ -222,6 +229,18 @@ mod tests {
 
     /// Every class this driver claims maps to the query that answers it, and the ones it does
     /// not claim are refused rather than answered with something of the wrong shape.
+    #[test]
+    /// `SetEndOfFile` is three requests on ReactOS, and this is the third: the position, the end of file, then
+    /// the allocation size (`dll/win32/kernel32/client/file/fileinfo.c:943-1005`).  Its number comes from
+    /// `ndk/iotypes.h:469`, one below the end-of-file class, and a driver that refuses it breaks `SetEndOfFile`
+    /// entirely -- measured as win32=87 on every file, in both write modes.
+    #[test]
+    fn the_allocation_class_sits_below_the_end_of_file_one() {
+        assert_eq!(FILE_ALLOCATION_INFORMATION, 19);
+        assert_eq!(FILE_END_OF_FILE_INFORMATION, 20);
+        assert_eq!(unserved_class(), status::STATUS_INVALID_INFO_CLASS);
+    }
+
     #[test]
     fn the_classes_map_or_are_refused() {
         assert_eq!(query_for(FILE_BASIC_INFORMATION), Some(Query::Basic));

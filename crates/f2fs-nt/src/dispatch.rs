@@ -663,6 +663,24 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
     };
     let outcome = match class {
         classes::FILE_END_OF_FILE_INFORMATION => {
+            crate::perform::trace_num("eof: length", length as u32);
+            if length < 8 {
+                crate::perform::trace_num("eof: short", length as u32);
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+                crate::perform::trace_num("eof: no-buffer", length as u32);
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            let size = u64::from_le_bytes(buffer[..8].try_into().expect("eight bytes"));
+            crate::perform::trace_num("eof: size_hi", u32::try_from(size >> 32).unwrap_or(u32::MAX));
+            crate::perform::set_end_of_file(state, context.ino, size)
+        }
+        // **`FileAllocationInformation`**, which is not a reservation this driver can honour -- see
+        // `perform::acknowledge_allocation` -- but which `SetEndOfFile` sends *after* the end-of-file request,
+        // so refusing it discarded the result of the request that had already done the work.
+        classes::FILE_ALLOCATION_INFORMATION => {
+            crate::perform::trace_num("alloc: length", length as u32);
             if length < 8 {
                 return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
             }
@@ -670,7 +688,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
             };
             let size = u64::from_le_bytes(buffer[..8].try_into().expect("eight bytes"));
-            crate::perform::set_end_of_file(state, context.ino, size)
+            crate::perform::acknowledge_allocation(state, context.ino, size)
         }
         // **Setting the position**, which is `SetFilePointer`'s class and the other half of the position
         // contract: reads and writes advance `FileObject->CurrentByteOffset` (see `advance_position`), so a
