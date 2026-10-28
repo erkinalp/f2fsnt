@@ -5705,3 +5705,28 @@ reports **every check `[Ok]`**, including `valid_block_count matching with CP [0
 correct count in hex, which is what the "0x75" in every earlier round had been pointing at: the *right* number in
 the *wrong* place, or rather the right number where our broken counter had said 186.  The ordinary-program suite is
 30 of 31 (byte-range locks remain), six host verifications pass, both shutdowns clean.
+
+## 2026-10-29, the boot-time journeys: all ten pass against a debug FreeLoader with the f2fs reader
+
+`scripts/e2e/f2fs-boot.sh all --keep --boot-files /var/tmp/libernt-src/output-GCC-i386-debug/boot/freeldr/freeldr`
+(loader built 2026-10-28 13:03, after the last change to `contrib/freeldr-f2fs`, 00:11):
+
+```
+passed : 01-fat-payload-probe 02-harness-detects-a-dead-payload 09-f2fs-whole-file-payload
+         10-f2fs-happy-big-payload 11-f2fs-mixed-case-config 12-f2fs-unsupported-feature
+         13-f2fs-bare-mkfs 14-f2fs-crashed-volume 15-f2fs-subdir-inline-data
+         17-f2fs-inline-data-payload
+pending: none      failed: none
+```
+
+The two earlier runs matter as much as this one.  With the **reference** build extracted from `ReactOS.img` the
+nine f2fs journeys are all `pending` with the recorded reason "needs `--boot-files` with a FreeLoader build that
+has the f2fs driver (the default reference build has none)" -- never a silent skip.  And `02-harness-detects-a-dead
+-payload` is pending on the *release* loader because it compiles serial diagnostics out; the debug build keeps
+them, which is why it runs and passes here.
+
+What the ten together cover: a whole file read from f2fs and entered; a payload larger than 11.56 MiB, i.e. the
+indirect node levels; a config naming `\payload.bin` against a volume holding `PAYLOAD.BIN`; an unsupported feature
+bit refused by name rather than hung; a bare `mkfs.f2fs` volume whose SIT lives only in the NAT/SIT journal; a
+crashed (dirty) volume still booting, because the loader needs no counters; a payload under `\BOOT` with
+per-component case folding; and a 512-byte payload stored inline in the inode.
