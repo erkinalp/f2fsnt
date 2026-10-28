@@ -130,7 +130,7 @@ all commit the shared writer.
 registry values at all (`grep ZwOpenKey` finds nothing), so the wiring has to be built rather than found.
 Three ways, in the order they seem right:
 
-1. **A `Parameters` value** (`	Registry\Machine\System\CurrentControlSet\Services2fs\Parameters`
+1. **A `Parameters` value** (`\Registry\Machine\System\CurrentControlSet\Services\f2fs\Parameters
    `WriteBack` = DWORD).  The conventional NT answer: `ZwOpenKey` + `ZwQueryValueKey` imports, an
    `AddReg` entry in `f2fs.inf` defaulting to 0, and the read at mount.  Roughly a page of code, and it
    keeps the current default untouched.
