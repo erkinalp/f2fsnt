@@ -415,6 +415,23 @@ not the bytes that come back.**  Two candidates, distinguishable:
 The next experiment separates them with the counter that has been waiting: count `write_block` calls and compare
 their number and payloads against what the read returns.
 
+**And the counter answers it: the buffer is right.**  `run-20261028T145603Z`, write-back, the instrumented driver --
+the first four bytes of the first writes, straight off the serial line:
+
+    f2fs.sys: write sample ino=11 len=4095 first=1a02ac55
+    f2fs.sys: write sample ino=12 len=4096 first=a06e4690
+
+`size-4096.bin` begins `a0 6e 46 90`, so the driver is holding **exactly** the dataset's bytes and passing them on.
+Candidate 1 is dead: no buffer problem, no MDL problem, nothing wrong with what the request contains.
+
+So the defect is downstream of `perform::write`'s entry -- inside the session's storage of bytes it demonstrably
+received.  That is the narrowest the search has been, and it is narrow because the instrument said so rather than
+because the reasoning was elegant.
+
+The next step is inside the writer rather than around it: `write_at` reports success, `rewrite_inode` runs, and a
+read through the same session still disagrees -- so the question is now which of those two facts is not what it
+appears, and the answer is one host test away using a session that outlives several commits.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
