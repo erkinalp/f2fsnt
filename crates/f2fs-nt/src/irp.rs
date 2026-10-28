@@ -266,34 +266,6 @@ impl IoStackLocation {
         self.u32_at(crate::measured::QD_LENGTH)
     }
 
-    /// `Parameters.QueryDirectory.FileName`.
-    #[must_use]
-    /// `Parameters.SetSecurity.SecurityDescriptor`.
-    ///
-    /// The same slot as a create's `SecurityContext`: both are the first member of their `Parameters` arm.
-    #[must_use]
-    pub fn set_security_descriptor(&self) -> *mut c_void {
-        self.ptr_at(crate::measured::CREATE_SECURITY)
-    }
-
-    /// `Parameters.SetSecurity.SecurityInformation`.
-    ///
-    /// The second member, so it sits one pointer past the descriptor -- which is why this is computed from
-    /// `size_of::<usize>()` rather than written as a number.
-    #[must_use]
-    pub fn set_security_information(&self) -> u32 {
-        self.u32_at(crate::measured::CREATE_SECURITY + core::mem::size_of::<usize>())
-    }
-
-    /// `Parameters.QuerySecurity.Length`.
-    ///
-    /// The same offset as the directory query's: both are the first member of their `Parameters` arm,
-    /// which is why one measured constant answers for both.
-    #[must_use]
-    pub fn security_length(&self) -> u32 {
-        self.u32_at(crate::measured::QD_LENGTH)
-    }
-
     /// The address of `Parameters.QueryDirectory.FileName`.
     ///
     /// Embedded, like `FILE_OBJECT.FileName` and for the same reason: a pointer read here returns the
