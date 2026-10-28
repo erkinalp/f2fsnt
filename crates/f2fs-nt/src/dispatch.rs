@@ -14,6 +14,7 @@
 use core::ffi::c_void;
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::classes;
 use crate::fsctl;
@@ -175,7 +176,10 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let packed = stack.create_options();
     let disposition = (packed >> 24) & 0xff;
     let options = packed & 0x00ff_ffff;
+    crate::perform::trace_num("create: disposition", disposition);
+    crate::perform::trace_num("create: options", options);
     if let Err(status) = crate::create::validate(disposition, options) {
+        crate::perform::trace_num("create: refused-launch", u32::try_from(status & 0xffff).unwrap_or(0xffff));
         return unsafe { fail(irp, status) };
     }
     // The name, and the handle a relative one would be relative to.
@@ -287,7 +291,10 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     }
     let outcome = match crate::perform::create(state, text, action, step, options) {
         Ok(outcome) => outcome,
-        Err(status) => return unsafe { fail(irp, status) },
+        Err(status) => {
+            crate::perform::trace_num("create: failed_lo", u32::try_from(status & 0xffff).unwrap_or(0xffff));
+            return unsafe { fail(irp, status) };
+        }
     };
     // The handle's state, which every later request on this handle reads.  Without it a query on
     // this handle would be refused, which is exactly what filling it is for.
@@ -730,18 +737,31 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 crate::measured::RENAME_LENGTH,
                 crate::measured::RENAME_NAME,
             );
-            let (units, replace) = match unsafe { name_and_replace(irp, length, offsets) } {
-                Ok(pair) => pair,
+            crate::perform::trace_num("rename: length", length as u32);
+            crate::perform::trace_num("rename: old_parent", context.parent_ino);
+            let (new_parent, new_name, replace) = match unsafe { rename_target(irp, stack, length, offsets) }
+            {
+                Ok(target) => target,
                 Err(status) => return unsafe { fail(irp, status) },
             };
-            let path = match crate::path::to_f2fs_path(&units) {
-                Ok(path) => path,
-                Err(status) => return unsafe { fail(irp, status) },
-            };
-            let Ok(text) = core::str::from_utf8(&path) else {
-                return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
-            };
-            crate::perform::rename(state, context.parent_ino, &context.name, text, replace)
+            crate::perform::trace_num("rename: new_parent", new_parent);
+            let status = crate::perform::rename(
+                state,
+                context.parent_ino,
+                &context.name,
+                new_parent,
+                &new_name,
+                replace,
+            );
+            // The low 16 bits: enough to tell the refusals apart in the serial log (0 = success).
+            crate::perform::trace_num(
+                "rename: returned_lo",
+                match status {
+                    Ok(()) => 0,
+                    Err(code) => u32::try_from(code & 0xffff).unwrap_or(0xffff),
+                },
+            );
+            status
         }
         // **Hard link.**  The same structure, and the same refusal for a non-null `RootDirectory`.
         classes::FILE_LINK_INFORMATION => {
@@ -751,18 +771,14 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 crate::measured::LINK_LENGTH,
                 crate::measured::LINK_NAME,
             );
-            let (units, _replace) = match unsafe { name_and_replace(irp, length, offsets) } {
-                Ok(pair) => pair,
-                Err(status) => return unsafe { fail(irp, status) },
-            };
-            let path = match crate::path::to_f2fs_path(&units) {
-                Ok(path) => path,
-                Err(status) => return unsafe { fail(irp, status) },
-            };
-            let Ok(text) = core::str::from_utf8(&path) else {
-                return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
-            };
-            crate::perform::link(state, context.ino, text)
+            // The same target contract as a rename: the I/O manager resolved the parent and passes its
+            // file object, so `FileName` is only consulted for the entry's own name.
+            let (new_parent, new_name, _replace) =
+                match unsafe { rename_target(irp, stack, length, offsets) } {
+                    Ok(target) => target,
+                    Err(status) => return unsafe { fail(irp, status) },
+                };
+            crate::perform::link(state, context.ino, new_parent, &new_name)
         }
         classes::FILE_DISPOSITION_INFORMATION => {
             if length < 1 {
@@ -1825,6 +1841,45 @@ unsafe fn file_context_of(stack: &IoStackLocation) -> *mut c_void {
     }
     // SAFETY: checked non-null; the I/O manager owns the FILE_OBJECT for the request.
     unsafe { (*file).fs_context() }
+}
+
+/// The directory a rename or a link targets, and the entry's own name inside it.
+///
+/// **`Parameters.SetFile.FileObject` is the target's parent directory**, which the I/O manager resolved
+/// and opened before this request arrived (`ntoskrnl/io/iomgr/iofunc.c:1101`).  `FileName` stays the full
+/// path the caller supplied, device prefix and all, so the only part of it worth reading is the last
+/// component: the name of the entry.  Reading the file object is what makes the target of a
+/// `MoveFileExW` land where the caller asked; deriving the directory from the path instead was measured
+/// on the guest as `rename: no-new-parent`, with every move failing `STATUS_OBJECT_PATH_NOT_FOUND`.
+///
+/// A kernel caller may name the target with `RootDirectory` and a relative name instead.  That shape is
+/// refused rather than guessed: resolving it against this driver's root would move the file somewhere the
+/// caller never named.
+///
+/// # Safety
+/// As [`set_information`]: the caller is the I/O manager, with a live IRP.
+unsafe fn rename_target(
+    irp: &mut Irp,
+    stack: &IoStackLocation,
+    length: usize,
+    offsets: (usize, usize, usize, usize),
+) -> core::result::Result<(u32, Vec<u8>, bool), i32> {
+    let (units, replace) = unsafe { name_and_replace(irp, length, offsets)? };
+    let target = unsafe { stack.set_information_file_object() };
+    if target.is_null() {
+        return Err(ffi::STATUS_NOT_IMPLEMENTED);
+    }
+    // SAFETY: the I/O manager keeps the target file object live for the duration of the request.
+    let context = unsafe { FileContext::from_fs_context((*target).fs_context()) }
+        .ok_or(ffi::STATUS_INVALID_PARAMETER)?;
+    // `to_f2fs_path` refuses `..`, `/` and embedded NULs, which is the validation this name needs; the
+    // device prefix it leaves in place is harmless because only the last component is used.
+    let path = crate::path::to_f2fs_path(&units)?;
+    let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or(&[]);
+    if name.is_empty() {
+        return Err(ffi::STATUS_OBJECT_NAME_INVALID);
+    }
+    Ok((context.ino, name.to_vec(), replace))
 }
 
 /// Serves `IRP_MJ_QUERY_VOLUME_INFORMATION` from the device extension's volume context.

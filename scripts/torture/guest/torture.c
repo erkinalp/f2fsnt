@@ -1043,6 +1043,459 @@ static int run_probe(void)
     return 0;
 }
 
+/* ------------------------------------------------------------------ read-write, as a program does it */
+/*
+ * **The copy above only ever CREATE_ALWAYS's a new file, and that is a blind spot that cost real defects.**
+ * An ordinary program opens an *existing* file, seeks, overwrites part of it, appends, truncates it and
+ * deletes it. None of that was measured, so two defects lived through nineteen "26 of 26" rounds: a
+ * `SetEndOfFile` that zero-filled the file it had just written, and a size query that answered the length
+ * from create time. Both make a filesystem useless for writing, and neither can be seen by copying new
+ * files in and reading them back.
+ *
+ * This runs on the volume under test, in a directory it removes again, so the copy's own verification is
+ * unaffected. Every step is compared against the bytes it should hold -- a length alone would have passed
+ * the zeroing.
+ */
+static unsigned g_rw_ok;
+static unsigned g_rw_failed;
+
+static void rw_note(int ok, const char *stage, const char *rel, const char *detail, DWORD win32)
+{
+    if (ok) {
+        ++g_rw_ok;
+        note("RW ok stage=%s rel=%s %s", stage, rel, detail);
+    } else {
+        ++g_rw_failed;
+        note("RW FAIL stage=%s rel=%s %s win32=%lu", stage, rel, detail, (unsigned long)win32);
+    }
+}
+
+/* A seed-dependent byte sequence: a stale or zeroed block cannot match it by luck, and two steps cannot
+ * match each other. */
+static void rw_fill(unsigned char *p, size_t n, unsigned seed)
+{
+    size_t i;
+    unsigned x = seed * 2654435761u + 1u;
+    for (i = 0; i < n; ++i) {
+        x = x * 1103515245u + 12345u;
+        p[i] = (unsigned char)((x >> 16) & 0xff);
+    }
+}
+
+/* Opens a file for writing, emptying nothing: the shape an ordinary program uses to modify a file. */
+static HANDLE rw_open_write(const wchar_t *path, DWORD disposition)
+{
+    return CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, disposition,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static int rw_write_at(HANDLE h, LONGLONG at, const unsigned char *p, DWORD n)
+{
+    LARGE_INTEGER pos;
+    DWORD wrote = 0;
+    pos.QuadPart = at;
+    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) {
+        return 0;
+    }
+    return WriteFile(h, p, n, &wrote, NULL) && wrote == n;
+}
+
+/* Reads the whole file into buf and reports how many bytes arrived.  The handle must be closed first:
+ * the probe opens with share mode 0, so a read handle cannot coexist with the write handle. */
+static int rw_read_all(const wchar_t *path, unsigned char *buf, DWORD cap, DWORD *got)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD total = 0;
+    int ok = 1;
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    while (total < cap) {
+        DWORD n = 0;
+        if (!ReadFile(h, buf + total, cap - total, &n, NULL)) {
+            ok = 0;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += n;
+    }
+    CloseHandle(h);
+    *got = total;
+    return ok;
+}
+
+static LONGLONG rw_size(const wchar_t *path)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    LARGE_INTEGER size;
+    if (h == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    size.QuadPart = -1;
+    if (!GetFileSizeEx(h, &size)) {
+        size.QuadPart = -1;
+    }
+    CloseHandle(h);
+    return size.QuadPart;
+}
+
+/* Compares the file against want[0..want_len) and, in the same call, against the size a query reports. */
+static void rw_check(const wchar_t *path, const char *rel, const char *stage,
+                     const unsigned char *want, DWORD want_len)
+{
+    unsigned char *got = (unsigned char *)malloc(65536 + 4096);
+    DWORD n = 0;
+    LONGLONG reported;
+    int ok;
+
+    if (got == NULL) {
+        rw_note(0, stage, rel, "no memory", 0);
+        return;
+    }
+    if (!rw_read_all(path, got, 65536 + 4096, &n)) {
+        rw_note(0, stage, rel, "reopen-read failed", (DWORD)GetLastError());
+        free(got);
+        return;
+    }
+    reported = rw_size(path);
+    ok = (n == want_len) && (memcmp(got, want, want_len) == 0) && (reported == (LONGLONG)want_len);
+    if (ok) {
+        char detail[160];
+        _snprintf(detail, sizeof detail, "bytes=%lu size_query=%lld", (unsigned long)n,
+                  (long long)reported);
+        rw_note(1, stage, rel, detail, 0);
+    } else if (memcmp(got, want, want_len) != 0) {
+        /* Say *where* they differ: a length-only report is exactly what let the zeroing through. */
+        size_t k = 0;
+        while (k < want_len && k < n && got[k] == want[k]) {
+            ++k;
+        }
+        {
+            char detail[200];
+            _snprintf(detail, sizeof detail,
+                      "content differs at byte %lu (read %lu of %lu, size_query=%lld)",
+                      (unsigned long)k, (unsigned long)n, (unsigned long)want_len,
+                      (long long)reported);
+            rw_note(0, stage, rel, detail, 0);
+        }
+    } else {
+        char detail[200];
+        _snprintf(detail, sizeof detail, "size mismatch read=%lu want=%lu size_query=%lld",
+                  (unsigned long)n, (unsigned long)want_len, (long long)reported);
+        rw_note(0, stage, rel, detail, 0);
+    }
+    free(got);
+}
+
+/*
+ * The sequence, in the order a program would do it.  `want` carries what the file must hold at each step,
+ * so each step is checked against the *previous* steps' effects as well as its own.
+ */
+static void rw_exercise(const wchar_t *dst)
+{
+    unsigned char *w1 = (unsigned char *)malloc(8192);
+    unsigned char *w2 = (unsigned char *)malloc(4096);
+    unsigned char *w3 = (unsigned char *)malloc(4096);
+    unsigned char *w4 = (unsigned char *)malloc(100);
+    unsigned char *want = (unsigned char *)malloc(12288 + 4096);
+    wchar_t a[PATH_CAP];
+    wchar_t b[PATH_CAP];
+    HANDLE h;
+    DWORD win32 = 0;
+    int ok;
+
+    if (w1 == NULL || w2 == NULL || w3 == NULL || w4 == NULL || want == NULL) {
+        note("RW FAIL stage=setup detail=no-memory");
+        ++g_rw_failed;
+        goto done;
+    }
+    rw_fill(w1, 8192, 0x11);
+    rw_fill(w2, 4096, 0x22);
+    rw_fill(w3, 4096, 0x33);
+    rw_fill(w4, 100, 0x44);
+
+    if (make_dir(dst, "rw") != 0) {
+        rw_note(0, "mkdir", "rw", "cannot create the directory", (DWORD)GetLastError());
+        goto done;
+    }
+    join_path(a, PATH_CAP, dst, "rw/a.bin", 2);
+    join_path(b, PATH_CAP, dst, "rw/b.bin", 2);
+
+    /* 1. create and write 8192 bytes. */
+    h = rw_open_write(a, CREATE_ALWAYS);
+    if (h == INVALID_HANDLE_VALUE) {
+        rw_note(0, "create", "rw/a.bin", "create failed", (DWORD)GetLastError());
+        goto cleanup;
+    }
+    ok = rw_write_at(h, 0, w1, 8192);
+    win32 = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    rw_note(ok, "write", "rw/a.bin", ok ? "8192 bytes at 0" : "write failed", win32);
+    memcpy(want, w1, 8192);
+    rw_check(a, "rw/a.bin", "read-after-write", want, 8192);
+
+    /* 2. **overwrite** the second half of the existing file. */
+    h = rw_open_write(a, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) {
+        rw_note(0, "reopen-write", "rw/a.bin", "cannot reopen an existing file for writing",
+                (DWORD)GetLastError());
+        goto cleanup;
+    }
+    ok = rw_write_at(h, 4096, w2, 4096);
+    win32 = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    rw_note(ok, "overwrite", "rw/a.bin", ok ? "4096 bytes at 4096" : "write failed", win32);
+    memcpy(want + 4096, w2, 4096);
+    rw_check(a, "rw/a.bin", "read-after-overwrite", want, 8192);
+
+    /* 3. **append** past the end, the way a log file grows. */
+    h = rw_open_write(a, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) {
+        rw_note(0, "reopen-append", "rw/a.bin", "cannot reopen", (DWORD)GetLastError());
+        goto cleanup;
+    }
+    {
+        LARGE_INTEGER zero, at;
+        zero.QuadPart = 0;
+        at.QuadPart = 0;
+        ok = SetFilePointerEx(h, zero, &at, FILE_END) && rw_write_at(h, at.QuadPart, w3, 4096);
+    }
+    win32 = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    rw_note(ok, "append", "rw/a.bin", ok ? "4096 bytes at end" : "append failed", win32);
+    memcpy(want + 8192, w3, 4096);
+    rw_check(a, "rw/a.bin", "read-after-append", want, 12288);
+
+    /* 4. **truncate** to a length in the middle of a block boundary. */
+    h = rw_open_write(a, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) {
+        rw_note(0, "reopen-truncate", "rw/a.bin", "cannot reopen", (DWORD)GetLastError());
+        goto cleanup;
+    }
+    {
+        LARGE_INTEGER pos;
+        pos.QuadPart = 5000;
+        ok = SetFilePointerEx(h, pos, NULL, FILE_BEGIN) && SetEndOfFile(h);
+    }
+    win32 = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    rw_note(ok, "truncate", "rw/a.bin", ok ? "end of file set to 5000" : "truncate failed", win32);
+    rw_check(a, "rw/a.bin", "read-after-truncate", want, 5000);
+
+    /* 5. **truncate to zero, then write again** -- the shape that destroyed files when SetEndOfFile
+     *    decided the current length from a stale mount. */
+    h = rw_open_write(a, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) {
+        rw_note(0, "reopen-zero", "rw/a.bin", "cannot reopen", (DWORD)GetLastError());
+        goto cleanup;
+    }
+    {
+        LARGE_INTEGER zero;
+        zero.QuadPart = 0;
+        ok = SetFilePointerEx(h, zero, NULL, FILE_BEGIN) && SetEndOfFile(h);
+    }
+    win32 = ok ? 0 : GetLastError();
+    if (ok) {
+        ok = rw_write_at(h, 0, w4, 100);
+        win32 = ok ? 0 : GetLastError();
+    }
+    CloseHandle(h);
+    rw_note(ok, "truncate-to-zero-and-write", "rw/a.bin", ok ? "0 then 100 bytes" : "failed", win32);
+    rw_check(a, "rw/a.bin", "read-after-zero-rewrite", w4, 100);
+
+    /* 6. **rename** an existing file, and keep reading it. */
+    if (MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING)) {
+        rw_note(1, "rename", "rw/a.bin -> rw/b.bin", "renamed", 0);
+        rw_check(b, "rw/b.bin", "read-after-rename", w4, 100);
+    } else {
+        rw_note(0, "rename", "rw/a.bin -> rw/b.bin", "rename failed", (DWORD)GetLastError());
+    }
+
+    /* 7. **delete** it, and require that it is gone. */
+    if (DeleteFileW(b)) {
+        HANDLE gone = CreateFileW(b, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (gone == INVALID_HANDLE_VALUE) {
+            rw_note(1, "delete", "rw/b.bin", "deleted, and reopening it fails", 0);
+        } else {
+            CloseHandle(gone);
+            rw_note(0, "delete", "rw/b.bin", "deleted but still opens", 0);
+        }
+    } else {
+        rw_note(0, "delete", "rw/b.bin", "delete failed", (DWORD)GetLastError());
+    }
+
+    /* 8. **append mode**, which is a different open (`FILE_APPEND_DATA`) and a different write path:
+     *    the operating system, not the caller, decides the offset. */
+    {
+        wchar_t c2[PATH_CAP];
+        unsigned char *w5 = (unsigned char *)malloc(200);
+        join_path(c2, PATH_CAP, dst, "rw/c.bin", 2);
+        if (w5 == NULL) {
+            rw_note(0, "append-mode-setup", "rw/c.bin", "no memory", 0);
+        } else {
+            HANDLE a2 = CreateFileW(c2, FILE_APPEND_DATA, 0, NULL, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, NULL);
+            int wrote_all = 0;
+            rw_fill(w5, 200, 0x55);
+            if (a2 == INVALID_HANDLE_VALUE) {
+                rw_note(0, "append-mode-open", "rw/c.bin", "cannot open with FILE_APPEND_DATA",
+                        (DWORD)GetLastError());
+            } else {
+                DWORD n1 = 0, n2 = 0;
+                /* **No seek here**: that is the point of append mode. */
+                wrote_all = WriteFile(a2, w5, 200, &n1, NULL) && n1 == 200 &&
+                            WriteFile(a2, w5, 200, &n2, NULL) && n2 == 200;
+                win32 = wrote_all ? 0 : GetLastError();
+                CloseHandle(a2);
+                rw_note(wrote_all, "append-mode-write", "rw/c.bin",
+                        wrote_all ? "two 200-byte writes with no seek" : "write failed", win32);
+                memcpy(want, w5, 200);
+                memcpy(want + 200, w5, 200);
+                rw_check(c2, "rw/c.bin", "read-after-append-mode", want, 400);
+            }
+            free(w5);
+        }
+    }
+
+    /* 9. **CREATE_ALWAYS on a file that already exists**: the truncating open every "save" uses. */
+    {
+        wchar_t c2[PATH_CAP];
+        unsigned char *w6 = (unsigned char *)malloc(50);
+        join_path(c2, PATH_CAP, dst, "rw/c.bin", 2);
+        if (w6 == NULL) {
+            rw_note(0, "truncate-open-setup", "rw/c.bin", "no memory", 0);
+        } else {
+            rw_fill(w6, 50, 0x66);
+            h = rw_open_write(c2, CREATE_ALWAYS);
+            if (h == INVALID_HANDLE_VALUE) {
+                rw_note(0, "truncate-open", "rw/c.bin", "CREATE_ALWAYS on an existing file failed",
+                        (DWORD)GetLastError());
+            } else {
+                ok = rw_write_at(h, 0, w6, 50);
+                win32 = ok ? 0 : GetLastError();
+                CloseHandle(h);
+                rw_note(ok, "truncate-open", "rw/c.bin",
+                        ok ? "CREATE_ALWAYS emptied it, then 50 bytes" : "write failed", win32);
+                rw_check(c2, "rw/c.bin", "read-after-truncate-open", w6, 50);
+            }
+            free(w6);
+        }
+    }
+
+    /* 10. **rename over an existing target** -- the atomic-save idiom: write a temporary file, then move
+     *     it onto the real name with MOVEFILE_REPLACE_EXISTING. */
+    {
+        wchar_t c2[PATH_CAP];
+        wchar_t d2[PATH_CAP];
+        unsigned char *w7 = (unsigned char *)malloc(10);
+        join_path(c2, PATH_CAP, dst, "rw/c.bin", 2);
+        join_path(d2, PATH_CAP, dst, "rw/d.bin", 2);
+        if (w7 == NULL) {
+            rw_note(0, "rename-replace-setup", "rw/d.bin", "no memory", 0);
+        } else {
+            rw_fill(w7, 10, 0x77);
+            h = rw_open_write(d2, CREATE_ALWAYS);
+            if (h == INVALID_HANDLE_VALUE) {
+                rw_note(0, "create-target", "rw/d.bin", "create failed", (DWORD)GetLastError());
+            } else {
+                rw_write_at(h, 0, w7, 10);
+                CloseHandle(h);
+                if (MoveFileExW(c2, d2, MOVEFILE_REPLACE_EXISTING)) {
+                    unsigned char *w8 = (unsigned char *)malloc(50);
+                    rw_note(1, "rename-replace", "rw/c.bin -> rw/d.bin", "replaced the existing target", 0);
+                    if (w8 != NULL) {
+                        /* The source name must be gone, and the target must hold the *source's* bytes:
+                         * that is what makes this a replace rather than a delete of the destination. */
+                        HANDLE src = CreateFileW(c2, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                                                 FILE_ATTRIBUTE_NORMAL, NULL);
+                        if (src != INVALID_HANDLE_VALUE) {
+                            CloseHandle(src);
+                            rw_note(0, "rename-replace", "rw/c.bin",
+                                    "the source name still exists after the replace", 0);
+                        }
+                        rw_fill(w8, 50, 0x66);
+                        rw_check(d2, "rw/d.bin", "read-after-rename-replace", w8, 50);
+                        free(w8);
+                    }
+                } else {
+                    rw_note(0, "rename-replace", "rw/c.bin -> rw/d.bin",
+                            "MOVEFILE_REPLACE_EXISTING failed", (DWORD)GetLastError());
+                }
+            }
+            free(w7);
+        }
+    }
+
+    /* 11. **move across directories**, then a directory that must refuse to be removed while non-empty
+     *     and accept once it is -- the temp-directory lifecycle an installer uses. */
+    {
+        wchar_t sub[PATH_CAP];
+        wchar_t d2[PATH_CAP];
+        wchar_t e2[PATH_CAP];
+        if (make_dir(dst, "rw2") != 0) {
+            rw_note(0, "mkdir2", "rw2", "cannot create the second directory", (DWORD)GetLastError());
+        } else {
+            join_path(sub, PATH_CAP, dst, "rw2/e.bin", 2);
+            join_path(d2, PATH_CAP, dst, "rw/d.bin", 2);
+            join_path(e2, PATH_CAP, dst, "rw2", 2);
+            if (MoveFileW(d2, sub)) {
+                rw_note(1, "move-across-directories", "rw/d.bin -> rw2/e.bin", "moved", 0);
+                {
+                    unsigned char *w10 = (unsigned char *)malloc(50);
+                    if (w10 != NULL) {
+                        rw_fill(w10, 50, 0x66);
+                        rw_check(sub, "rw2/e.bin", "read-after-move", w10, 50);
+                        free(w10);
+                    }
+                }
+                if (RemoveDirectoryW(e2)) {
+                    rw_note(0, "rmdir-nonempty", "rw2",
+                            "removed a directory that still holds a file", 0);
+                } else {
+                    rw_note(1, "rmdir-nonempty", "rw2",
+                            "refused a non-empty directory, as it must", (DWORD)GetLastError());
+                }
+                if (DeleteFileW(sub)) {
+                    rw_note(1, "delete-moved", "rw2/e.bin", "deleted", 0);
+                    if (RemoveDirectoryW(e2)) {
+                        rw_note(1, "rmdir-empty", "rw2", "removed the empty directory", 0);
+                    } else {
+                        rw_note(0, "rmdir-empty", "rw2", "removing an empty directory failed",
+                                (DWORD)GetLastError());
+                    }
+                } else {
+                    rw_note(0, "delete-moved", "rw2/e.bin", "delete failed", (DWORD)GetLastError());
+                }
+            } else {
+                rw_note(0, "move-across-directories", "rw/d.bin -> rw2/e.bin", "move failed",
+                        (DWORD)GetLastError());
+            }
+        }
+    }
+
+cleanup:
+    /* The directory goes too, so the volume's contents are what the copy's verification expects. */
+    {
+        wchar_t dir[PATH_CAP];
+        join_path(dir, PATH_CAP, dst, "rw", 2);
+        if (!RemoveDirectoryW(dir)) {
+            rw_note(0, "rmdir", "rw", "the exercise directory could not be removed",
+                    (DWORD)GetLastError());
+        } else {
+            rw_note(1, "rmdir", "rw", "removed", 0);
+        }
+    }
+done:
+    free(w1);
+    free(w2);
+    free(w3);
+    free(w4);
+    free(want);
+    note("RW-SUMMARY ok=%lu failed=%lu", (unsigned long)g_rw_ok, (unsigned long)g_rw_failed);
+}
+
 static int run_phase(const char *phase, const char *src_arg, const char *dst_arg, DWORD rbuf,
                      DWORD wbuf, int use_com1)
 {
@@ -1162,9 +1615,18 @@ static int run_phase(const char *phase, const char *src_arg, const char *dst_arg
         }
     }
 
+    /* **The ordinary-program exercise, on the volume under test.**  A copy creates files and reads them
+     * back; it never modifies one, which is how a driver that zeroed every file on `SetEndOfFile` passed
+     * nineteen rounds.  Run after the copy, in a directory it removes, so the copy's own verification still
+     * sees exactly the dataset. */
+    if (from_iso) {
+        rw_exercise(dst);
+    }
+
     {
         DWORD elapsed = GetTickCount() - started;
-        int result_ok = (g_files_failed == 0 && g_dirs_failed == 0 && g_checksum_mismatch == 0);
+        int result_ok = (g_files_failed == 0 && g_dirs_failed == 0 && g_checksum_mismatch == 0 &&
+                         g_rw_failed == 0);
         if (strcmp(phase, "in") == 0) {
             /* 8.3 on purpose: a long name here was created through the same FAT path as the log,
              * and a long-name create that fails silently would leave the second boot repeating

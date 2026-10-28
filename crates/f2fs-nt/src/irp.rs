@@ -202,6 +202,19 @@ impl IoStackLocation {
         self.u32_at(crate::measured::SETFILE_CLASS)
     }
 
+    /// `Parameters.SetFile.FileObject`: **the target's parent directory**, for a rename or a link.
+    ///
+    /// ReactOS's I/O manager resolves the target's parent itself and stores its file object here,
+    /// leaving `FileName` as the full path the caller supplied
+    /// (`ntoskrnl/io/iomgr/iofunc.c:1101`).  That is the contract to read: the name says *which*
+    /// entry, and this file object says *in which directory*.  A driver that resolves the name as a
+    /// path instead answers `STATUS_OBJECT_PATH_NOT_FOUND` for a directory the I/O manager has just
+    /// opened -- measured on the guest as every `MoveFileExW` failing with win32=2 or 3.
+    #[must_use]
+    pub fn set_information_file_object(&self) -> *mut FileObject {
+        self.ptr_at(crate::measured::SET_FILE_FILE_OBJECT).cast::<FileObject>()
+    }
+
     /// `Parameters.MountVolume.Vpb`, the volume parameter block being offered.
     #[must_use]
     pub fn mount_vpb(&self) -> *mut Vpb {

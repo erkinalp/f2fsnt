@@ -81,6 +81,11 @@ EMIT(write_key, offsetof(IO_STACK_LOCATION, Parameters.Write.Key))
 EMIT(write_offset, offsetof(IO_STACK_LOCATION, Parameters.Write.ByteOffset))
 EMIT(setfile_length, offsetof(IO_STACK_LOCATION, Parameters.SetFile.Length))
 EMIT(setfile_class, offsetof(IO_STACK_LOCATION, Parameters.SetFile.FileInformationClass))
+/* **The target's parent directory, which the I/O manager opens for a rename or a link.**  ReactOS's
+   `IopOpenLinkOrRenameTarget` opens it and stores the file object here (`io/iomgr/iofunc.c:1101`), while
+   leaving `FileName` as the full NT path -- which is why a FSD that resolves the name as a path instead
+   answers `STATUS_OBJECT_PATH_NOT_FOUND` for a name it just opened. */
+EMIT(setfile_fileobject, offsetof(IO_STACK_LOCATION, Parameters.SetFile.FileObject))
 /* `FILE_RENAME_INFORMATION` -- the structure the driver used to refuse a rename over, on the claim that
    this header did not declare it.  It does (ddk/ntifs.h:3125). */
 EMIT(rename_replace, offsetof(FILE_RENAME_INFORMATION, ReplaceIfExists))

@@ -346,75 +346,58 @@ pub const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
 /// `DACL_SECURITY_INFORMATION`.
 pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 
-/// Renames a name within the volume, which is `FileRenameInformation`.
+/// Renames an entry inside one directory to a name inside another.
 ///
-/// The **old** name is the handle's own -- `parent_ino` and `name` were captured when the handle was
-/// opened, because deleting and renaming both need the *name* rather than the inode.  The **new** one is
-/// the path the caller put in the structure, absolute from the volume root.
-///
-/// `replace_if_exists` is `FILE_RENAME_INFORMATION.ReplaceIfExists`: when it is clear, an existing target
-/// is `STATUS_OBJECT_NAME_COLLISION` rather than a silent overwrite.  The core's `Writer::rename` moves the
-/// dentry; the policy belongs here, where the caller's flag is known.
-///
-/// # Errors
-/// The mapped status of whatever refuses: a missing old or new parent, a target that exists and may not be
-/// replaced, a name that is too long, or an I/O failure.
+/// **The target's directory is passed in, not re-derived from a path.**  The I/O manager resolves the
+/// target's parent and hands the filesystem its file object
+/// (`ntoskrnl/io/iomgr/iofunc.c:1101`), so the only thing left to interpret is the entry's own name.
+/// Deriving it here was measured wrong on the guest: the name still carried the `\??\D:` device prefix,
+/// this resolved `/??/D:/rw`, and every `MoveFileExW` failed with `STATUS_OBJECT_PATH_NOT_FOUND`.
 pub fn rename(
     state: &mut crate::context::DeviceState,
     old_parent: u32,
     old_name: &[u8],
-    new_path: &str,
+    new_parent: u32,
+    new_name: &[u8],
     replace_if_exists: bool,
 ) -> core::result::Result<(), i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
     require_writable(&state.volume)?;
-    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
-    let (new_parent_path, new_name) = split(new_path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
-    let new_name = new_name.as_bytes();
+    if state.volume.mount.is_none() {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
     if new_name.is_empty() {
         return Err(status::STATUS_OBJECT_NAME_INVALID);
     }
     // **Renaming a name onto itself is a no-op, and it has to be handled before the replace logic.**  The
     // target then *is* the source: with `ReplaceIfExists` clear it would look like a collision, and with it
-    // set the unlink below would delete the very entry the rename is about to look for.  The core makes the
-    // same check; here it has to come first, because the policy above it runs before the core does.
-    if new_name == old_name {
-        let same_parent = {
-            let fs = mount.open()?;
-            match fs.lookup_path(new_parent_path) {
-                Ok(parent) => parent.ino == old_parent,
-                Err(Error::NotFound) => false,
-                Err(error) => return Err(map_error(error)),
-            }
-        };
-        if same_parent {
-            return Ok(());
-        }
+    // set the unlink below would delete the very entry the rename is about to look for.
+    if new_parent == old_parent && new_name == old_name {
+        return Ok(());
     }
     if new_name.len() > f2fs_core::layout::F2FS_NAME_LEN {
         return Err(status::STATUS_NAME_TOO_LONG);
     }
-    // The new parent, which must exist and must be a directory -- the same two checks `create` makes.
-    let new_parent = {
-        let fs = mount.open()?;
-        let parent = match fs.lookup_path(new_parent_path) {
-            Ok(inode) => inode,
-            Err(Error::NotFound) => return Err(status::STATUS_OBJECT_PATH_NOT_FOUND),
-            Err(error) => return Err(map_error(error)),
-        };
-        if !parent.is_dir() {
-            return Err(status::STATUS_NOT_A_DIRECTORY);
-        }
-        parent.ino
-    };
+    // The new parent must exist and must be a directory -- the same two checks `create` makes, read through
+    // the session so a directory this session made counts.
+    let parent_is_dir = with_view(state, |fs| {
+        let parent = fs.inode(new_parent).map_err(map_error)?;
+        Ok(parent.is_dir())
+    })?;
+    if !parent_is_dir {
+        trace_num("rename: new-parent-not-dir", new_parent);
+        return Err(status::STATUS_NOT_A_DIRECTORY);
+    }
     // **Replace is the caller's decision, not a default.**  `MoveFile` without `MOVEFILE_REPLACE_EXISTING`
     // clears the flag, and overwriting anyway would destroy a file the caller never named.
-    let target_exists = {
-        let fs = mount.open()?;
-        fs.lookup_path(new_path).is_ok()
-    };
+    let target_exists = with_view(state, |fs| {
+        let parent = fs.inode(new_parent).map_err(map_error)?;
+        Ok(fs.lookup_inode(&parent, new_name).map_err(map_error)?.is_some())
+    })?;
+    trace_num("rename: target_exists", u32::from(target_exists));
     if target_exists && !replace_if_exists {
+        trace_num("rename: collision", old_parent);
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
     }
     with_writer(state, Durability::Now, |writer| {
@@ -431,58 +414,43 @@ pub fn rename(
     })
 }
 
-/// Adds a second name for an existing inode, which is `FileLinkInformation`.
+/// Adds a second name for an inode, in the directory the I/O manager resolved.
 ///
-/// The new name is a path from the volume root; a non-null `RootDirectory` is refused in the handler that
-/// parses the structure, because resolving that handle needs an import this driver does not have.
-///
-/// The representation is the core's `Writer::link`: **one more dentry naming the same inode number, with
-/// `i_links` raised by one** -- which is what the Linux driver writes (`f2fs_link`: `FI_INC_LINK` plus
-/// `f2fs_add_link`).  That matters more than it looks: it is the reason a volume linked here reads correctly
-/// under F2FS on Linux, and a Linux-linked volume's second name is preserved by our writes instead of being
-/// orphaned.  The oracle test `a_hard_link_reproduces_the_shape_sload_writes` takes a Linux-made volume,
-/// removes one name, puts it back through this path, and asks `fsck.f2fs` whether the result is still valid.
-///
-/// # Errors
-/// The mapped status of whatever refuses: a missing or non-directory parent, a taken name, a directory
-/// target, or an I/O failure.
+/// The same contract as [`rename`]: the target's parent arrives as a file object, so this takes its inode
+/// rather than a path.
 pub fn link(
     state: &mut crate::context::DeviceState,
     ino: u32,
-    new_path: &str,
+    new_parent: u32,
+    new_name: &[u8],
 ) -> core::result::Result<(), i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
     require_writable(&state.volume)?;
-    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
-    let (new_parent_path, new_name) = split(new_path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
-    let new_name = new_name.as_bytes();
+    if state.volume.mount.is_none() {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
     if new_name.is_empty() {
         return Err(status::STATUS_OBJECT_NAME_INVALID);
     }
     if new_name.len() > f2fs_core::layout::F2FS_NAME_LEN {
         return Err(status::STATUS_NAME_TOO_LONG);
     }
-    let new_parent = {
-        let fs = mount.open()?;
-        let parent = match fs.lookup_path(new_parent_path) {
-            Ok(inode) => inode,
-            Err(Error::NotFound) => return Err(status::STATUS_OBJECT_PATH_NOT_FOUND),
-            Err(error) => return Err(map_error(error)),
-        };
-        if !parent.is_dir() {
-            return Err(status::STATUS_NOT_A_DIRECTORY);
-        }
-        parent.ino
-    };
+    let parent_is_dir = with_view(state, |fs| {
+        let parent = fs.inode(new_parent).map_err(map_error)?;
+        Ok(parent.is_dir())
+    })?;
+    if !parent_is_dir {
+        return Err(status::STATUS_NOT_A_DIRECTORY);
+    }
     // **A taken name is a collision, not an unsupported request.**  The core refuses an existing name with
-    // `Error::unsupported`, which mapped to `STATUS_NOT_IMPLEMENTED` — measured on a guest as 0xc0000002 to
+    // `Error::unsupported`, which mapped to `STATUS_NOT_IMPLEMENTED` -- measured on a guest as 0xc0000002 to
     // a perfectly ordinary `link` onto a name that exists.  The check belongs here, where the target's
     // existence is knowable, and it is the same one `rename` makes before deciding whether to replace.
-    let exists = {
-        let fs = mount.open()?;
-        fs.lookup_path(new_path).is_ok()
-    };
+    let exists = with_view(state, |fs| {
+        let parent = fs.inode(new_parent).map_err(map_error)?;
+        Ok(fs.lookup_inode(&parent, new_name).map_err(map_error)?.is_some())
+    })?;
     if exists {
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
     }
@@ -2845,23 +2813,23 @@ mod tests {
         let before = resolve(&state, "/one.txt").expect("resolve").1;
 
         // Move it, keeping the inode: a rename is not a copy.
-        rename(&mut state, 3, b"one.txt", "/renamed.txt", false).expect("rename");
+        rename(&mut state, 3, b"one.txt", 3, b"renamed.txt", false).expect("rename");
         assert_eq!(resolve(&state, "/one.txt").expect("resolve").0, Presence::Missing, "the old name is gone");
         assert_eq!(resolve(&state, "/renamed.txt").expect("resolve").1, before, "the same inode moved");
 
         // A target that exists is a collision when the caller did not ask to replace it.
-        let collision = rename(&mut state, 3, b"renamed.txt", "/two.txt", false);
+        let collision = rename(&mut state, 3, b"renamed.txt", 3, b"two.txt", false);
         assert_eq!(collision, Err(status::STATUS_OBJECT_NAME_COLLISION), "no silent overwrite");
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").1 != before, true, "and it is untouched");
 
         // Renaming a name onto itself is a no-op, not a collision and not a deletion -- with the replace
         // logic above it, an unguarded implementation would unlink the very entry it then renames.
-        rename(&mut state, 3, b"two.txt", "/two.txt", false).expect("self-rename with no replace");
-        rename(&mut state, 3, b"two.txt", "/two.txt", true).expect("self-rename with replace");
+        rename(&mut state, 3, b"two.txt", 3, b"two.txt", false).expect("self-rename with no replace");
+        rename(&mut state, 3, b"two.txt", 3, b"two.txt", true).expect("self-rename with replace");
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").0, Presence::File, "it is still there");
 
         // Asked to replace, it replaces.
-        rename(&mut state, 3, b"renamed.txt", "/two.txt", true).expect("replace");
+        rename(&mut state, 3, b"renamed.txt", 3, b"two.txt", true).expect("replace");
         assert_eq!(resolve(&state, "/renamed.txt").expect("resolve").0, Presence::Missing);
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").1, before, "the moved inode took the name");
     }
@@ -2875,7 +2843,7 @@ mod tests {
         create(&mut state, "/a.txt", action, step, 0).expect("create");
         let ino = resolve(&state, "/a.txt").expect("resolve").1;
 
-        link(&mut state, ino, "/b.txt").expect("link");
+        link(&mut state, ino, 3, b"b.txt").expect("link");
         assert_eq!(resolve(&state, "/b.txt").expect("resolve").1, ino, "the same inode, a second name");
         assert!(resolve(&state, "/a.txt").expect("resolve").0 != Presence::Missing, "the first survives");
 
@@ -2883,7 +2851,7 @@ mod tests {
         // either status, which is why a guest found the driver answering `STATUS_NOT_IMPLEMENTED` to an
         // ordinary link onto an existing name and nothing here objected.
         assert_eq!(
-            link(&mut state, ino, "/a.txt"),
+            link(&mut state, ino, 3, b"a.txt"),
             Err(status::STATUS_OBJECT_NAME_COLLISION),
             "linking onto an existing name does not replace it",
         );
@@ -2911,7 +2879,7 @@ mod tests {
         let (action, step) =
             create::decide(FILE_OPEN_IF, 0, Presence::Missing).expect("a decision for a new file");
         let made = create(&mut state, "/mk.txt", action, step, 0).expect("create");
-        rename(&mut state, 3, b"mk.txt", "/mk2.txt", false).expect("rename in the same interval");
+        rename(&mut state, 3, b"mk.txt", 3, b"mk2.txt", false).expect("rename in the same interval");
 
         let (action, step) =
             create::decide(FILE_OPEN_IF, 0, Presence::Missing).expect("a decision for a doomed file");

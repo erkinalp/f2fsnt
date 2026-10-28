@@ -377,6 +377,11 @@ _off_setfile_length:
 _off_setfile_class:
 	.long	8
 	.long	0
+	.globl	_off_setfile_fileobject
+	.align 8
+_off_setfile_fileobject:
+	.long	12
+	.long	0
 	.globl	_off_rename_replace
 	.align 8
 _off_rename_replace:

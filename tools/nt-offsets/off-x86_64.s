@@ -305,6 +305,10 @@ off_setfile_length:
 	.align 8
 off_setfile_class:
 	.quad	16
+	.globl	off_setfile_fileobject
+	.align 8
+off_setfile_fileobject:
+	.quad	24
 	.globl	off_rename_replace
 	.align 8
 off_rename_replace:

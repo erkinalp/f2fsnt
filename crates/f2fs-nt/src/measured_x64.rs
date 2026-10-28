@@ -220,6 +220,9 @@ pub const RENAME_NAME: usize = 20;
 
 /// Measured: `setfile_class`.
 pub const SETFILE_CLASS: usize = 16;
+/// `Parameters.SetFile.FileObject`: the target parent directory a rename or link resolved to.
+/// Measured (`tools/nt-offsets/off.c`, `setfile_fileobject`): 24 on x86-64, 12 on i386.
+pub const SET_FILE_FILE_OBJECT: usize = 24;
 
 /// Measured: `setfile_length`.
 pub const SETFILE_LENGTH: usize = 8;
