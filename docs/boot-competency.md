@@ -244,11 +244,12 @@ that fails without the fix.  **A test that cannot fail is not evidence** applied
 
 ### Phase B: start here
 
-1. **Establish where the process and the flags come from.**  The parameters give `Length` (a pointer), `Key` and
-   `ByteOffset` at measured offsets 8/16/24 (x86-64) and 4/8/12 (i386); they do **not** give the process or
-   `FailImmediately` in this toolchain's DDK.  The IRP's originating thread (`Tail.Overlay.Thread`, already
-   measured as `irp_stack`'s neighbour) or `IoGetCurrentProcess()` is the candidate, and the choice has to be
-   measured, not picked.
+1. **The process is `PsGetCurrentProcess()` -- answered by the reference, not chosen.**  Two FSDs in the reference
+   tree call the fast-check with exactly that (`btrfs/fastio.c:188,191`, `btrfs/fsctl.c:3371,3376`), passing a
+   stack `LARGE_INTEGER` for the length, and `fsctl.c:3371` also confirms the polarity (`if (!FsRtlFastCheckLockForWrite(...))`
+   means TRUE is "allowed").  So the earlier correction is settled: the process is *not* in the parameters, and the
+   thread's process is what goes in; the `FailImmediately`/`ExclusiveLock` flags travel to `FsRtlProcessFileLock`
+   inside the lock request itself, so the handler does not read them from the parameters at all.
 2. **One `FILE_LOCK` per inode**, in `DeviceState`, created with `FsRtlAllocateFileLock` on the first lock request
    for that inode and freed on the last close (with `FsRtlUninitializeFileLock` before `FsRtlFreeFileLock`).
    fastfat's FCB is the shape to copy, and two handles on one file must see one lock state.
