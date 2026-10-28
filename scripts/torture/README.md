@@ -73,8 +73,8 @@ already do.
 
 | case | status |
 |---|---|
-| boundary sizes, many files, long/unicode names, deep paths, case-differing names | dataset built; **guest run owed** |
-| copy in, clean shutdown, reboot, copy off, verify both ends | **owed** |
+| boundary sizes, many files, long/unicode names, deep paths, case-differing names | **run** on a 53-file subset (247,377 bytes): every file verified byte-exact on both volumes.  The full 326-file set stops at a **driver defect** — see below |
+| copy in, clean shutdown, reboot, copy off, verify both ends | **done** (`run.sh`; both ends pass `verify.py` twice, both `fsck.f2fs` state 105) |
 | 12 MiB file (indirect nodes) | built behind `--big`; owed |
 | delete and recreate every file, then verify | owed |
 | truncate to a shorter size, then verify the prefix | owed |
@@ -131,7 +131,52 @@ against **LiberNT's own `ntoskrnl.spec`** (`SeAccessCheck@40`, the `Se*SubjectCo
 
 ## What exists, and what is owed
 
-* `make-dataset.py` -- **done**, with `--self-test` (determinism plus manifest agreement).
-* `verify.py` -- **done**, both sources, tested against a clean tree and a deliberately corrupted one.
-* the ISO and volume builder, the guest probe (copy in / copy off), and the runner that sequences
-  boot, shutdown, reboot and both verifications -- **owed**, and that is the next piece.
+* `make-dataset.py` -- **done**, with `--self-test` (determinism plus manifest agreement) and
+  `--max-size` for a subset round.
+* `verify.py` -- **done**, both sources.  Two defects of its own were found by this dataset and
+  fixed: the `--image` audit split each `ls -R` line on the last space (so a name containing a space
+  vanished from the audit) and counted directories as files (so every subdirectory came back
+  `EXTRA`).
+* `build-media.sh` -- **done**: ISO9660/Joliet source CD (with `index.txt`, the name authority,
+  because ISO9660 cannot carry this dataset's names), plus two 256 MiB MBR disks formatted by
+  `mkfs.f2fs`.
+* `guest/torture.c` -- **done**: `in` / `out` / `probe`, 64 KiB and 4 KiB request paths, a
+  per-file `FILE ok`/`FILE FAIL` line with its Win32 error, a machine-readable `SUMMARY`, and a
+  per-run completion token the host can find in the raw system image.
+* `run.sh` -- **done**: builds the driver from HEAD, builds the media, injects the driver and the
+  probe into a fresh copy of the installed ReactOS disk, boots twice (copy in, clean shutdown,
+  reboot, copy out), writes a per-run `README.md` and `hashes.txt`, and ends with `verify.py` twice
+  and `fsck.f2fs -f` on each volume.
+* the round's own evidence section, ready to paste into `docs/vm-evidence.md`:
+  `vm-evidence-section.md`.
+
+## What the round found (2026-10-28)
+
+* **The write path cannot survive its current node segment filling.**  After ~255 write-through
+  commits on an empty 255 MB volume the checkpoint publishes `cur_node_blkoff[0] == 512`
+  (`blocks_per_seg`), every later request answers `STATUS_FILE_CORRUPT_ERROR`, and the volume is
+  unopenable: `f2fsnt` says `ERROR_INVALID_CURSEG`, `fsck.f2fs` says `Checkpoint is polluted`.
+  The full 326-file dataset is therefore out of reach until that is fixed; the completed round is a
+  53-file subset and says so.
+* **`SetEndOfFile` is refused on every file** (`STATUS_INVALID_PARAMETER`, win32=87) and the size
+  query on the same handle answers the create-time snapshot (0).  The copies are still byte-exact
+  because the write path sets `i_size`; the harness records the refusal as a warning, not a pass.
+* **A 64 KiB read against a 65,535-byte file on the guest's CDFS source** fails with
+  `ERROR_NOACCESS`; reads are now bounded by the source's own size.
+
+## How to run it
+
+```sh
+# the whole round on the installed ReactOS image:
+scripts/torture/run.sh --many 30 --max-size 65537
+
+# the full dataset, once the write path can take it:
+scripts/torture/run.sh
+```
+
+Artefacts land in `/var/tmp/torture-work/run-<UTC>/` (a generated `README.md` is the report, plus
+`hashes.txt`); `TORTURE_WORK`, `TORTURE_REACTOS` and `TORTURE_MTOOLS` override the defaults.  The
+runner never edits the installed image between the two boots: the startup script it installs once
+picks the phase from a flag file the guest writes on its own system volume.  (An `if exist` probe of
+the F2FS volume at boot, and an mcopy into the FAT image between boots, both preceded guest-side
+kernel failures in testing; the flag-file design removes both.)

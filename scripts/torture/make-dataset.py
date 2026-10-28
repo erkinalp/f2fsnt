@@ -14,7 +14,13 @@ area, one block, one block plus a byte, the 64 KiB cache and IRP boundary, and (
 point where an inode's own addresses run out and indirect nodes begin.
 
 Usage:
-    make-dataset.py --out DIR [--big] [--many N] [--self-test]
+    make-dataset.py --out DIR [--big] [--many N] [--max-size BYTES] [--self-test]
+
+``--max-size`` exists for a torture round run on a *subset*: the full dataset is what the round
+wants, but a driver whose write path breaks after a few hundred write-through commits cannot
+finish it, and a completed subset with exact numbers is worth more than an unfinished full run.
+Files above the cap are left out of the tree and out of the manifest, so the manifest stays the
+authority for whatever subset was built.
 """
 
 from __future__ import annotations
@@ -85,7 +91,7 @@ def long_name(index: int, length: int = 255) -> str:
     return stem + "x" * (length - len(stem))
 
 
-def build(out: str, big: bool, many: int) -> None:
+def build(out: str, big: bool, many: int, max_size: int | None = None) -> None:
     if os.path.isdir(out):
         shutil.rmtree(out)
     os.makedirs(out)
@@ -93,8 +99,12 @@ def build(out: str, big: bool, many: int) -> None:
     names: list[str] = []
     # (1) one file per boundary size, named after the size so a failure names its own boundary.
     for size in BOUNDARY_SIZES:
+        if max_size is not None and size > max_size:
+            continue
         names.append(f"boundary/size-{size}.bin")
     for size in BIG_SIZES if big else []:
+        if max_size is not None and size > max_size:
+            continue
         names.append(f"boundary/size-{size}.bin")
 
     # (2) enough small files in one directory to force it past one dentry block and through several
@@ -158,6 +168,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--out", required=False, help="directory to write the dataset into")
     parser.add_argument("--big", action="store_true", help="include the 12 MiB indirect-node file (slow)")
     parser.add_argument("--many", type=int, default=300, help="how many small files to make")
+    parser.add_argument("--max-size", type=int, default=None,
+                        help="omit files larger than this many bytes (a subset round)")
     parser.add_argument("--self-test", action="store_true", help="build, verify, corrupt, verify again")
     args = parser.parse_args(argv)
 
@@ -181,7 +193,7 @@ def main(argv: list[str]) -> int:
 
     if not args.out:
         parser.error("--out is required unless --self-test")
-    build(args.out, args.big, args.many)
+    build(args.out, args.big, args.many, args.max_size)
     return 0
 
 

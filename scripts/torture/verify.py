@@ -21,10 +21,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import subprocess
 import sys
 
 MANIFEST = "manifest.sha256"
+
+# One `f2fsnt ls -R` line, as `entry_line` in `crates/f2fs-cli/src/lib.rs` writes it:
+#   <mode> <size right-aligned> ino=N links=N <path>
+# The path is the authority for the whole rest of the line: it may contain spaces, so it has to
+# be matched as a suffix rather than split on the last space (which is what this did, and it
+# silently dropped "names/with a space and a  double  space.txt" from the extra-file audit).
+ENTRY_LINE = re.compile(
+    r"^(?P<mode>[-dlbcps])[-rwxsStT]{9}\s+\d+\s+ino=\d+\s+links=\d+\s+(?P<path>.+)$"
+)
 
 
 def read_manifest(path: str) -> list[tuple[str, int, str]]:
@@ -101,11 +111,19 @@ class ImageSource(Source):
             return []
         found = set()
         for line in result.stdout.decode("utf-8", "replace").splitlines():
-            # `ls -R` prints "<perms> <size> ino=N links=M [path]" or a bare name under a directory
-            # heading; take the last whitespace-separated token that looks like a path.
-            token = line.rsplit(" ", 1)[-1].strip()
-            if token.startswith("/"):
-                found.add(token[1:])
+            match = ENTRY_LINE.match(line.rstrip("\r"))
+            if match is None:
+                continue
+            # A directory is not an entry the manifest names.  The manifest lists files only
+            # (`empty-directory` deliberately has no entry), so counting the listing's directories
+            # as files reported every subdirectory on the volume as an EXTRA -- measured on a
+            # host-built volume carrying this very dataset, where all thirteen directories came
+            # back as extras and the run could never pass.
+            if match.group("mode") == "d":
+                continue
+            path = match.group("path")
+            if path.startswith("/"):
+                found.add(path[1:])
         return sorted(found - known)
 
 
