@@ -5466,3 +5466,77 @@ Two things remain, and neither is a data-correctness defect:
 Still standing from earlier rounds and unchanged by this work: `fsck.f2fs` reports
 `valid_block_count matching with CP [Fail] [0x75]` on the write-back volume *and* on the write-through control, so
 it is an older accounting defect rather than a mode's.
+
+### The scope of "30 of 31": no memory-mapped I/O, and why that is a constraint on the writer
+
+Every operation in the suite above goes through `ReadFile`/`WriteFile`.  **No mapping was tested because none can
+exist**: the driver never gives its file objects a `SectionObjectPointer`, and the kernel refuses to create a
+section for such a file -- `ntsection.c:1495-1500` returns `STATUS_INVALID_FILE_FOR_SECTION` when
+`File->SectionObjectPointer` is `NULL`.  So `CreateFileMapping` fails loudly, and executables cannot be loaded
+from the volume either.  That is a capability the driver does not have, not a defect in the paths it does serve.
+
+It matters because of what a mapping *requires of the write path*, and this is the part worth recording rather
+than discovering later:
+
+* **The pages in a mapped view are the file's contents.**  A process writes into them directly and the driver
+  never sees those stores; a dirty page is later flushed by the cache manager as an ordinary write at that
+  offset.  So a non-growing write must be **in-place, or as-if in-place**: the logical bytes the mapping holds
+  and the bytes any other reader gets must never diverge.
+* **Our writer relocates out of place.**  It reads the old block, patches it, allocates a fresh block and
+  repoints `i_addr`.  Under a live mapping that is exactly the divergence above: the view keeps writing the old
+  pages, the inode names a new block, and neither side knows.  Adding mappings therefore constrains the writer:
+  either it must update in place, or the cache must be the single owner of page contents so that a relocation
+  happens *beneath* a coherent cache (`CcCopyRead`/`CcCopyWrite`, and `MmFlushImageSection`/`CcPurgeCacheSection`
+  before anything that moves blocks, with relocation refused while a view is mapped).
+* **In-place updates are not a format violation here.**  F2FS has an in-place-update policy of its own, used to
+  reduce write amplification, so the on-disk format allows it.  What is given up is the log-structured crash
+  guarantee for those blocks: an in-place write can tear on power loss.  "As-if in-place" through a cache is the
+  alternative that keeps the current writer unchanged.
+
+None of this is a defect found today; it is a boundary of what the round measured, and it is recorded so that
+"30 of 31" is not read as "the driver can write anything".  An application that memory-maps a file for writing
+cannot use this volume yet, and one that only uses `ReadFile`/`WriteFile` can.
+
+### The scope of "30 of 31": no mapped I/O, and what a mapping demands of the writer
+
+Every operation in the suite above goes through `ReadFile`/`WriteFile`.  **No mapping was tested because none can
+exist**: the driver never gives its file objects a `SectionObjectPointer`, and the kernel refuses to create a
+section for such a file -- `ntsection.c:1495-1500` returns `STATUS_INVALID_FILE_FOR_SECTION` when
+`File->SectionObjectPointer` is `NULL`.
+
+What that costs, measured in the loader rather than guessed:
+
+* **An executable on this volume cannot be loaded at all.**  `ldr` calls `NtCreateSection(..., SEC_IMAGE,
+  FileHandle)` and returns the status when it fails, with no read fallback (`dll/ntdll/ldr/ldremul.c:59-62`).
+  This is not "slower"; there is no path.
+* **A data file cannot be mapped**: `CreateFileMapping` fails.  An application that handles the failure falls
+  back to `ReadFile` and is slower; one that does not (SQLite's mmap mode, many editors) fails.
+
+And the constraint it implies on the write path, which is the part worth recording:
+
+* **The pages in a mapped view are the file's contents.**  A process writes into them directly and the driver
+  never sees those stores; a dirty page is later flushed by the cache manager as an ordinary write at that
+  offset.  So a non-growing write must be **in-place, or as-if in-place**: the bytes a view holds and the bytes
+  any other reader gets must never diverge.
+* **A *read-only* view does not escape this.**  Read-only describes the view, not the file: another handle may
+  hold write access and modify it, and NT requires the view to reflect those writes.  So "read-only sections
+  only" is not a cheaper option -- it needs the same coherence, and a partial implementation would hand an
+  application a **hybrid** view (relocated blocks stale, others fresh), which is worse than refusing.
+* **Our writer relocates out of place.**  It reads the old block, patches it, allocates a fresh block and
+  repoints `i_addr`.  Under a live mapping that is exactly the divergence above: the view keeps writing the old
+  pages, the inode names a new block, and neither side knows.
+
+So sections are **all or nothing**, and supporting them is an I/O-model decision, not a repair: the driver would
+have to adopt the cache manager (`CcInitializeCacheMap`, `CcCopyRead`/`CcCopyWrite` or the MDL forms, a
+`SectionObjectPointer` per file object, and `MmFlushImageSection`/`CcPurgeCacheSection` before anything that
+moves blocks, with relocation refused under a live view).  Our writer could then keep relocating *beneath* a
+coherent cache, because a dirty page is flushed as a plain write at its offset and the read-modify-write
+preserves the rest of the block.
+
+In-place updates are **not** a format violation: F2FS has an in-place-update policy of its own to reduce write
+amplification, so the on-disk format allows them -- at the cost of the log-structured crash guarantee for those
+blocks, since an in-place write can tear on power loss.  "As-if in-place" through a cache keeps the writer as it
+is and is the option that does not trade the crash property away.
+
+Recorded so that "30 of 31" is not read as "the driver can write anything": an application that memory-maps a
+file cannot use this volume, and one that only uses `ReadFile`/`WriteFile` can.
