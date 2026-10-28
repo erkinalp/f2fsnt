@@ -537,8 +537,77 @@ pub fn set_security(
     }
     let mut writer = open_writer(mount.device()).map_err(map_error)?;
     writer.set_attributes(ino, mode, owner).map_err(map_error)?;
-    writer.commit().map_err(map_error)
+    writer.commit().map_err(map_error)?;
+
+    // **Two representations, because two kinds of consumer read this volume.**
+    //
+    // Win32 tools ask for the descriptor back and must receive what they set, so the caller's bytes are
+    // stored **verbatim** -- re-encoding through our own encoder would lose whatever it is narrow about,
+    // and the round trip would pass while the fidelity claim was hollow.  Linux -- and a WSL1-style
+    // consumer reading POSIX permissions through an NT interface -- sees `system.posix_acl_access`, in
+    // F2FS's own format, derived from the same DACL.
+    //
+    // One object cannot be both: a POSIX ACL has no ACE flags (inherit-only, no-propagate), no SACL, no
+    // audit ACEs and no SIDs beyond a uid/gid map, so a descriptor stored only as a POSIX ACL comes back
+    // changed.  Storing both is the only way "the descriptor round-trips" and "Linux sees a coherent ACL"
+    // are both true.
+    //
+    // Two sessions rather than one because `set_xattr` refuses a second attribute in one session when the
+    // inode keeps its xattrs in a node block: the node's new address is buffered until `commit`, so the
+    // second call would read the old stream and write out an attribute list missing the first.
+    // The mode after the update: the one just written when the mask named a DACL, the stored one otherwise.
+    // The POSIX half, and only when the mask named a DACL: writing an ACL for a mask that named the owner
+    // would be a write the caller did not ask for, and the mode bits already carry that information.
+    if information & DACL_SECURITY_INFORMATION != 0 {
+        let effective_mode = match mode {
+            Some(m) => u32::from(m),
+            None => {
+                let fs = mount.open()?;
+                u32::from(fs.inode(ino).map_err(map_error)?.mode())
+            }
+        };
+        let acl = f2fs_core::acl::PosixAcl::from_mode(effective_mode);
+        let mut writer = open_writer(mount.device()).map_err(map_error)?;
+        writer
+            .set_xattr(ino, f2fs_core::xattr::INDEX_POSIX_ACL_ACCESS, b"", &acl.encode())
+            .map_err(map_error)?;
+        writer.commit().map_err(map_error)?;
+    }
+
+    // The NT half: the caller's descriptor, stored verbatim -- but **only when the mask names every part
+    // this driver applies**.  The reason is a real limitation, not caution: the stored descriptor carries
+    // its own owner and group, and a partial set (the common `DACL_SECURITY_INFORMATION` alone) would then
+    // have QUERY reporting an owner the inode never received.  Merging a partial descriptor into the stored
+    // one means rewriting the owner/group SIDs inside a self-relative structure, which needs a descriptor
+    // *decoder* this crate does not have yet -- `security::parse` reduces to mode/uid/gid and discards the
+    // ACE list.  Until that exists, a partial set falls back to the mode projection, which is what this
+    // driver did for every set before today.
+    let full = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+    if information & full == full {
+        let mut writer = open_writer(mount.device()).map_err(map_error)?;
+        writer
+            .set_xattr(
+                ino,
+                f2fs_core::xattr::INDEX_TRUSTED,
+                SECURITY_DESCRIPTOR_SUFFIX,
+                descriptor,
+            )
+            .map_err(map_error)?;
+        writer.commit().map_err(map_error)?;
+    }
+    Ok(())
 }
+
+/// Where the caller's security descriptor is stored, verbatim: `trusted.f2fsnt.security_descriptor`.
+///
+/// `trusted.` rather than `user.` because a descriptor the owner of a file may rewrite from Linux is not
+/// a security record; `trusted.` needs `CAP_SYS_ADMIN`, and our own driver reads the medium directly.
+/// It is a private name on purpose -- the only documented cross-OS convention, Samba's `security.NTACL`,
+/// stores a *wrapper* with its own magic and version, and a bare descriptor under that name would be
+/// something Samba misreads.
+pub const SECURITY_DESCRIPTOR_XATTR: &[u8] = b"trusted.f2fsnt.security_descriptor";
+/// The suffix half of [`SECURITY_DESCRIPTOR_XATTR`], which `set_xattr` takes with the index.
+const SECURITY_DESCRIPTOR_SUFFIX: &[u8] = b"f2fsnt.security_descriptor";
 
 /// Builds the security descriptor an `IRP_MJ_QUERY_SECURITY` asks for.
 ///
@@ -562,13 +631,24 @@ pub fn query_security(
     };
     let fs = mount.open()?;
     let inode = fs.inode(ino).map_err(map_error)?;
-    let descriptor = crate::security::Descriptor::from_mode(
-        inode.mode(),
-        inode.uid(),
-        inode.gid(),
-        inode.is_dir(),
-    );
-    let (bytes, _) = descriptor.encode();
+    // **What was set is what comes back.**  The verbatim descriptor is preferred when it is there; the
+    // mode projection is the fallback, and it has to stay, because a volume written by Linux has an ACL
+    // and a mode but no NT descriptor, and a Win32 caller still deserves a coherent answer for it.
+    let bytes = match fs
+        .xattr(&inode, SECURITY_DESCRIPTOR_XATTR)
+        .map_err(map_error)?
+    {
+        Some(stored) => stored,
+        None => {
+            let descriptor = crate::security::Descriptor::from_mode(
+                inode.mode(),
+                inode.uid(),
+                inode.gid(),
+                inode.is_dir(),
+            );
+            descriptor.encode().0
+        }
+    };
     if bytes.len() > buffer.len() {
         // The needed size travels in the byte count, which is how NT reports this.
         return Err(status::STATUS_BUFFER_TOO_SMALL);
@@ -1426,6 +1506,41 @@ mod tests {
         assert_eq!(back.mode, 0o640, "the DACL round-tripped");
         assert_eq!(back.uid, Some(4242), "the owner round-tripped");
         assert_eq!(back.gid, Some(4343), "the group round-tripped");
+    }
+
+    /// The whole descriptor comes back byte-identically, and the POSIX half is written beside it.
+    ///
+    /// Two representations, because two kinds of consumer read the volume: Win32 asks for the descriptor and
+    /// must receive what it set, and Linux (or a WSL1-style consumer reading POSIX permissions through an NT
+    /// interface) reads `system.posix_acl_access`.  A POSIX ACL cannot hold an NT descriptor -- no ACE
+    /// flags, no SACL, no SIDs beyond a uid/gid map -- so storing only one of them makes one of the two
+    /// claims false.
+    #[test]
+    fn a_full_security_set_round_trips_byte_identically_and_writes_both_representations() {
+        let mut state = state();
+        let (bytes, _) = crate::security::Descriptor::from_mode(0o640, 7, 8, false).encode();
+        let full = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+        set_security(&state, 3, full, &bytes).expect("applies");
+        let mut after = [0u8; 512];
+        let n = query_security(&state, 3, &mut after).expect("read back");
+        assert_eq!(
+            &after[..n],
+            &bytes[..],
+            "what was set is what comes back, byte for byte -- not a projection of it"
+        );
+
+        // And the POSIX side exists, in F2FS's own format, carrying the same rwx bits.
+        let mount = state.volume.mount.as_ref().expect("the volume stays mounted");
+        let fs = mount.open().expect("a fresh view of the volume");
+        let inode = fs.inode(3).expect("inode");
+        let stored = fs
+            .xattr(&inode, b"system.posix_acl_access")
+            .expect("read the acl")
+            .expect("a DACL set writes the POSIX ACL beside the descriptor");
+        let acl = f2fs_core::acl::PosixAcl::parse(&stored).expect("it parses as an F2FS ACL");
+        assert_eq!(acl.entry(f2fs_core::acl::ACL_USER_OBJ).map(|e| e.perm), Some(0o6));
+        assert_eq!(acl.entry(f2fs_core::acl::ACL_GROUP_OBJ).map(|e| e.perm), Some(0o4));
+        assert_eq!(acl.entry(f2fs_core::acl::ACL_OTHER).map(|e| e.perm), Some(0o0));
     }
 
     /// A mask that does not name a part does not touch it.
