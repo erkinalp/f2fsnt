@@ -2404,6 +2404,19 @@ mod tests {
         assert!(both[4096..].iter().all(|b| *b == 0), "the extension is zeros");
     }
 
+    /// **Two deferred writes to one file, then a read.**  Each write buffers a NAT entry for the inode, and the
+    /// session's view used to search them forwards, so it resolved the inode to its state after the *first* write:
+    /// the reader saw the older length and the older addresses.  Measured on ReactOS as `size-65537.bin` failing
+    /// its readback while every single-call file passed, and as every multi-block file failing the copy-out phase,
+    /// which writes in 4096-byte chunks.
+    #[test]
+    fn a_second_deferred_write_is_visible_to_the_next_read() {
+        let (mut state, ino) = rw_volume_with_file();
+        assert_eq!(write(&mut state, ino, 0, b"first", false).expect("first write"), 5);
+        assert_eq!(write(&mut state, ino, 5, b"second", false).expect("second write"), 6);
+        read_back(&state, ino, b"firstsecond", "two deferred writes");
+    }
+
     /// The two refusals: a directory, and a volume with no mount.
     #[test]
     fn writing_refuses_what_it_cannot_write() {

@@ -5301,5 +5301,37 @@ mod tests {
         assert_eq!(&buf[..4096], &payload[..], "the extension must not touch the payload");
         assert_eq!(buf[4096..8192], alloc::vec![0u8; 4096][..], "the extension is zeros");
     }
-}
 
+    /// **A session that writes twice must read its *latest* inode.**  Each deferred write buffers one NAT entry
+    /// for the inode, and the session's view searched them forwards -- so it resolved the inode to its state after
+    /// the *first* write, with the older length and the older block addresses.  Measured on ReactOS 2026-10-28:
+    /// `size-65537.bin` (one 64 KiB write plus one byte) failed its readback while every file written in a single
+    /// call passed, and the copy-out phase failed on exactly the multi-block files, because it writes in 4096-byte
+    /// chunks and those take several calls per file.
+    #[test]
+    fn a_session_that_writes_twice_reads_its_latest_bytes() {
+        let dev = fresh_volume();
+        let first: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let second: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 241) as u8).collect();
+        let mut w = Writer::open(&dev).expect("open");
+        let ino = w.create_file(3, b"twice.bin", &[]).expect("create");
+        w.commit().expect("the create's commit");
+        w.write_at(ino, 0, &first).expect("the first deferred write");
+        w.write_at(ino, 4096, &second).expect("the second deferred write");
+
+        let view = w.view().expect("the session's view");
+        let inode = view.inode(ino).expect("inode through the view");
+        assert_eq!(inode.size(), 8192, "the view must see the length the last write left");
+        let mut expected = alloc::vec::Vec::new();
+        expected.extend_from_slice(&first);
+        expected.extend_from_slice(&second);
+        let mut buf = alloc::vec![0u8; 8192];
+        let n = view.read(&inode, 0, &mut buf).expect("read through the view");
+        assert_eq!(
+            buf[..n].iter().zip(expected.iter()).position(|(a, b)| a != b),
+            None,
+            "the view must show both writes, not just the first"
+        );
+        assert_eq!(n, 8192, "and the whole length");
+    }
+}

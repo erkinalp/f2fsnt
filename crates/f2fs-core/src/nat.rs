@@ -116,6 +116,16 @@ impl Nat {
 
     /// The NAT entry for `nid`, consulting the journal first.
     ///
+    /// **The journal is searched newest-first.**  A session that rewrites an inode buffers one entry per
+    /// rewrite, so the same `nid` appears several times; `Writer::read_inode` already searches its own buffer
+    /// in reverse for exactly that reason, and a reader looking through [`Self::extended`] -- which is how
+    /// `Writer::view` builds the session's live view -- has to agree with it.  Searching forwards returned the
+    /// *first* buffered entry, so after a second write the view resolved the inode to its state after the first
+    /// one: the file read back with the older length and the older addresses.  Measured on ReactOS
+    /// 2026-10-28: `size-65537.bin` (one 64 KiB write plus one byte) failed its readback while every file
+    /// written in a single call passed, and the copy-out phase -- which writes in 4096-byte chunks, so every
+    /// multi-block file takes several calls -- failed on exactly the multi-block files.
+    ///
     /// # Errors
     /// [`Error::Corrupt`] with [`FsError::InconsistentNat`] if `nid` is outside
     /// the addressable range, or an I/O error from the device.
@@ -129,7 +139,7 @@ impl Nat {
         if nid == 0 || nid >= geo.max_nid {
             return Err(Error::Corrupt(FsError::InconsistentNat));
         }
-        if let Some((_, e)) = self.journal.iter().find(|(n, _)| *n == nid) {
+        if let Some((_, e)) = self.journal.iter().rev().find(|(n, _)| *n == nid) {
             return Ok(*e);
         }
         let index = Self::block_offset(nid);
@@ -357,6 +367,26 @@ mod tests {
         assert_eq!(
             nat.entry(&dev, &geo, &ck, 6).unwrap(),
             F2fsNatEntry { version: 0, ino: 0, block_addr: 0 }
+        );
+    }
+
+    /// **A journal with two entries for one id answers with the last one.**  This is the shape a write-back
+    /// session produces -- one buffered entry per inode rewrite -- and it is what `Writer::view` hands to a
+    /// reader.  Searching forwards answered with the *first*, so a file written twice read back as it was after
+    /// the first write: the older length and the older addresses.  Measured on ReactOS on a 65537-byte file.
+    #[test]
+    fn the_last_journal_entry_for_a_nid_wins() {
+        let (dev, geo, ck) = fixture();
+        write_nat_entry(&dev, &geo, &ck, 5, &F2fsNatEntry { version: 1, ino: 7, block_addr: 4096 });
+
+        let first = F2fsNatEntry { version: 2, ino: 7, block_addr: 6144 };
+        let second = F2fsNatEntry { version: 3, ino: 7, block_addr: 8192 };
+        let nat = Nat::new(alloc::vec![(5u32, first), (5u32, second)]);
+        assert_eq!(nat.journal_len(), 2);
+        assert_eq!(
+            nat.block_addr_of(&dev, &geo, &ck, 5).unwrap(),
+            8192,
+            "the session's latest entry is the one a reader must see"
         );
     }
 
