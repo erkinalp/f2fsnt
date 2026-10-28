@@ -142,6 +142,24 @@ Three ways, in the order they seem right:
 The crash window is therefore decided and implemented: `Durability::Now` for every dentry change,
 `Deferred` for plain data writes.
 
+### First write-back round: the mode works and the data does not survive
+
+`run-20261028T135455Z`, 26 files / 244,566 bytes, `--write-mode 1`:
+
+* **the switch works** -- the guest's serial log carries `f2fs.sys: write mode=write-back (parameter=1)`, so
+  the parameter is read and honoured.  That closes the question the `objattr24` size defect opened;
+* **the round fails**: 25 of 26 entries mismatch, on D after the copy in, on D after the reboot and on E after
+  the copy out, from `verify.py --image` twice each.  The dataset itself is not the problem -- the same tree
+  verifies `OK: 26 files, 244,566 bytes, every digest matches` against its own manifest on the host, before any
+  guest is involved;
+* both copies reported completion and both shutdowns were clean, so this is not a truncated run: the files
+  exist and their contents are wrong.
+
+So write-back is selectable and **loses data**.  The prime suspect is the deferred write's publication: the
+data blocks and the inode are committed by whoever holds the writer, and the last handle closing goes through
+`cleanup`, which is a different call path from `flush`.  That is the next thing to read, with a
+`--write-mode 0` run on the same 26-file dataset as the control that proves the harness still passes.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
