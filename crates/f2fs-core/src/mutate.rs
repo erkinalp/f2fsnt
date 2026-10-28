@@ -5023,4 +5023,31 @@ mod tests {
             .unwrap_or_else(|e| panic!("the volume must still mount after {count} creates: {e:?}"));
         let _ = fs.inode(fs.root_ino()).expect("root readable");
     }
+
+    /// One session can create several files, and refuses a duplicate name.
+    ///
+    /// This is the property a shared writer needs in order to be usable at all: write-back keeps one writer
+    /// for the mount's lifetime, so consecutive requests land in the same session.  Measured while deciding
+    /// what write-back still needs -- two creates succeed (`ino 4`, `ino 5`), the duplicate is refused with
+    /// "a file with that name already exists", and the single commit publishes all of it.
+    ///
+    /// What does *not* work is a read of that session's own uncommitted write: a fresh reader sees the
+    /// previous content, because the inode and NAT entries are buffered until commit (`mutate.rs:38-46`).
+    /// That is why write-back needs read-your-writes before it can be selected; the measurement is in the
+    /// roadmap rather than here, because it is a statement about what is missing.
+    #[test]
+    fn one_session_can_create_several_files_and_refuses_a_duplicate() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let a = w.create_file(3, b"x.txt", b"one").expect("first create");
+        let b = w.create_file(3, b"y.txt", b"two").expect("second create");
+        assert_ne!(a, b, "two files, two inodes");
+        let dup = w.create_file(3, b"x.txt", b"three");
+        assert!(dup.is_err(), "a duplicate name is refused inside one session");
+        w.commit().expect("one commit publishes both");
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let root = fs.inode(fs.root_ino()).unwrap();
+        assert_eq!(fs.lookup(&root, b"x.txt", false).unwrap(), Some(a));
+        assert_eq!(fs.lookup(&root, b"y.txt", false).unwrap(), Some(b));
+    }
 }

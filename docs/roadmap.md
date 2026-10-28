@@ -139,6 +139,29 @@ Two facts that make this a real refactor rather than a rename:
   commit stays (losing write-back's benefit for ACL writes, which is acceptable) or `set_xattr` learns to
   buffer two.
 
+### Phase 2, specified by measurement (2026-10-28)
+
+Two facts decide how much this is:
+
+* **one session can create several files and refuses a duplicate** -- `ino 4`, `ino 5`, then "a file with
+  that name already exists", all published by one commit.  So a shared writer is usable for consecutive
+  creating requests, which the doc's warning had left open
+  (`one_session_can_create_several_files_and_refuses_a_duplicate`);
+* **a fresh reader does not see the session's uncommitted write.**  Measured: `write_at(ino, 0, b"NEW")`
+  on an open writer, then a new `F2fs` over the same device reads back `"one"` -- the previous content.
+  The inode and its NAT entries are buffered until commit.
+
+So the missing piece is exactly what the phase list says, and it is now a specification rather than a
+slogan: **`Writer` has no read API at all** (no `inode`, `lookup` or `read_at`), and every read path in
+the driver opens a fresh reader per request.  Write-back therefore needs
+
+1. `Writer::inode(ino)`, consulting `pending_nat` before the device;
+2. `Writer::lookup(parent, name)` and `Writer::read_at(ino, offset, buf)`, built on it;
+3. the driver's read and query paths routed through them when `writer` is `Some`.
+
+Until those exist, selecting `WriteBack` would answer reads from the last checkpoint -- stale data
+returned as success, which is worse than a slow write.
+
 Nothing above is implemented yet; the phases are ordered so that each one can be tested on its own and
 reverted without the others.
 
