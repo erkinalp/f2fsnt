@@ -330,6 +330,11 @@ pub struct BasicChange {
     /// `FILE_ATTRIBUTE_READONLY`, which is the one NT attribute this filesystem can actually store:
     /// it is the mode's write bits, and [`crate`]'s readers derive the attribute back from them.
     pub read_only: Option<bool>,
+    /// The DOS attribute word to keep in the `user.dos_attributes` xattr, if the caller set attributes.
+    ///
+    /// `READONLY` is stored in the mode *and* here, so a reader that has no use for the xattr still enforces it;
+    /// `DIRECTORY` is derived from the inode and is not part of what is stored.
+    pub dos_attributes: Option<u32>,
 }
 
 impl<'d> Writer<'d> {
@@ -491,6 +496,28 @@ impl<'d> Writer<'d> {
     #[must_use]
     pub const fn now(&self) -> (u64, u32) {
         (self.now, self.now_nsec)
+    }
+
+    /// The name of the user xattr that carries a file's DOS attribute word.
+    ///
+    /// F2FS has no DOS attribute field, and **inventing one out of mode bits would change what Linux enforces**,
+    /// while the bit itself is presentation data: NT's HIDDEN never affects who may open a file, only whether a
+    /// shell lists it.  So it goes where an operating system that does not interpret it can still carry it -- an
+    /// xattr.  Samba's `user.DOSATTRIB` is the interoperable sibling; this name is ours, documented, 4 bytes
+    /// little-endian, and the volume's readers keep it untouched.
+    pub const DOS_ATTRIBUTES_XATTR: &'static [u8] = b"dos_attributes";
+
+    /// Stores a file's DOS attribute word (`FILE_ATTRIBUTE_HIDDEN` and friends) in the user xattr that carries it.
+    ///
+    /// `READONLY` is *also* kept in the mode by the caller, because unlike the presentation bits it is a
+    /// permission in both worlds; `DIRECTORY` is derived from the inode and is never stored.
+    pub fn set_dos_attributes(&mut self, ino: u32, word: u32) -> Result<()> {
+        self.set_xattr(
+            ino,
+            crate::xattr::INDEX_USER,
+            Self::DOS_ATTRIBUTES_XATTR,
+            &word.to_le_bytes(),
+        )
     }
 
     /// Stamps `atime`, `ctime` and `mtime` -- and their nanosecond fields -- with [`Self::now`].
@@ -1579,7 +1606,13 @@ impl<'d> Writer<'d> {
                 updated.i_mode |= OWNER_WRITE;
             }
         }
-        self.rewrite_inode(ino, &updated)
+        self.rewrite_inode(ino, &updated)?;
+        // The presentation bits go to their own store.  A caller that named no attributes leaves them alone, the
+        // same convention as the times.
+        if let Some(word) = change.dos_attributes {
+            self.set_dos_attributes(ino, word)?;
+        }
+        Ok(())
     }
 
     /// Sets a file's length: extends it with real zeros, shrinks it through [`Self::truncate`].
@@ -5430,6 +5463,40 @@ mod tests {
         );
     }
 
+    /// **The DOS attribute word round-trips, and it lives where Linux will not enforce it.**  F2FS has no DOS
+    /// attribute field; putting HIDDEN into a mode bit would make Linux enforce a presentation flag as a
+    /// permission, so the word goes in a user xattr.  `READONLY` is the one exception, because it *is* a
+    /// permission in both worlds and stays in the mode where the readers derive it.
+    #[test]
+    fn the_dos_attribute_word_round_trips() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).expect("open");
+        let ino = w.create_file(3, b"hidden.bin", &[]).expect("create");
+        // HIDDEN | SYSTEM | ARCHIVE, which is what an installer sets and then reads back.
+        w.set_dos_attributes(ino, 0x0000_0026).expect("set");
+        w.commit().expect("commit");
+
+        let fs = crate::F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        assert_eq!(
+            fs.dos_attributes(&inode).expect("read"),
+            Some(0x0000_0026),
+            "the word the caller stored must come back"
+        );
+        // And it went to an xattr, not to the mode: the mode's write bits are untouched.
+        assert_ne!(inode.i.i_mode & 0o222, 0, "the mode is not where presentation bits live");
+
+        // A file with no stored word reports none -- which is what a file created elsewhere looks like.
+        let other = w.create_file(3, b"plain.bin", &[]).expect("create");
+        w.commit().expect("commit");
+        let fs = crate::F2fs::mount(&dev).expect("mount");
+        assert_eq!(
+            fs.dos_attributes(&fs.inode(other).expect("inode")).expect("read"),
+            None,
+            "no stored word, no invented one"
+        );
+    }
+
     /// **A write stamps the session's clock, not a constant.**  Twenty sites used to record one fixed instant, so
     /// a file written today claimed to have been modified at the same moment as every other file on the volume,
     /// and a sort by date was meaningless.  The nanoseconds go into the inode's own fields.
@@ -5485,6 +5552,7 @@ mod tests {
                     mtime_nsec: Some(123_456_789),
                     ctime_nsec: Some(0),
                     read_only: Some(true),
+                    dos_attributes: None,
                 },
             )
             .expect("set every field");

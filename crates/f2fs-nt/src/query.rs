@@ -61,6 +61,24 @@ pub fn attributes_of(inode: &Inode) -> u32 {
     attributes
 }
 
+/// The attributes a caller sees: what the inode derives, plus the presentation bits a volume may carry.
+///
+/// `DIRECTORY` and `REPARSE_POINT` come from the inode and are never overridden; `READONLY` is a permission and
+/// is kept in the mode; the rest -- HIDDEN, SYSTEM, ARCHIVE, TEMPORARY -- are presentation data kept in the
+/// `user.dos_attributes` xattr, because F2FS has no DOS attribute field and inventing one from mode bits would
+/// change what Linux enforces.  **HIDDEN does not hide anything here**: NT's HIDDEN is presentation data, and a
+/// filesystem that made a file invisible to other accounts would break backup, indexing and every program that
+/// sets HIDDEN and then opens the file by name.
+#[must_use]
+pub fn with_stored(derived: u32, stored: Option<u32>) -> u32 {
+    let Some(word) = stored else {
+        return derived;
+    };
+    const PRESENTATION: u32 = attribute::HIDDEN | attribute::SYSTEM | attribute::ARCHIVE | attribute::NORMAL;
+    const FROM_INODE: u32 = attribute::DIRECTORY | attribute::REPARSE_POINT | attribute::READONLY;
+    (derived & FROM_INODE) | (word & PRESENTATION) | (derived & !(FROM_INODE | PRESENTATION))
+}
+
 /// The allocated size in bytes: `i_blocks`, counted in blocks rather than sectors.
 #[must_use]
 pub fn allocation_size(inode: &Inode) -> u64 {
@@ -69,7 +87,7 @@ pub fn allocation_size(inode: &Inode) -> u64 {
 
 /// `FILE_BASIC_INFORMATION` for an inode.
 #[must_use]
-pub fn basic(inode: &Inode) -> BasicInformation {
+pub fn basic(inode: &Inode, stored_dos: Option<u32>) -> BasicInformation {
     // **Both fields.**  The inode carries seconds *and* nanoseconds; reading only the seconds was this
     // driver's choice, and it made a caller's 100 ns precision disappear between `SetFileTime` and the
     // query that reads it back.
@@ -80,7 +98,7 @@ pub fn basic(inode: &Inode) -> BasicInformation {
         // F2FS has one timestamp for attribute changes and creation alike; NT wants both, and
         // repeating the change time is the honest answer rather than inventing a fourth.
         change_time: nt_time_with_nanos(inode.i.i_ctime as i64, inode.i.i_ctime_nsec),
-        file_attributes: attributes_of(inode),
+        file_attributes: with_stored(attributes_of(inode), stored_dos),
     }
 }
 
@@ -104,8 +122,8 @@ pub fn internal(inode: &Inode) -> InternalInformation {
 
 /// `FILE_NETWORK_OPEN_INFORMATION` for an inode.
 #[must_use]
-pub fn network_open(inode: &Inode) -> NetworkOpenInformation {
-    let basic = basic(inode);
+pub fn network_open(inode: &Inode, stored_dos: Option<u32>) -> NetworkOpenInformation {
+    let basic = basic(inode, stored_dos);
     NetworkOpenInformation {
         creation_time: basic.creation_time,
         last_access_time: basic.last_access_time,

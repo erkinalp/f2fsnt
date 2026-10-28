@@ -3031,12 +3031,12 @@ fn the_information_classes_agree_with_dump_f2fs() {
             (inode.i.i_blocks as i64) * 4096,
             "{name}: AllocationSize is i_blocks in bytes"
         );
-        let network = f2fs_nt::query::network_open(&inode);
+        let network = f2fs_nt::query::network_open(&inode, None);
         assert_eq!(network.end_of_file, size as i64, "{name}: network EndOfFile");
         assert_eq!(network.allocation_size, std_info.allocation_size, "{name}: the two agree");
         assert_eq!(
             network.file_attributes,
-            f2fs_nt::query::basic(&inode).file_attributes,
+            f2fs_nt::query::basic(&inode, None).file_attributes,
             "{name}: and so do the attributes"
         );
 

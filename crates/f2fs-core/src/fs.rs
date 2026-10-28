@@ -787,6 +787,27 @@ impl<'d> F2fs<'d> {
         }
     }
 
+    /// The file's DOS attribute word, if the volume carries one.
+    ///
+    /// See [`crate::mutate::Writer::set_dos_attributes`] for why it lives in a user xattr.  `None` means the file
+    /// has none stored, and the caller then reports only the attributes it can derive (directory, readonly,
+    /// archive) -- which is exactly what a file created by another operating system looks like.
+    ///
+    /// # Errors
+    /// As [`Self::xattr`].
+    pub fn dos_attributes(&self, inode: &Inode) -> Result<Option<u32>> {
+        let Some(value) = self.xattr(inode, b"user.dos_attributes")? else {
+            return Ok(None);
+        };
+        // A word of the wrong size is not one this driver wrote; reporting nothing is honest, and inventing a
+        // truncation from it would be a silent guess.
+        let bytes: [u8; 4] = match value.as_slice() {
+            [a, b, c, d] => [*a, *b, *c, *d],
+            _ => return Ok(None),
+        };
+        Ok(Some(u32::from_le_bytes(bytes)))
+    }
+
     /// Resolves `name` inside `dir` to an inode, following one level.
     ///
     /// # Errors

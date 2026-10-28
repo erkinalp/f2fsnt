@@ -961,6 +961,10 @@ pub fn set_basic(
         } else {
             Some(attributes & crate::info::attribute::READONLY != 0)
         },
+        // The rest of the word -- HIDDEN, SYSTEM, ARCHIVE, TEMPORARY -- is presentation data, and F2FS has no
+        // field for it.  It goes in a user xattr: a per-file store that Linux carries and ignores, rather than a
+        // mode bit, which Linux would enforce.  `DIRECTORY` is derived from the inode, so it is not stored.
+        dos_attributes: if attributes == 0 { None } else { Some(attributes) },
     };
     with_writer(state, Durability::Now, |writer| writer.set_basic(ino, &change).map_err(map_error))
 }
@@ -1337,13 +1341,16 @@ pub fn file_facts(
     // **The rule the read path follows, applied to a query**: the live view, because a snapshot kept in the
     // file context is still a snapshot -- which is why `query_information` re-asks this function for the
     // classes that carry a size.
-    let (inode, ea_size) = with_view(state, |fs| {
+    let (inode, ea_size, stored_dos) = with_view(state, |fs| {
         let inode = fs.inode(ino).map_err(map_error)?;
         let ea_size = match fs.xattr_stream(&inode) {
             Ok(Some(stream)) => stream.entries().map(|e| e.len()).unwrap_or(0) as u32,
             _ => 0,
         };
-        Ok((inode, ea_size))
+        // The presentation bits live in a user xattr; a volume that carries none shows only what the inode
+        // derives, which is what a file created by another operating system looks like.
+        let stored_dos = fs.dos_attributes(&inode).unwrap_or(None);
+        Ok((inode, ea_size, stored_dos))
     })?;
     let name = {
         let mut bytes = Vec::new();
@@ -1354,7 +1361,7 @@ pub fn file_facts(
         crate::dirquery::name_utf16(&bytes)
     };
     Ok(crate::serve::FileFacts {
-        basic: crate::query::basic(&inode),
+        basic: crate::query::basic(&inode, stored_dos),
         standard: crate::query::standard(&inode),
         index: u64::from(inode.ino),
         ea_size: crate::query::ea(Some(ea_size as usize)).ea_size,
@@ -2099,6 +2106,50 @@ mod tests {
         let mount = leak(Box::new(device), 3).expect("a mount with a UUID");
         let volume = with_mount(crate::serve::VolumeFacts::default(), mount);
         (crate::context::DeviceState { volume, writer: None, open_counts: Default::default() }, ino)
+    }
+
+    /// **`SetFileAttributes` is no longer a lie.**  The driver used to answer success for HIDDEN and SYSTEM and
+    /// store nothing, so a caller that set one and read it back saw it gone -- the silent-mismatch shape this
+    /// project has been chasing all night.  The word now round-trips through a user xattr; `READONLY` still goes
+    /// to the mode as well, because it is a permission and not a presentation flag.
+    #[test]
+    fn setting_hidden_and_archive_round_trips() {
+        use crate::info::attribute;
+        let (mut state, ino) = rw_volume_with_file();
+        let word = attribute::HIDDEN | attribute::SYSTEM | attribute::ARCHIVE | attribute::READONLY;
+        let mut buffer = [0u8; crate::measured::BASIC_SIZE];
+        buffer[crate::measured::BASIC_ATTRIBUTES..crate::measured::BASIC_ATTRIBUTES + 4]
+            .copy_from_slice(&word.to_le_bytes());
+        set_basic(&mut state, ino, &buffer).expect("SetFileAttributes");
+
+        let facts = file_facts(&state, ino).expect("a query after the set");
+        assert_eq!(
+            facts.basic.file_attributes,
+            word,
+            "every bit the caller set must come back: {:#010x} vs {:#010x}",
+            facts.basic.file_attributes,
+            word
+        );
+
+        // READONLY also reached the mode, which is what makes a POSIX-side reader agree, and it is the one bit
+        // here that is a permission rather than presentation data.
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        let inode = fresh.inode(ino).expect("inode");
+        assert_eq!(inode.i.i_mode & 0o222, 0, "READONLY cleared the write bits");
+        drop(fresh);
+
+        // Clearing them again is also a round trip, and it must not leave HIDDEN behind.
+        let mut buffer = [0u8; crate::measured::BASIC_SIZE];
+        buffer[crate::measured::BASIC_ATTRIBUTES..crate::measured::BASIC_ATTRIBUTES + 4]
+            .copy_from_slice(&attribute::ARCHIVE.to_le_bytes());
+        set_basic(&mut state, ino, &buffer).expect("clear the attributes");
+        let facts = file_facts(&state, ino).expect("a query after the clear");
+        assert_eq!(
+            facts.basic.file_attributes,
+            attribute::ARCHIVE,
+            "HIDDEN and SYSTEM must be gone, ARCHIVE kept"
+        );
     }
 
     /// The same volume and file, **in write-back mode**.
