@@ -1090,7 +1090,15 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
     }
     // The caller's pattern, if this is the first query rather than a continuation.
     let pattern_pointer = stack.query_directory_pattern();
-    let pattern = if pattern_pointer.is_null() {
+    // **A null `FileName` means "no filter", and it arrives as a zeroed slot.**  NT allows it -- ReactOS's
+    // own fastfat accepts a null here and only refuses an odd `Length` (`dirctrl.c:342-343`) -- but a
+    // zeroed slot also reads as a zero-length embedded `UNICODE_STRING`, and a zero-length pattern matches
+    // nothing, so a "list everything" query came back empty.  Measured on the guest.  The first word being
+    // zero is the same test in either layout: an embedded non-empty name has a non-zero `Length`, and an
+    // indirect one has a non-zero pointer.
+    // SAFETY: `pattern_pointer` names this request's parameter slot, which the I/O manager keeps live.
+    let slot = unsafe { *(pattern_pointer.cast::<*const irp::UnicodeString>()) };
+    let pattern = if pattern_pointer.is_null() || slot.is_null() {
         None
     } else {
         // **Two layouts are in play.**  The documented `Parameters.QueryDirectory` embeds a
