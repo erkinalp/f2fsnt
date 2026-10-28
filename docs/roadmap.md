@@ -890,3 +890,28 @@ stays a plan.
 - **multi-device volumes** (a feature of the on-disk format this project does not claim);
 - **remote file access** (an RDBSS redirector), as above;
 - **a cluster size**, because F2FS does not have one.
+
+## Found: the inode names the block after the one the payload was written to
+
+Two commands on the volume a failing write-back run left behind, no VM involved:
+
+    search the image for the payload's first 16 bytes   -> found at block 5639
+    f2fsnt stat d-after-phase1.img /boundary/size-4096.bin
+        size : 4096 bytes
+        addr : [5640, 0, 0, 0]
+
+The payload is in the image and the inode points **one block past it**.  Block 5640 holds zeros, which is exactly
+what every digest mismatch has reported as "sizes right, bytes zero" for twenty rounds.
+
+So the defect is an **off-by-one between the address the data is written to and the address recorded in `i_addr`** --
+not a buffer, not a session, not a publication policy, not the device.  `write_one_block` allocates and writes at
+`addr`, and something downstream records `addr + 1`, or records the address of a second allocation made for the
+inode's pointer.
+
+It also explains why write-through passed: with a commit after every write the addresses are consumed in a different
+order and the last writer wins, so the corruption is present in both modes and only *visible* when a whole file's
+data is one allocation inside a session that then commits once.
+
+Next is a one-function hunt: the lines between `alloc_data_block` and the `i_addr` assignment in `write_one_block`,
+and the block-mapping helper it calls.  The evidence is a block number and an inode dump -- the first time in this
+goal that the evidence has been that concrete.
