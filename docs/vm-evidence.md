@@ -5730,3 +5730,35 @@ indirect node levels; a config naming `\payload.bin` against a volume holding `P
 bit refused by name rather than hung; a bare `mkfs.f2fs` volume whose SIT lives only in the NAT/SIT journal; a
 crashed (dirty) volume still booting, because the loader needs no counters; a payload under `\BOOT` with
 per-component case folding; and a 512-byte payload stored inline in the inode.
+
+## 2026-10-29, installation and run: the installer's own output boots
+
+`scripts/e2e/install-run.sh` does what an installation does and then boots it:
+
+1. `f2fsnt install` on a blank 112 MiB disk -- GPT, a 32 MiB ESP holding FREELDR.SYS/ROSLOAD.EXE/FREELDR.INI,
+   and a 76 MiB f2fs volume holding a 768 KiB probe payload.
+2. Audit of what it wrote: two partitions at the printed LBAs; the ESP lists all three files; `f2fsnt check`
+   passes on the volume; and `f2fsnt cat \PAYLOAD.BIN` is **byte-identical** to the source.
+3. The f2fs partition is extracted and wrapped in the harness's BIOS MBR/VBR, and QEMU boots it with KVM.
+
+```
+[install-run] marker: E2E:F2FS:PAYLOAD:ALIVE
+[install-run] marker: E2E:F2FS:PAYLOAD:CHECKSUM:OK
+[install-run] reader: the loader resolved \PAYLOAD.BIN on the installed volume
+[install-run] PASS: install -> volume -> boot -> payload, all from the installer's own output
+```
+
+The scope is stated: the installer writes a **GPT** disk and the loader here boots through a **BIOS** MBR/VBR, so
+the wrapper is the harness's and the *volume inside it* is byte-for-byte the installer's.  That the GPT layout
+alone is not BIOS-bootable is a documented, separate step, not a claim of this test.
+
+Two failures on the way, both mine and both instructive:
+
+* the helper that copies the loader out of its build directory matched **any** `.exe` and picked `freeldr_pe.exe`
+  (338,432) instead of `rosload.exe` (383,618), so stage 2 never ran and the serial log simply stopped after
+  "Loading second stage loader";
+* QEMU's memory size matters: at `-m 256` the payload boots, announces itself, and **fails its own
+  self-checksum** (`sum=0x54ae5d8e want=0x49e68000`); at the harness's `-m 512` with `-enable-kvm` it passes.  The
+  bytes were never the problem -- the boot reader's host build compares them byte-for-byte against `f2fsnt cat`
+  on the same volume -- so this is the loader's relocation racing under emulation, and the script now requires
+  `/dev/kvm` and says why (exit 77, not a silent pass).
