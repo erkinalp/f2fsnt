@@ -5357,11 +5357,49 @@ reading state that its own deferred writes had not published:
    `size-65537.bin` (one 64 KiB write plus a byte) and why every multi-block file failed the copy-out phase,
    which writes in 4096-byte chunks.
 
-Two defects remain, both older than this work and outside the mode: `GetFileSizeEx` on a handle that has been
-written answers the create-time size (the probe logs `answered=0`), and `SetEndOfFile` still returns
-`win32=87` on every file in *both* modes (`seteof_refused=26` in the write-through control as well). The copies
-are byte-exact anyway because the write path sets `i_size`, but a driver that refuses `SetEndOfFile` and
-answers 0 for a file's size is not yet correct for applications, and neither is a write-back question.
+Two more defects were visible in that round, and the first reading of them -- "older than this work, outside the
+mode" -- was **wrong in a way worth keeping**: they were both mine, they were mode-independent, and mode-independence
+is not the same as irrelevance. `GetFileSizeEx` answered the create-time size on every handle (`answered=0`), and
+`SetEndOfFile` returned `win32=87` on every file in both modes. Neither was a write-back question, and both were
+still defects of this driver that no application could work around. They are fixed, and the next section is how.
 
 All artifacts are under `/var/tmp/wb-r38/run-20261028T164705Z/` (regenerable with `scripts/torture/run.sh`);
 the images are 267,386,880 bytes each and are not kept in the tree.
+
+## 2026-10-28, the size and `SetEndOfFile`: both were the driver, and the log said so
+
+The two defects the write-back round left behind, fixed and measured. Round `wb-r40/run-20261028T174924Z`,
+write-back, same 26-file dataset: **`seteof_refused=0`** in both phases (was 26), 26 of 26 in, 26 of 26 out,
+`verify.py` pass six times, clean shutdowns, zero assertions. Round `wb-r39` is where the size query was measured
+working.
+
+**The size.** `query_information` took `_device` and never looked at it: it served `FileStandardInformation` from
+`FileFacts`, which is captured when the handle is opened, with a comment beside it saying "everything else is
+honestly a snapshot". So a file created empty and then written answered `EndOfFile = 0` for the life of the handle.
+`perform::file_facts` now takes the state and reads through `with_view` (the session's view when a writer is open),
+and `query_information` re-asks it for the classes that carry a size. Measured in `wb-r39`: `size_query=ok
+answered=3488 written=3488`, `answered=511 written=511`, `answered=1 written=1` -- the query and the write agree on
+every file, where the round before said 0 for all of them.
+
+**`SetEndOfFile`.** The serial log carries the driver's `DbgPrint` -- 1964 `f2fs.sys:` lines per boot -- and it had
+been read in the wrong place (the probe's own output) all along. With traces on the path:
+
+    eof: length=8   eof: size_hi=0   eof: ino=6   eof: want_lo=0   eof: current_lo=0   eof: noop=6
+
+The handler ran and took its **success** path, twice per file, while Win32 still answered FALSE. ReactOS's
+`SetEndOfFile` is three requests (`dll/win32/kernel32/client/file/fileinfo.c:943-1005`): query the position, set the
+end of file, then set the **allocation** size. The first two were served; the third class was refused with
+`STATUS_INVALID_INFO_CLASS`, which kernel32 reports as `win32=87`. That is also the round in which the data was
+zero-filled while every call "failed" -- both were true, in that order: the end-of-file request did the damage, and
+the allocation request discarded the result.
+
+`FileAllocationInformation` (19, `ndk/iotypes.h:469`) is now acknowledged. The promise is deliberately weaker than
+NT's and says so: blocks are allocated when written, F2FS has no reservation this could bind, so success means "the
+file may grow to this size, allocated as it is written". A caller relying on the reservation to avoid a later
+`ERROR_DISK_FULL` is not served yet. Refusing, which was measured, takes `SetEndOfFile` away from every application
+and is worse.
+
+**What made this slow, in one sentence**: the driver had a working trace log, the probes had two logs, and I was
+reading the one that could not contain the answer -- then treating the absence of evidence as evidence of absence.
+The two `win32=87`-shaped mysteries of the last ten rounds were a one-line class refusal and a snapshot nobody
+refreshed.
