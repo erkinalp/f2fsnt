@@ -5540,3 +5540,39 @@ is and is the option that does not trade the crash property away.
 
 Recorded so that "30 of 31" is not read as "the driver can write anything": an application that memory-maps a
 file cannot use this volume, and one that only uses `ReadFile`/`WriteFile` can.
+
+### If sections are ever adopted, cached I/O changes the write-back design -- five specific ways
+
+"Adopt `Cc`" is not a flag on the create path; it moves the file data through a second deferral stage, and this
+driver's write path was built around there being only one.  Enumerated here so the cost is visible before anyone
+starts, and because a half-adoption is worse than none.
+
+1. **Durability becomes three-stage.**  Today: application write -> our out-of-place block write -> our deferred
+   NAT/inode entries -> commit.  With `Cc`: application write -> **dirty cache page** -> `Cc` flush -> our block
+   write -> our commit.  The dominant loss window becomes the cache's, not ours, and the amount lost on a crash
+   depends on `Cc`'s dirty-page policy, which would have to be bounded on purpose.
+2. **`IRP_MJ_FLUSH_BUFFERS` must flush the cache and *then* commit.**  It currently commits the writer.  A
+   `FlushFileBuffers` that returns while a dirty page is still in the cache is a false durability claim -- worse
+   than the deferred behaviour it was supposed to improve.
+3. **Last close must flush before `CcUninitializeCacheMap`.**  Uninitialising a cache map with dirty pages
+   discards them, so `cleanup` would have to flush the stream, commit, and only then uninitialize.  Order is
+   load-bearing and silent when wrong.
+4. **`FILE_WRITE_THROUGH` would stop being a commit.**  Per handle, the promise is that the bytes are durable; with
+   a cache that means `CcFlushCache` for the range (what fastfat does), not merely that our writer committed --
+   our write may not even carry the bytes yet.
+5. **Paging I/O breaks "one request at a time".**  The gate is a synchronisation event waited at PASSIVE_LEVEL
+   (`gate.rs`), and the write path already treats `IRP_PAGING_IO` as durable (`dispatch.rs:955-958`), which is a
+   good sign.  But `Cc` issues paging writes from kernel threads and can **re-enter this driver from inside a
+   handler** (a cache miss during `CcCopyRead` sends us an `IRP_MJ_READ` while we hold the non-recursive gate) --
+   a self-deadlock, and the structural risk of the whole change.  Fixing it means a per-inode gate, or tracking
+   "this request already holds it", and measuring the result.
+
+Two things are already in place and load-bearing for it: a paging **read** must see uncommitted inode pointers or
+the cache would page in stale bytes and mark them clean -- that is exactly what `perform::with_view` and the
+`NatTable` newest-first fix provide; and a volume flush would need a registry of live streams, which the driver
+does not have (the per-inode `OpenCounts` is the shape such a registry would take).
+
+So: sections are not an addition to this driver, they are a change of I/O model with its own prerequisites,
+measurement and crash analysis.  Until then the driver stays non-cached, and the boundary is stated rather than
+implied: no mapped files, no executables on the volume, everything through `ReadFile`/`WriteFile` -- which the
+30-of-31 suite measures.
