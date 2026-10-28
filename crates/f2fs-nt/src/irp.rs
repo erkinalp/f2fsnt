@@ -334,6 +334,16 @@ impl Irp {
         self.usize_at(crate::measured::IRP_SYSBUF) as *mut c_void
     }
 
+    /// `MdlAddress`: the buffer a **direct**, unbuffered request is described by.
+    ///
+    /// The I/O manager locks the caller's pages and hands over an MDL, leaving `SystemBuffer` null and
+    /// `UserBuffer` holding a *user* virtual address that is only meaningful in the requesting thread's context.
+    /// A driver that reads `UserBuffer` here instead of mapping the MDL is reading memory it does not own.
+    #[must_use]
+    pub fn mdl_address(&self) -> *mut c_void {
+        self.usize_at(crate::measured::IRP_MDL) as *mut c_void
+    }
+
     /// `UserBuffer`, which a driver uses when the request is not buffered.
     #[must_use]
     pub fn user_buffer(&self) -> *mut c_void {

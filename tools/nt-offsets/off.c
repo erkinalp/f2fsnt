@@ -21,6 +21,7 @@ EMIT(dio_code, offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.IoControlC
 EMIT(dio_type3, offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.Type3InputBuffer))
 EMIT(irp_size, sizeof(IRP))
 EMIT(irp_flags, offsetof(IRP, Flags))
+EMIT(irp_mdl, offsetof(IRP, MdlAddress))
 EMIT(irp_usrbuf, offsetof(IRP, UserBuffer))
 EMIT(irp_sysbuf, offsetof(IRP, AssociatedIrp.SystemBuffer))
 EMIT(irp_iostatus, offsetof(IRP, IoStatus))

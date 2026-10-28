@@ -120,7 +120,14 @@ pub const IRP_STACK: usize = 96;
 pub const IRP_SYSBUF: usize = 12;
 
 /// Measured: `irp_usrbuf`.
+/// header shorts).
 pub const IRP_USRBUF: usize = 60;
+
+/// `IRP::MdlAddress`, measured at 4 -- read out of the compiler by `tools/nt-offsets/measure.py`
+/// (2026-10-28).  The buffer a direct, unbuffered request is described by: `SystemBuffer` is null and
+/// `UserBuffer` is a user virtual address, so a driver that reads it instead of mapping this is reading
+/// memory it does not own.
+pub const IRP_MDL: usize = 4;
 
 /// Measured: `kevent_size`.
 pub const KEVENT_SIZE: usize = 16;

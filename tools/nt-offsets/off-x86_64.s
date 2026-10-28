@@ -77,6 +77,10 @@ off_irp_size:
 	.align 8
 off_irp_flags:
 	.quad	16
+	.globl	off_irp_mdl
+	.align 8
+off_irp_mdl:
+	.quad	8
 	.globl	off_irp_usrbuf
 	.align 8
 off_irp_usrbuf:
