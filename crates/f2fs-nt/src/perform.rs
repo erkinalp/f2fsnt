@@ -898,7 +898,6 @@ pub fn set_end_of_file(
             Ok(())
         });
     }
-    Ok(())
 }
 
 /// Removes a name from a directory and releases what it referred to.

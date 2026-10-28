@@ -5122,10 +5122,7 @@ mod tests {
                     continue;
                 }
                 if let Some(other) = seen.insert(addr, *ino) {
-                    assert!(
-                        false,
-                        "inode {ino} block {n} and inode {other} share data block {addr}"
-                    );
+                    panic!("inode {ino} block {n} and inode {other} share data block {addr}");
                 }
             }
         }
