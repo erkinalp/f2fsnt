@@ -223,6 +223,19 @@ pub const SETFILE_CLASS: usize = 16;
 /// `Parameters.SetFile.FileObject`: the target parent directory a rename or link resolved to.
 /// Measured (`tools/nt-offsets/off.c`, `setfile_fileobject`): 24 on x86-64, 12 on i386.
 pub const SET_FILE_FILE_OBJECT: usize = 24;
+/// `FILE_BASIC_INFORMATION`: 40 bytes on both architectures, and where each field sits.  Measured
+/// (`tools/nt-offsets/off.c`, `basic_*`); `SetFileTime` and `SetFileAttributes` send this structure.
+pub const BASIC_SIZE: usize = 40;
+/// `FILE_BASIC_INFORMATION.CreationTime`.
+pub const BASIC_CREATION: usize = 0;
+/// `FILE_BASIC_INFORMATION.LastAccessTime`.
+pub const BASIC_ACCESS: usize = 8;
+/// `FILE_BASIC_INFORMATION.LastWriteTime`.
+pub const BASIC_WRITE: usize = 16;
+/// `FILE_BASIC_INFORMATION.ChangeTime`.
+pub const BASIC_CHANGE: usize = 24;
+/// `FILE_BASIC_INFORMATION.FileAttributes`.
+pub const BASIC_ATTRIBUTES: usize = 32;
 /// `IO_STACK_LOCATION.Flags`: the byte that says what a create really is.  `SL_OPEN_TARGET_DIRECTORY`
 /// lives here, and a rename or a link sets it (`xdk/iotypes.h:1854`).
 pub const IOSL_FLAGS: usize = 2;

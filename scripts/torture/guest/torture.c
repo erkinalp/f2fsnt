@@ -1617,7 +1617,24 @@ static void rw_exercise(const wchar_t *dst)
     }
 
 cleanup:
-    /* The directory goes too, so the volume's contents are what the copy's verification expects. */
+    /* The directory goes too, so the volume's contents are what the copy's verification expects.
+     * **Every file the exercise made has to go first**, and the first version of this forgot the four it
+     * created after the rename steps: the final `RemoveDirectoryW` then answered ERROR_DIR_NOT_EMPTY, the
+     * `rw` directory stayed on the volume, and the host's verification of the copy then reported EXTRA
+     * entries -- a probe bug that would have read as a filesystem one. */
+    {
+        static const char *leftovers[] = {
+            "rw/b.bin", "rw/c.bin", "rw/d.bin", "rw/copysrc.bin", "rw/copydst.bin",
+            "rw/temp-delete-on-close.bin", "rw/lock.bin", "rw/stamp.bin",
+        };
+        size_t k;
+        for (k = 0; k < sizeof leftovers / sizeof leftovers[0]; ++k) {
+            wchar_t leftover[PATH_CAP];
+            join_path(leftover, PATH_CAP, dst, leftovers[k], 2);
+            DeleteFileW(leftover);
+        }
+        DeleteFileW(b);
+    }
     {
         wchar_t dir[PATH_CAP];
         join_path(dir, PATH_CAP, dst, "rw", 2);

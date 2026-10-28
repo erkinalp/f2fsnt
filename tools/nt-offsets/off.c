@@ -97,6 +97,15 @@ EMIT(rename_root, offsetof(FILE_RENAME_INFORMATION, RootDirectory))
 EMIT(rename_length, offsetof(FILE_RENAME_INFORMATION, FileNameLength))
 EMIT(rename_name, offsetof(FILE_RENAME_INFORMATION, FileName))
 EMIT(eof_size, sizeof(FILE_END_OF_FILE_INFORMATION))
+/* `FILE_BASIC_INFORMATION`, which `SetFileTime` and `SetFileAttributes` send.  Four `LARGE_INTEGER`s
+   and a `ULONG`, then padding: the buffer's length is the driver's to check, so its size is measured
+   rather than remembered. */
+EMIT(basic_size, sizeof(FILE_BASIC_INFORMATION))
+EMIT(basic_creation, offsetof(FILE_BASIC_INFORMATION, CreationTime))
+EMIT(basic_access, offsetof(FILE_BASIC_INFORMATION, LastAccessTime))
+EMIT(basic_write, offsetof(FILE_BASIC_INFORMATION, LastWriteTime))
+EMIT(basic_change, offsetof(FILE_BASIC_INFORMATION, ChangeTime))
+EMIT(basic_attributes, offsetof(FILE_BASIC_INFORMATION, FileAttributes))
 EMIT(eof_offset, offsetof(FILE_END_OF_FILE_INFORMATION, EndOfFile))
 EMIT(disp_size, sizeof(FILE_DISPOSITION_INFORMATION))
 EMIT(disp_offset, offsetof(FILE_DISPOSITION_INFORMATION, DeleteFile))

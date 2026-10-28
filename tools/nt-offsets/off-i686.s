@@ -411,6 +411,35 @@ _off_rename_name:
 _off_eof_size:
 	.long	8
 	.long	0
+	.globl	_off_basic_size
+	.align 8
+_off_basic_size:
+	.long	40
+	.long	0
+	.globl	_off_basic_creation
+	.align 8
+_off_basic_creation:
+	.space 8
+	.globl	_off_basic_access
+	.align 8
+_off_basic_access:
+	.long	8
+	.long	0
+	.globl	_off_basic_write
+	.align 8
+_off_basic_write:
+	.long	16
+	.long	0
+	.globl	_off_basic_change
+	.align 8
+_off_basic_change:
+	.long	24
+	.long	0
+	.globl	_off_basic_attributes
+	.align 8
+_off_basic_attributes:
+	.long	32
+	.long	0
 	.globl	_off_eof_offset
 	.align 8
 _off_eof_offset:

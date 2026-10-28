@@ -38,6 +38,23 @@ pub fn nt_time(unix_seconds: i64) -> LargeInteger {
     NT_EPOCH_OFFSET_100NS + unix_seconds * 10_000_000
 }
 
+/// Converts an NT timestamp back to Unix seconds, or `None` for the zero NT uses to mean "leave this
+/// alone".
+///
+/// `SetFileTime` may name any subset of the three times and leaves the others zero, so a zero is not
+/// "the epoch" here -- treating it as one would rewrite a file's timestamps to 1601 whenever a caller
+/// set only the access time.
+#[must_use]
+pub fn unix_from_nt_time(ticks: i64) -> Option<u64> {
+    if ticks == 0 {
+        return None;
+    }
+    let unix = (ticks - NT_EPOCH_OFFSET_100NS) / 10_000_000;
+    // A time before 1970 is representable on disk (the field is unsigned) only by clamping; refusing to
+    // write a timestamp the format cannot hold is better than writing a wrong one.
+    u64::try_from(unix).ok()
+}
+
 /// `FILE_BASIC_INFORMATION`: 4 quadwords of time and the attributes.  **40 bytes**, not 36.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

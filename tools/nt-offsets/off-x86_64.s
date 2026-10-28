@@ -333,6 +333,30 @@ off_rename_name:
 	.align 8
 off_eof_size:
 	.quad	8
+	.globl	off_basic_size
+	.align 8
+off_basic_size:
+	.quad	40
+	.globl	off_basic_creation
+	.align 8
+off_basic_creation:
+	.space 8
+	.globl	off_basic_access
+	.align 8
+off_basic_access:
+	.quad	8
+	.globl	off_basic_write
+	.align 8
+off_basic_write:
+	.quad	16
+	.globl	off_basic_change
+	.align 8
+off_basic_change:
+	.quad	24
+	.globl	off_basic_attributes
+	.align 8
+off_basic_attributes:
+	.quad	32
 	.globl	off_eof_offset
 	.align 8
 off_eof_offset:

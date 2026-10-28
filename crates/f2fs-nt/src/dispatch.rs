@@ -747,6 +747,18 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             crate::perform::trace_num("eof: size_hi", u32::try_from(size >> 32).unwrap_or(u32::MAX));
             crate::perform::set_end_of_file(state, context.ino, size)
         }
+        // **`FileBasicInformation`**, which `SetFileTime` and `SetFileAttributes` send and which no arm
+        // served: both answered `STATUS_INVALID_INFO_CLASS` (win32=87), and `CopyFileW` failed with them
+        // because copying a file preserves its timestamps.
+        classes::FILE_BASIC_INFORMATION => {
+            if length < crate::measured::BASIC_SIZE {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            crate::perform::set_basic(state, context.ino, buffer)
+        }
         // **`FileAllocationInformation`**, which is not a reservation this driver can honour -- see
         // `perform::acknowledge_allocation` -- but which `SetEndOfFile` sends *after* the end-of-file request,
         // so refusing it discarded the result of the request that had already done the work.

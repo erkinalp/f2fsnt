@@ -290,6 +290,25 @@ if group < 2 {
 }
 }
 
+/// What a `FileBasicInformation` request asks to change, with `None` meaning "leave it".
+///
+/// NT's convention is that a zero timestamp means "unchanged", which is why every field is optional
+/// here: `SetFileTime` may name only the access time, and writing the other two from zeros would move a
+/// file's timestamps to 1601.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BasicChange {
+    /// `LastAccessTime`, in Unix seconds.
+    pub atime: Option<u64>,
+    /// `LastWriteTime`, in Unix seconds.
+    pub mtime: Option<u64>,
+    /// `ChangeTime`, in Unix seconds.  F2FS has one field for "metadata changed" and the NT creation
+    /// time, so the driver maps both requests here.
+    pub ctime: Option<u64>,
+    /// `FILE_ATTRIBUTE_READONLY`, which is the one NT attribute this filesystem can actually store:
+    /// it is the mode's write bits, and [`crate`]'s readers derive the attribute back from them.
+    pub read_only: Option<bool>,
+}
+
 impl<'d> Writer<'d> {
     /// Opens a formatted volume for writing.
     ///
@@ -1464,6 +1483,42 @@ impl<'d> Writer<'d> {
         // which was right only while a file could not have holes; the write path makes them.
         inode.i.i_blocks = self.allocated_blocks(&inode.i, direct)?;
         self.rewrite_inode(ino, &inode.i)
+    }
+
+    /// Applies a [`BasicChange`] to an inode.
+    ///
+    /// **Only what F2FS can store is stored.**  The times are fields of the inode, and `READONLY` is its
+    /// write permission bits, so both round-trip through a reader.  The other DOS attributes -- HIDDEN,
+    /// SYSTEM, ARCHIVE -- have no field in an F2FS inode; the driver accepts them and does not persist
+    /// them, which its handler documents rather than hides.  A filesystem that wanted them would keep them
+    /// in an extended attribute, which is what NTFS-3g does and what this would need.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`], plus I/O and corruption errors.
+    pub fn set_basic(&mut self, ino: u32, change: &BasicChange) -> Result<()> {
+        let inode = self.read_inode(ino)?;
+        let mut updated = inode.i;
+        if let Some(atime) = change.atime {
+            updated.i_atime = atime;
+        }
+        if let Some(mtime) = change.mtime {
+            updated.i_mtime = mtime;
+        }
+        if let Some(ctime) = change.ctime {
+            updated.i_ctime = ctime;
+        }
+        if let Some(read_only) = change.read_only {
+            // `S_IWUSR | S_IWGRP | S_IWOTH`.  The attribute a reader reports is derived from these bits, so
+            // setting and clearing them is the storage, not a symbol for it.
+            const WRITE_BITS: u16 = 0o222;
+            const OWNER_WRITE: u16 = 0o200;
+            if read_only {
+                updated.i_mode &= !WRITE_BITS;
+            } else {
+                updated.i_mode |= OWNER_WRITE;
+            }
+        }
+        self.rewrite_inode(ino, &updated)
     }
 
     /// Sets a file's length: extends it with real zeros, shrinks it through [`Self::truncate`].
@@ -5232,6 +5287,48 @@ mod tests {
         let block = w.read_block(addr).expect("read the named block");
         let first = block.iter().zip(payload.iter()).position(|(a, b)| a != b);
         assert_eq!(first, None, "block {addr} must hold the payload, not zeros or a neighbour's data");
+    }
+
+    /// **`set_basic` stores what F2FS can store, and leaves alone what the caller did not name.**  NT's
+    /// convention is that a zero time means "unchanged", and getting that wrong would move a file's
+    /// timestamps to 1601 whenever a caller set only one of them.
+    #[test]
+    fn set_basic_stores_times_and_read_only_and_leaves_the_rest() {
+        let dev = fresh_volume();
+        let ino = {
+            let mut w = Writer::open(&dev).expect("open");
+            let ino = w.create_file(3, b"stamp.bin", &[]).expect("create");
+            w.commit().expect("commit");
+            w.set_basic(
+                ino,
+                &BasicChange { atime: Some(1_000), mtime: Some(2_000), ctime: Some(3_000), read_only: Some(true) },
+            )
+            .expect("set every field");
+            // Only the access time this time: the other two must keep the values just written.
+            w.set_basic(ino, &BasicChange { atime: Some(4_000), ..BasicChange::default() })
+                .expect("set one field");
+            w.commit().expect("commit");
+            ino
+        };
+
+        let fs = crate::F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        assert_eq!(inode.i.i_atime, 4_000, "the access time was set last");
+        assert_eq!(inode.i.i_mtime, 2_000, "and the write time was left alone");
+        assert_eq!(inode.i.i_ctime, 3_000, "and so was the change time");
+        assert_eq!(
+            inode.i.i_mode & 0o222,
+            0,
+            "read-only is the mode's write bits, which is how a reader reports the attribute"
+        );
+
+        // Clearing it puts a write bit back.
+        let mut w = Writer::open(&dev).expect("open");
+        w.set_basic(ino, &BasicChange { read_only: Some(false), ..BasicChange::default() })
+            .expect("clear read-only");
+        w.commit().expect("commit");
+        let fs = crate::F2fs::mount(&dev).expect("mount");
+        assert_ne!(fs.inode(ino).expect("inode").i.i_mode & 0o200, 0, "writable again");
     }
 
     /// **The blocker of write-back, as a test.**  `SetEndOfFile` on the length a file already has must

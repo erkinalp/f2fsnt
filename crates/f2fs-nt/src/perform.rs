@@ -907,6 +907,58 @@ pub fn set_end_of_file(
     Ok(())
 }
 
+/// Applies a `FILE_BASIC_INFORMATION` request: timestamps and attributes.
+///
+/// **This arm did not exist**, so `SetFileTime` and `SetFileAttributes` answered `STATUS_INVALID_INFO_CLASS`
+/// -- measured as `win32=87` from both, and as `CopyFileW` failing outright, because copying a file preserves
+/// its timestamps and therefore sets them on the destination.
+///
+/// What is stored is what F2FS can hold.  The three times are inode fields, and `READONLY` is the mode's
+/// write bits, which this driver's own readers turn back into the attribute -- so those round-trip.  The
+/// other DOS attributes (HIDDEN, SYSTEM, ARCHIVE) have no field in an F2FS inode: they are **accepted and
+/// not persisted**, which is a real deviation from NT, is what a caller that sets them loses, and is what an
+/// extended attribute would fix (NTFS-3g does exactly that).
+///
+/// # Errors
+/// [`status::STATUS_NOT_IMPLEMENTED`] without a mount or on a read-only volume, the mapped status of a bad
+/// inode, and `STATUS_INVALID_PARAMETER` for a buffer too short to hold the structure.
+pub fn set_basic(
+    state: &mut crate::context::DeviceState,
+    ino: u32,
+    buffer: &[u8],
+) -> core::result::Result<(), i32> {
+    let _held = crate::gate::enter();
+    require_writable(&state.volume)?;
+    if state.volume.mount.is_none() {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
+    if buffer.len() < crate::measured::BASIC_SIZE {
+        return Err(status::STATUS_INVALID_PARAMETER);
+    }
+    let at = |offset: usize| -> i64 {
+        i64::from_le_bytes(buffer[offset..offset + 8].try_into().expect("eight bytes"))
+    };
+    let attributes = u32::from_le_bytes(
+        buffer[crate::measured::BASIC_ATTRIBUTES..crate::measured::BASIC_ATTRIBUTES + 4]
+            .try_into()
+            .expect("four bytes"),
+    );
+    trace_num("basic: ino", ino);
+    trace_num("basic: attributes", attributes);
+    let change = f2fs_core::mutate::BasicChange {
+        atime: crate::info::unix_from_nt_time(at(crate::measured::BASIC_ACCESS)),
+        mtime: crate::info::unix_from_nt_time(at(crate::measured::BASIC_WRITE)),
+        ctime: crate::info::unix_from_nt_time(at(crate::measured::BASIC_CHANGE)),
+        // Zero attributes means "leave them alone", which is the same convention as the times.
+        read_only: if attributes == 0 {
+            None
+        } else {
+            Some(attributes & crate::info::attribute::READONLY != 0)
+        },
+    };
+    with_writer(state, Durability::Now, |writer| writer.set_basic(ino, &change).map_err(map_error))
+}
+
 /// Acknowledges `FileAllocationInformation`: a request to reserve space, which this driver cannot reserve.
 ///
 /// **This arm exists because `SetEndOfFile` sends it.**  ReactOS's `SetEndOfFile` is three requests -- query
@@ -2572,6 +2624,40 @@ mod tests {
         assert_eq!(
             set_end_of_file(&mut state, 3, 0),
             Err(status::STATUS_INVALID_DEVICE_REQUEST)
+        );
+    }
+
+    /// **`SetFileTime` reaches the inode**, which it did not before: there was no `FileBasicInformation` arm
+    /// at all, so both `SetFileTime` and `SetFileAttributes` answered `STATUS_INVALID_INFO_CLASS` (win32=87)
+    /// and `CopyFileW` -- which preserves timestamps -- failed with them.
+    #[test]
+    fn a_basic_information_request_sets_the_times() {
+        let (mut state, ino) = rw_volume_with_file();
+        let mut buffer = [0u8; crate::measured::BASIC_SIZE];
+        let at = |buffer: &mut [u8; crate::measured::BASIC_SIZE], offset: usize, ticks: i64| {
+            buffer[offset..offset + 8].copy_from_slice(&ticks.to_le_bytes());
+        };
+        // NT's "leave alone" is zero, so only the write and access times are named here.
+        at(&mut buffer, crate::measured::BASIC_ACCESS, crate::info::nt_time(11_000));
+        at(&mut buffer, crate::measured::BASIC_WRITE, crate::info::nt_time(22_000));
+        set_basic(&mut state, ino, &buffer).expect("SetFileTime");
+        let facts = file_facts(&state, ino).expect("facts");
+        assert_eq!(
+            facts.basic.last_write_time,
+            crate::info::nt_time(22_000),
+            "the write time a caller set must come back from a query"
+        );
+        assert_eq!(facts.basic.last_access_time, crate::info::nt_time(11_000), "and the access time");
+        // The change time it did not name must not have been rewritten from the zero.
+        assert_ne!(
+            facts.basic.change_time,
+            crate::info::nt_time(0),
+            "a zero means 'leave it alone', not 1601"
+        );
+        // A buffer too short to hold the structure is refused before it is read.
+        assert_eq!(
+            set_basic(&mut state, ino, &[0u8; 8]),
+            Err(status::STATUS_INVALID_PARAMETER)
         );
     }
 
