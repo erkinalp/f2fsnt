@@ -3596,3 +3596,44 @@ fn an_overwrite_does_not_leave_a_stale_extent_cache() {
         "the inode still carries an extent cache that disagrees with its block addresses:\n{text}"
     );
 }
+
+/// **The last unmodelled variable, tested**: the driver's in-phase write-back path on a volume this tree did not
+/// make -- `mkfs.f2fs`, 255 MB, no `sload`.
+///
+/// Every host test so far builds its volume with this tree's `format()` on a 64 MiB `VecDevice`, and every one of
+/// them passes while the guest loses every payload.  The guest volume differs in exactly two ways -- its maker and
+/// its size -- so this test takes both away and asks whether the session still reads its own bytes.
+#[test]
+fn a_deferred_write_reads_back_on_an_mkfs_volume() {
+    let img_dir = oracle_dir().join("img");
+    let _ = std::fs::create_dir_all(&img_dir);
+    let image = img_dir.join("f2fs-mkfs-writeback.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(255 << 20).expect("size the image");
+    }
+    if Command::new("mkfs.f2fs").args(["-f"]).arg(&image).output().is_err() {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    }
+    assert!(
+        Command::new("mkfs.f2fs").args(["-f"]).arg(&image).status().expect("mkfs").success(),
+        "mkfs.f2fs failed"
+    );
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    let mut w = f2fs_core::mutate::Writer::open(&dev).expect("writer");
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let ino = w.create_file(3, b"phase.bin", &[]).expect("create");
+    // The create is a metadata operation: the driver publishes it, and the write after it defers.
+    w.commit().expect("the create's commit");
+    w.write_at(ino, 0, &payload).expect("the deferred write");
+
+    let view = w.view().expect("the session's view");
+    let inode = view.inode(ino).expect("inode through the view");
+    assert_eq!(inode.size(), 4096, "the deferred write has to be visible through the view");
+    let mut buf = vec![0u8; 4096];
+    let n = view.read(&inode, 0, &mut buf).expect("read through the view");
+    let first = buf[..n].iter().zip(payload.iter()).position(|(a, b)| a != b);
+    assert_eq!((n, first), (4096, None), "an mkfs volume must behave like any other");
+}
