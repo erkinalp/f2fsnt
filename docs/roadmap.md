@@ -444,6 +444,21 @@ The host fixture that closes that gap exists and has not been used yet: `f2fs_ho
 file, so a test can `mkfs.f2fs` a 255 MB image, drive the driver's sequence through it, and see whether the
 defect appears.  That is the next step, and it is the last unmodelled variable in the reproduction.
 
+**And the device answers it: the payload never reaches a block write.**  `run-20261028T150657Z`, write-back, with the
+device logging 200 block writes and 196 block reads:
+
+    request:      f2fs.sys: write sample ino=12 len=4096 first=a06e4690     <- the bytes arrive
+    block writes: 200 total, 0 starting a0                                  <- and are never written to a block
+    distribution: 0300 x71, 0000 x60, a481 x13, ed41 x4, 010c x4 ...        <- metadata shapes only
+
+`perform::write` receives the right bytes, `Writer::write_at` returns success, and **no block carrying those bytes is
+ever written**.  The device layer is faithful; the loss is inside the writer, and what is left is the *branch*
+`write_at` takes rather than anything around it -- the inline-data path, where a small file's content lives in the
+inode's node block instead of a data block, and the node block written does not carry it.
+
+That fits the one fact nothing else explained: `size-0.bin` (nothing to store) passes while every file with bytes
+fails.
+
 (The guest volume is **not** pre-populated -- `build-media.sh`'s own header says `mkfs.f2fs` and empty -- so
 "overwriting existing data" is not the difference either.)
 
