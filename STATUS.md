@@ -157,9 +157,11 @@ it is a claim.
     `ERROR_FILE_NOT_FOUND`; fixed in `7eacca4` by the reference's rule -- an initial query that returns
     nothing is `STATUS_NO_SUCH_FILE`, a later one is `STATUS_NO_MORE_FILES`
     (`fastfat/dirctrl.c:797-815`) -- and **awaiting its boot**;
-  * a first query with `FileName = NULL`, which NT defines as "no filter", is read as an empty pattern and
-    returns nothing.  Measured, **not fixed**, and not reachable from `dir` or `FindFirstFile`; it predates
-    this work.
+  * a first query with `FileName = NULL`, which NT defines as "no filter", was read as an empty pattern and
+    returned nothing -- a zero-length pattern matches no name.  Fixed in `27fd6e8`: a zeroed slot means no
+    filter, which is the same test in both layouts (an embedded non-empty name has a non-zero `Length`, an
+    indirect one a non-zero pointer).  **Awaiting its boot**; not reachable from `dir` or `FindFirstFile`,
+    which is why it survived this long.
 * **A directory query could panic the driver.**  `UnicodeString::as_units` built a slice from `Buffer`, and
   `from_raw_parts` panics on a null or unaligned pointer -- one query took the guest down that way after a
   plausibility check on the *length* had passed.  The check now includes the pointer, `units_checked`
