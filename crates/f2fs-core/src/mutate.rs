@@ -2521,6 +2521,52 @@ impl<'d> Writer<'d> {
         Ok(b)
     }
 
+    /// The inode **as this session sees it**, including a node rewritten but not yet committed.
+    ///
+    /// This is the read half of a shared writer: write-back keeps one writer for the mount's lifetime, so a
+    /// request that follows a write must be answered from that writer's view rather than from the last
+    /// checkpoint.  It is a thin wrapper on [`Self::read_inode`], which already consults `pending_nat` -- the
+    /// buffered NAT entry names the node block that was just written, while the on-disk entry still names the
+    /// previous one.
+    ///
+    /// # Errors
+    /// As [`Self::read_inode`].
+    pub fn inode(&self, ino: u32) -> Result<crate::fs::Inode> {
+        self.read_inode(ino)
+    }
+
+    /// Reads file data through this session's view.
+    ///
+    /// The inode comes from this writer, so a write that has not committed is visible; the bytes themselves
+    /// are read by [`crate::fs::F2fs::read`], which is the reader the rest of the tree is tested against, so
+    /// inline content, block mapping and holes all behave identically to any other read.  Mounting a reader
+    /// per call costs a checkpoint read -- correctness first, and the cost is a phase-5 measurement rather
+    /// than a guess.
+    ///
+    /// # Errors
+    /// As [`Self::read_inode`] and [`crate::fs::F2fs::read`].
+    pub fn read_at(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let inode = self.read_inode(ino)?;
+        let fs = crate::fs::F2fs::mount(self.dev)?;
+        fs.read(&inode, offset, buf)
+    }
+
+    /// Resolves a name in a directory through this session's view.
+    ///
+    /// Dentries are written **in place**, so a name created earlier in the session is already on the device and
+    /// this needs no pending overlay; it is here so a caller has one interface for "what does this session
+    /// see" rather than reaching for a separate reader for names and inodes.
+    ///
+    /// # Errors
+    /// As [`Self::find_dentry_any`], with a missing name answering `Ok(None)` rather than an error.
+    pub fn lookup(&self, parent_ino: u32, name: &[u8]) -> Result<Option<u32>> {
+        match self.find_dentry_any(parent_ino, name) {
+            Ok(found) => Ok(Some(found.ino)),
+            Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn read_inode(&self, ino: u32) -> Result<crate::fs::Inode> {
         // A node rewritten in this session is addressed by its **buffered** NAT entry:
         // node blocks reach the device as they are written, but their NAT entries only
@@ -5049,5 +5095,40 @@ mod tests {
         let root = fs.inode(fs.root_ino()).unwrap();
         assert_eq!(fs.lookup(&root, b"x.txt", false).unwrap(), Some(a));
         assert_eq!(fs.lookup(&root, b"y.txt", false).unwrap(), Some(b));
+    }
+
+    /// Write-back's read half: a session sees its own uncommitted write, and a fresh reader does not.
+    ///
+    /// Both halves matter.  The first is what makes a shared writer usable; the second is why the driver
+    /// must route reads through it rather than opening a reader per request -- measured earlier as a fresh
+    /// `F2fs` returning the *old* bytes after an uncommitted `write_at`, which under write-back would be
+    /// stale data returned as success.
+    #[test]
+    fn a_session_reads_back_its_own_uncommitted_write() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"w.txt", b"one").unwrap();
+        // A name created in this session is visible to it before any commit.
+        assert_eq!(w.lookup(3, b"w.txt").expect("lookup"), Some(ino));
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.write_at(ino, 0, b"NEW").unwrap();
+        let mut seen = [0u8; 3];
+        let n = w.read_at(ino, 0, &mut seen).expect("read through the session");
+        assert_eq!(&seen[..n], b"NEW", "the session sees its own uncommitted write");
+
+        // The control: a fresh reader still has the previous content.
+        let fresh = crate::fs::F2fs::mount(&dev).expect("a fresh reader");
+        let mut old = [0u8; 3];
+        let n = fresh.read(&fresh.inode(ino).unwrap(), 0, &mut old).unwrap();
+        assert_eq!(&old[..n], b"one", "and the fresh reader proves the write is only in the session");
+
+        // After commit the two agree, which is what flush, close and shutdown rely on.
+        w.commit().unwrap();
+        let after = crate::fs::F2fs::mount(&dev).expect("after commit");
+        let mut now = [0u8; 3];
+        let n = after.read(&after.inode(ino).unwrap(), 0, &mut now).unwrap();
+        assert_eq!(&now[..n], b"NEW", "and the commit publishes it");
     }
 }
