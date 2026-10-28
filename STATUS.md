@@ -49,6 +49,28 @@ it is a claim.
   writer.  The guest now reports **no problems** after a clean shutdown, survives a second write session,
   and serves every file after a remount.
 
+* **A sequential read never moved the file position, so `type` never ended.**  Measured on the guest as a
+  side observation: `type D:\hello.txt` printed the file forever, with **679 reads, every one at offset
+  0**, and the same image without the completion change looped identically -- so it predates all of it, and
+  a probe that reads once at offset 0 could never see it.  The cause is a missing half of a contract: the
+  I/O manager sets `FO_SYNCHRONOUS_IO` from the create options (`iomgr/file.c:860-865`) and the
+  *filesystem* keeps `FileObject->CurrentByteOffset` current.  ReactOS's own `fastfat` does it in two
+  lines (`read.c:910-913`, `write.c:1122-1126`); this driver never touched the field, so every read asked
+  for the same bytes.  Now `FileObject::advance_position` implements exactly the reference's condition --
+  synchronous and not paging I/O -- and is a method on the type so it is testable without an IRP
+  (`d80f8aa`).  The guest confirms it: `type D:\hello.txt` prints once and returns with **one** read at
+  offset 0 where there had been 679, a 6050-byte file comes back in 62 chunked reads whose offsets advance
+  0, 100, ..., 6000 and then a short one and EOF, and `SetFilePointer(1000)` followed by a 50-byte read
+  returns the right bytes from 1000 with `FILE_CURRENT` at 1050.
+* **`dir D:\` lists the volume, and the directory protocol is right rather than lucky.**  Seven rows with
+  the right sizes, a sane and cluster-aligned free figure (239,075,328 bytes = 58,368 x 4,096), and no
+  assertion -- on the same volume where `dir` used to kill the console.  Four defects had to go: the reads
+  delivering uninitialised pool, the single-entry flag being read from the wrong field, the wildcard codes
+  matching nothing, and the cursor not counting the filtered list.  The tell that the flags are the
+  caller's: `dir` now takes **three** queries for seven records (one, then six in a single call, then the
+  end) where every query for three rounds had returned exactly one.
+
+
 ### Fixed, with the image as the evidence
 
 * **Only one request path completed its IRPs.**  `objdump` found exactly one `IoCompleteRequest` call in
@@ -72,26 +94,6 @@ it is a claim.
   the fifth round's image is `f037976`, which contains `7c84db7`, and it behaved and exited the same way --
   with the honest limitation that a boot cannot say *which* branch an individual request took, only that
   the code as shipped works.
-
-### Fixed, and confirmed on the guest
-
-* **A sequential read never moved the file position, so `type` never ended.**  Measured on the guest as a
-  side observation: `type D:\hello.txt` printed the file forever, with **679 reads, every one at offset
-  0**, and the same image without the completion change looped identically -- so it predates all of it, and
-  a probe that reads once at offset 0 could never see it.  The cause is a missing half of a contract: the
-  I/O manager sets `FO_SYNCHRONOUS_IO` from the create options (`iomgr/file.c:860-865`) and the
-  *filesystem* keeps `FileObject->CurrentByteOffset` current.  ReactOS's own `fastfat` does it in two
-  lines (`read.c:910-913`, `write.c:1122-1126`); this driver never touched the field, so every read asked
-  for the same bytes.  Now `FileObject::advance_position` implements exactly the reference's condition --
-  synchronous and not paging I/O -- and is a method on the type so it is testable without an IRP
-  (`d80f8aa`).  The guest confirms it: `type D:\hello.txt` prints once and returns with **one** read at
-  offset 0 where there had been 679, a 6050-byte file comes back in 62 chunked reads whose offsets advance
-  0, 100, ..., 6000 and then a short one and EOF, and `SetFilePointer(1000)` followed by a 50-byte read
-  returns the right bytes from 1000 with `FILE_CURRENT` at 1050.
-* **`dir D:\` lists the volume.**  Six rows, the right sizes, a sane free figure (239,075,320 bytes), and
-  no assertion -- on the same volume where `dir` used to kill the console.  Three defects had to go: the
-  reads delivering uninitialised pool, `ReturnSingleEntry` being answered with the whole directory (below),
-  and the legacy wildcard codes matching nothing.
 
 ### Fixed, with the reference checker as the evidence
 
