@@ -1524,6 +1524,12 @@ fn with_writer<T>(
         state.writer = Some(open_writer(device).map_err(map_error)?);
     }
     let writer = state.writer.as_mut().expect("installed above");
+    // **The clock moves between requests.**  A write-back writer lives for the whole mount, so the time set
+    // when it opened would be stamped on every mutation of the session -- two files written minutes apart
+    // would claim the same moment, which is the same defect as the fixed constant in a new disguise.  The
+    // probe's "two writes 1.5 s apart must have two times" check is what caught this.
+    let (seconds, nanoseconds) = clock_now();
+    writer.set_now(seconds, nanoseconds);
     let out = body(writer)?;
     if durability == Durability::Now {
         // The same writer, published immediately: one writer at a time, which is the invariant.
