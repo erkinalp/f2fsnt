@@ -363,6 +363,19 @@ Two candidate causes, both checkable in minutes and neither checkable by reasoni
 The second is the cheaper fix and the better design regardless: computing the source checksum *while copying* needs
 no rewind and no second read of a CD.
 
+**The in-copy checksum fires, and fires too often to believe.**  `run-20261028T144603Z` with the checksum taken
+during the copy: 26 of 26 files fail at `stage=content`, including **`boundary/size-0.bin`**, a zero-byte file
+whose source and destination checksums must both be zero.  A check that cannot pass on an empty file is not
+measuring what it claims, so its verdict -- and the earlier `hash-src` verdict -- say nothing about the volume yet.
+
+That leaves the instrument needing the same treatment as the driver: **it must be shown to pass where the
+filesystem is known good.**  The next step is therefore a write-through run with this probe.  If write-through
+passes, the instrument is trustworthy and the write-back failures mean something; if it fails too, the check is
+still wrong and no amount of write-back measurement will help.
+
+The host-side digests remain the authority in the meantime, and they have not moved: **25 of 26 entries mismatch**
+under write-back, and the write-through control on the same dataset passes.
+
 Two facts that make this a real refactor rather than a rename:
 
 * every one of them takes `&VolumeContext`; sharing a writer needs `&mut DeviceState`.  `device_state_of`
