@@ -3433,6 +3433,314 @@ filesystem is at 100 %).
   the 2x crops the quotes were read from (`crop-boot1-dir.png`, `crop-boot1-dirtxt.png`,
   `crop-boot1-vp10b.png`, `crop-boot1-vp11.png`, `crop-boot2-nomatch.png`, `crop-boot2-vp10b.png`).
 
+## 2026-10-28, the seventh round: an empty first query is `ERROR_FILE_NOT_FOUND`, and the split's other half still says 18
+
+`7eacca4` split the two answers an empty directory query can give, on the reference's own rule
+(ReactOS fastfat, `drivers/filesystems/fatfat/dirctrl.c:797-815`): nothing to return on the **initial**
+query is `STATUS_NO_SUCH_FILE`, nothing left after it is `STATUS_NO_MORE_FILES`.  Before it both were
+`STATUS_NO_MORE_FILES`, so `FindFirstFileA("D:\*.nomatch")` reported 18 (`ERROR_NO_MORE_FILES`) where
+Win32 wants 2 (`ERROR_FILE_NOT_FOUND`).  This round is one boot and one question: does the API now
+report **2**, without looping, and does the directory path it shares still behave?  It does, and both
+halves of the split are visible in the same boot -- the initial empty query answers 2, and a walk that
+runs dry still ends at 18.
+
+The round is one boot on a fresh volume and read-only.  Nothing was changed in the repository except
+this file, no git command that writes was run, and every artefact is indexed with a `sha256` in
+`/var/tmp/vm-work8/README.md`.
+
+### The image
+
+Built from **`91e4bd3`** with the documented command, with `git status --porcelain -- crates/ scripts/
+tools/` empty at build time (`build-crates-status.txt` is an empty file), so the image is committed
+code:
+
+```
+$ cd /home/erkinalp/f2fsnt && OPT_LEVEL=0 JOBS=2 ./scripts/build-driver.sh i686
+built 1012297 bytes -> target/i686-pc-windows-gnu/release/f2fs.sys
+  machine=0x14c PE32+=False subsystem=1 entry=0x1060
+  ntoskrnl.exe imports: 17 -> DbgPrint ExAllocatePoolWithTag ExFreePoolWithTag
+    IoBuildSynchronousFsdRequest IoCallDriver IoCompleteRequest IoCreateDevice IoFreeIrp
+    IoGetFileObjectGenericMapping IoRegisterFileSystem IoRegisterShutdownNotification
+    KeInitializeEvent KeSetEvent KeWaitForSingleObject SeAccessCheck SeCaptureSubjectContext
+    SeReleaseSubjectContext
+DRIVER IMAGE OK
+```
+
+`sha256 7c6c21f4e06c6480877cd774a2ec6812946860ba7bf819b08bf3b2fbc2240a47`, **1,012,297 bytes**.  The
+commit under test is `7eacca4`; the image also contains `27fd6e8` ("a null `FileName` means no filter"),
+which landed while this round was being set up and which this boot did **not** exercise.  The build was
+run twice -- once while the worktree held exactly the bytes that became `27fd6e8`, and again after
+`HEAD` settled with a clean tree -- and the two images are the same `sha256`, which is why this is
+described as HEAD's code rather than a working-tree snapshot.  The tree went on moving while the round
+ran, again by documentation only: `HEAD` was `5a9e88e` when this section was written, and
+`git diff --stat 91e4bd3..5a9e88e -- crates/ scripts/ tools/` is empty.
+
+The image went to the guest by copying it off a data CD over `C:\ReactOS\system32\drivers\F2FS.SYS`
+with `copy /y` (the sixth round lost a command to the overwrite prompt), and the guest's own `dir`
+reports the build's byte count:
+
+```
+C:\Documents and Settings\Administrator>copy /y E:\F2FS.SYS C:\ReactOS\system32\drivers\F2FS.SYS
+        1 file(s) copied.
+
+C:\Documents and Settings\Administrator>dir C:\ReactOS\system32\drivers\F2FS.SYS
+
+ Directory of C:\ReactOS\system32\drivers
+
+10/27/2026  05:20 PM             1,012,297 F2FS.SYS
+    1 File(s)        1,012,297 bytes
+    0 Dir(s)     268,410,880 bytes free
+```
+
+`sc start f2fs` -> `TYPE : 2 FILE_SYSTEM_DRIVER`, `STATE : 4 RUNNING`; the serial log's `registered as
+a filesystem; majors=17 handlers=15` is the same shape the sixth round measured.
+
+### The volume, and the one boot
+
+One fresh volume, constructed exactly as the fifth and sixth rounds' so the expected counts are the
+same numbers: `truncate -s 267386880`, `mkfs.f2fs -f -l VMVOL`, then the same six-file seed through
+`sload.f2fs -f seed -t /` -- `hello.txt` (17 bytes, inline), `big.txt` (6400), `seq.txt` (6050),
+`notes.md` (10 bytes, deliberately **not** `.txt`), `sub/one.txt` (8) and `sub/two.txt` (19).  Three
+`.txt` files in the root, one `.md`, one directory.  Placed at LBA 2048 of a 256 MB MBR disk whose
+partition table is `disk7.img`'s first sector byte for byte.
+
+The pristine control, before the boot:
+
+```
+$ f2fsnt check fs.img
+checked 8 inodes, 20696 bytes, 14 live blocks in 119 segments
+no problems found
+
+$ fsck.f2fs -f fsck-pristine.img
+Info: CKPT version = 21d87ebb
+Info: Checked valid nat_bits in checkpoint
+Info: checkpoint state = 181 :  trimmed nat_bits unmount
+... every [FSCK] line [Ok..] ...
+Done: 0.013985 secs                                    # exit 0
+```
+
+One boot, shut down with `system_powerdown` on the monitor: `copy /y` + `dir` of the driver,
+`sc start f2fs`, then the four checks -- `dir D:\`, `dir D:\*.txt`, and `E:\VP12.EXE`, the probe that
+carries both API measurements -- followed by `dir D:\*.nomatch` (the console view of check 1) and
+`dir D:\` again (the listing after everything).  The log contains no `*** Assertion failed`, no
+`kdb:>` and no `PANIC --` (`grep -ci` is 0 for each), and `GetFileAttributes` was not called.  The
+shutdown is clean -- `f2fs.sys: clean shutdown; volume marked clean`, then `Entering sleep state S5`,
+QEMU exiting about 3 s later -- and its report names 15 processes, `cmd.exe` among them and no probe.
+
+### (1) `FindFirstFileA("D:\*.nomatch")` reports 2 -- works, and returns
+
+The number this round exists for, measured **three times in one boot** so that "it does not loop" is
+three returns rather than an argument:
+
+```
+C:\Documents and Settings\Administrator>E:\VP12.EXE
+=== vp12 (no-match status, then the two required walks) ===
+nomatch call 1: returned recs=0 err=2 (want 2=ERROR_FILE_NOT_FOUND)
+nomatch call 2: returned recs=0 err=2 (want 2=ERROR_FILE_NOT_FOUND)
+nomatch call 3: returned recs=0 err=2 (want 2=ERROR_FILE_NOT_FOUND)
+D:\*: n= . .. big.txt hello.txt notes.md seq.txt sub total=7 dups=0 last_err=18 (18=ERROR_NO_MORE_FILES)
+D:\*.txt: n=big.txt hello.txt seq.txt total=3 dups=0 last_err=18 (18=ERROR_NO_MORE_FILES)
+=== done ===
+```
+
+`err=2` is `ERROR_FILE_NOT_FOUND`, and the `returned recs=0` with no `handle` means the call answered
+`INVALID_HANDLE_VALUE` immediately each time -- the prompt was back when the probe finished.  The
+driver's trace for one of the three calls is the same shape the sixth round recorded for the bug, with
+the same empty result and the same `from=0`:
+
+```
+f2fs.sys: rd: entries=7
+f2fs.sys: rd: placing
+f2fs.sys: rd: placed
+f2fs.sys: cursor from=0 bytes=0 next=0 single=true
+f2fs.sys: qdir: finishing
+```
+
+The boot has **four** of those `cursor from=0 bytes=0` lines -- the probe's three plus `dir
+D:\*.nomatch`'s own `FindFirstFile` -- out of 19 `dirctl: entered` queries (9 `single=true`, 10
+`single=false`).  The sixth round's transcript for the same query, on a volume built from the same
+seed, ended in `recs=0` with `err=18`; that is the control, and only the status changed.  The console
+view still says what it said:
+
+```
+C:\Documents and Settings\Administrator>dir D:\*.nomatch
+
+ Directory of D:\
+
+File not found
+```
+
+**What this proves.**  An initial directory query that returns no entry now reaches Win32 as
+`ERROR_FILE_NOT_FOUND` (2), not `ERROR_NO_MORE_FILES` (18): three separate `FindFirstFileA` calls on
+the same non-matching pattern each returned immediately with `recs=0 err=2`, and the trace shows the
+call arriving, the directory being read (7 entries), the filter matching none, and the query
+answering an empty initial listing.  **What it does not prove.**  Anything about `FindFirstFileEx` or
+`FIND_FIRST_EX_LARGE_FETCH`, about a pattern that matches only directories, or about case-insensitive
+matching -- and it does not by itself separate "the driver's new status" from "some other producer of
+2" except through the sixth round's identical measurement under the old image, which answered 18.
+
+### (2) `FindFirstFileA("D:\*")` walks 7 entries to 18, no duplicates -- works
+
+The second half of the split, in the same boot and from the same probe:
+
+```
+D:\*: n= . .. big.txt hello.txt notes.md seq.txt sub total=7 dups=0 last_err=18 (18=ERROR_NO_MORE_FILES)
+```
+
+Seven names, in directory order, `.` and `..` included, `dups=0` counted by comparing each name against
+the ones already seen, and `last_err=18` because the seventh `FindNextFileA` ran past the end -- that
+is a **continuation** that runs dry, and it still answers `STATUS_NO_MORE_FILES`.  So the two empty
+cases are distinguishable in one boot: 2 from the first query of a pattern that matches nothing, 18
+from the query after the last record of one that did.  `D:\*.txt` gives 3 with `dups=0` and `last_err=18`
+on the same run, so a *filtered* walk also ends at 18.
+
+**What this proves.**  The enumeration still reaches every entry and terminates, and the continuation
+branch of the split still returns 18 -- the fix did not collapse the other half into 2.  **What it does
+not prove.**  Nothing about a listing larger than one buffer, about `RestartScan = TRUE` on purpose, or
+about two enumerations open on one directory at once; every walk here fits in one 64 KiB buffer.
+
+### (3) `dir D:\` still lists the volume -- works, twice
+
+The regression check that matters most, run first thing after the mount and again after everything
+else:
+
+```
+C:\Documents and Settings\Administrator>dir D:\
+
+ Directory of D:\
+
+10/27/2026  05:19 PM        <DIR>          .
+10/27/2026  05:19 PM        <DIR>          ..
+10/27/2026  04:32 PM             6,400 big.txt
+10/27/2026  04:32 PM                17 hello.txt
+10/27/2026  04:32 PM                10 notes.md
+10/27/2026  04:32 PM             6,050 seq.txt
+10/27/2026  04:32 PM        <DIR>          sub
+               4 File(s)         12,477 bytes
+               3 Dir(s)     239,075,328 bytes free
+```
+
+Seven rows, every size the seed's own, `12,477` is `6,400 + 17 + 10 + 6,050`, the free figure is
+**58,368 x 4,096**, and the prompt is back on the next line with no assertion -- both times, and the
+second one is quoted in `dir-root-last.png` with the same seven rows and the same free figure after
+the probe and the no-match query had run.
+
+**What this proves.**  The change did not disturb the listing: neither the empty-status split nor the
+probe that exercised it left the directory path in a state that fails to enumerate, and `dir` -- the
+command ReactOS's `NextEntryOffset` assertion once killed -- is safe before and after.  **What it does
+not prove.**  Anything about writes, or about a volume the driver had mounted before: this boot starts
+from a fresh `mkfs` + `sload` image (state 181), where the sixth round's second boot is the re-mount
+datum.
+
+### (4) `dir D:\*.txt` returns exactly 3 rows -- works
+
+```
+C:\Documents and Settings\Administrator>dir D:\*.txt
+
+ Directory of D:\
+
+10/27/2026  04:32 PM             6,400 big.txt
+10/27/2026  04:32 PM                17 hello.txt
+10/27/2026  04:32 PM             6,050 seq.txt
+               3 File(s)         12,467 bytes
+               0 Dir(s)     239,075,328 bytes free
+```
+
+Three rows, `6,400 + 17 + 6,050 = 12,467`, every name ends in `.txt`, `notes.md` and `sub` are
+absent, no name appears twice, and no `.` or `..` -- the same three the sixth round measured.
+
+**What this proves.**  The filter still filters on this image, so the status split did not disturb the
+cursor being a position in the **filtered** sequence.  **What it does not prove.**  Nothing about a
+pattern whose matches are separated by many entries or one large enough that the filtered list has to
+be paginated, and nothing about case-insensitivity -- every name here is lower case.
+
+### (5) the volume comes out clean -- works
+
+After the clean shutdown the partition was extracted with the documented `dd` and checked on the host:
+
+```
+$ f2fsnt check vol-after-boot.img
+checked 8 inodes, 20696 bytes, 14 live blocks in 119 segments
+no problems found
+
+$ fsck.f2fs -f fsck-after-boot.img
+Info: CKPT version = 21d87ebd
+Info: checkpoint state = 105 :  trimmed compacted_summary unmount
+
+[FSCK] Max image size: 20 MB, Free space: 234 MB
+[FSCK] Unreachable nat entries                        [Ok..] [0x0]
+[FSCK] SIT valid block bitmap checking                [Ok..]
+[FSCK] Hard link checking for regular file            [Ok..] [0x0]
+[FSCK] valid_block_count matching with CP             [Ok..] [0xe]
+[FSCK] valid_node_count matching with CP (de lookup)  [Ok..] [0x8]
+[FSCK] valid_node_count matching with CP (nat lookup) [Ok..] [0x8]
+[FSCK] valid_inode_count matched with CP              [Ok..] [0x8]
+[FSCK] free segment_count matched with CP             [Ok..] [0x6f]
+[FSCK] next block offset is free                      [Ok..]
+[FSCK] fixing SIT types
+[FSCK] other corrupted bugs                           [Ok..]
+Done: 0.008336 secs                                    # exit 0
+```
+
+State **105**, no `nat_bits` line (the pristine control has one, with state 181), all ten `[FSCK]`
+lines `[Ok..]`, no `[ASSERT]` and no `has wrong ext`.  The checkpoint version moved `21d87ebb`
+(pristine) -> `21d87ebd` (after the boot), so the volume checked is the one this session produced.
+
+**What this proves.**  A read-only session that mounted the volume, ran 19 directory queries and a
+probe and shut down cleanly leaves a volume both checkers accept.  **What it does not prove.**
+Anything about writes, or about a dirty shutdown: no file was created, overwritten or deleted, and
+the driver was not killed mid-enumeration.
+
+### What this round proves, and what it does not
+
+* **The no-match status is right.**  `FindFirstFileA("D:\*.nomatch")` reports `GetLastError() == 2`
+  (`ERROR_FILE_NOT_FOUND`) -- three times, each returning immediately -- where the sixth round's
+  identical query under the previous image reported 18, and the trace is the same `rd: entries=7` /
+  `cursor from=0 bytes=0` the bug produced.
+* **The other half of the split is intact.**  `FindFirstFileA` on `D:\*` walks 7 names to
+  `ERROR_NO_MORE_FILES` (18) with `dups=0`, and `D:\*.txt` walks 3 the same way.  An **initial** empty
+  query answers 2 and a **continuation** past the end answers 18, in the same boot -- which is the
+  distinction `7eacca4` was written to make, measured in both directions.
+* **Nothing else in the directory path moved.**  `dir D:\` lists 7 rows with `4 File(s) 12,477 bytes`
+  and `239,075,328 bytes free` before and after the probe, with no assertion; `dir D:\*.txt` returns
+  exactly the three matches, once each.
+* **The volume is clean.**  `f2fsnt check` reports no problems and `fsck.f2fs -f` exits 0 with state
+  105, no `nat_bits` line, every `[FSCK]` line `[Ok..]`, no `[ASSERT]` and no `wrong ext`.
+
+It does **not** prove:
+
+* anything about the `FileName = NULL` case: `27fd6e8` is in this image, but the round is
+  single-question and the `NULL` scenario was not run, so that fix is still owed a boot;
+* anything about **writes**: no file was created, overwritten or deleted, so the write path is
+  where the fifth round left it;
+* anything about a directory **larger than one buffer**, about `RestartScan = TRUE` on purpose, about
+  asynchronous or pending directory queries, or about two enumerations on one directory at once;
+* anything about **case-insensitive** matching -- every name on this volume is lower case;
+* anything about **Windows**: only ReactOS's I/O manager and `kernel32` were measured, and the mapping
+  from the driver's new `STATUS_NO_SUCH_FILE` to `ERROR_FILE_NOT_FOUND` is ReactOS's, not verified
+  against Windows.
+
+### Artifacts
+
+All under `/var/tmp/vm-work8/`, this round's own directory; `/var/tmp/vm-work3/` through `vm-work7/`
+were read and not written.  `disk8.img` is the 256 MB MBR disk, and `vol-after-boot.img` is its
+partition extracted with `dd bs=512 skip=2048 count=522240`.
+
+* the image: `F2FS.SYS` (`7c6c21f4...`, `91e4bd3`, 1,012,297 bytes), with `build-driver.log`,
+  `build-commit.txt`, `build-crates-status.txt` (empty);
+* the volume states: `fs.img` (`edc6927f...`, pristine), `disk8.img` (`66343139...`),
+  `vol-after-boot.img` (`ec21ff8a...`), the boot's system overlay `reactos8.qcow2` (`76687bba...`);
+* every verdict: `host-check-pristine.txt`, `host-check-after-boot.txt`, `fsck-pristine.txt`,
+  `fsck-after-boot.txt`, `mkfs.txt`, `sload.txt`;
+* the guest trace: `serial-boot1.log` (`85a7978c...`, 979 lines, 19 directory queries);
+* the probe, scratch and not repo code: `VP12.EXE`/`vp12.c` (the three no-match calls and the two
+  walks), plus `drive8.py` (the monitor driver, keyboard only) and `seed/`;
+* the data CD: `drv10.iso` (image + `VP12.EXE`);
+* the screenshots quoted: `t25.png`, `run.png`, `cmd.png`, `copy.png`, `dir-driver.png`,
+  `scstart.png`, `dir-root.png`, `dir-txt.png`, `vp12.png`, `dir-nomatch.png`, `dir-root-last.png`,
+  and the 2x crops the quotes were read from (`crop-dir-root.png`, `crop-dir-txt.png`,
+  `crop-vp12.png`, `crop-dir-nomatch.png`, `crop-dir-root-last.png`).
+
 
 ## What this evidence does *not* cover
 
@@ -3441,15 +3749,18 @@ present tense, so a defect it calls open may have been fixed by a later section.
 evidence, the section says so; where a claim was refuted, the refutation is next to it.  Read the last section
 first if you want the current state, and `STATUS.md` if you want the state rather than the history.
 
-What is open **as of the sixth round (2026-10-28)**:
+What is open **as of the seventh round (2026-10-28)**:
 
-* **One directory-path mismatch measured and not fixed** (sixth round, above): a first query with
-  `FileName = NULL`, which NT defines as "no filter", is read as an empty pattern and returns nothing.
-  It does not loop and is not reachable from `dir` or `FindFirstFile`, and it predates `e709304`.
+* **One directory-path mismatch fixed and still owed a guest measurement** (sixth round, above): a first
+  query with `FileName = NULL`, which NT defines as "no filter", was read as an empty pattern and
+  returned nothing.  `27fd6e8` reads a zeroed slot as "no filter"; the seventh round's image contains
+  that fix but the round was single-question and did not run the `NULL` scenario, so it has not been
+  measured on a guest.  It does not loop and is not reachable from `dir` or `FindFirstFile`, and it
+  predates `e709304`.
   (The other one -- a pattern matching nothing answering `STATUS_NO_MORE_FILES` instead of
-  `STATUS_NO_SUCH_FILE` -- is fixed in `7eacca4`: the two cases are split on whether the query is
-  initial, which is the reference's own rule, and `FindFirstFile("D:\*.nomatch")` should now report
-  `ERROR_FILE_NOT_FOUND`.)
+  `STATUS_NO_SUCH_FILE` -- is fixed in `7eacca4` and **confirmed in the seventh round**: the initial
+  empty query now reaches Win32 as `ERROR_FILE_NOT_FOUND` (2), while a continuation past the end still
+  answers 18 in the same boot.)
 * **Windows.**  ReactOS is the only NT-family kernel this driver has ever run on.  No Windows kernel has
   loaded it, and the `IRP_DEFER_IO_COMPLETION` behaviour that completion depends on is measured on ReactOS
   and inferred -- not verified -- for Windows.
