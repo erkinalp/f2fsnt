@@ -915,3 +915,26 @@ data is one allocation inside a session that then commits once.
 Next is a one-function hunt: the lines between `alloc_data_block` and the `i_addr` assignment in `write_one_block`,
 and the block-mapping helper it calls.  The evidence is a block number and an inode dump -- the first time in this
 goal that the evidence has been that concrete.
+
+### The off-by-one is not in the two obvious places
+
+Read after finding it, and both are correct as written:
+
+    fn alloc_data_block -> blkoff = cur_data_blkoff[0]
+                           addr   = geo.main_block(cur_data_segno[0], blkoff)
+                           cur_data_blkoff[0] = blkoff + 1        (increment AFTER the read)
+    caller              -> let addr = write_one_block(...)?; inode.i_addr[i] = addr;
+
+and `main_block` is `main_blkaddr + (segno << bpseg_shift) + blkoff`, which matches `segno_of`'s inverse.
+
+So the assignment that names the block is not the one that is wrong, which leaves two shapes:
+
+1. **the conversion path allocates twice** -- case 2 reads the inline bytes out and allocates a data block, and if
+   `write_block_range` then runs for the same range it allocates a second.  One of the two carries the payload and
+   the inode records the other, which is exactly the observed one-block gap;
+2. the payload written at 5639 belongs to an *earlier* allocation that was later released, and 5640 is the
+   inode's own block that was never given content.
+
+The next step distinguishes them cheaply and on the host: a regression test that writes 4096 bytes to a freshly
+created file (inline, empty), then asserts `i_addr[0]` holds the payload's bytes via a direct device read.  That
+needs no guest, and it is the assertion this goal should have written twenty rounds ago.
