@@ -155,11 +155,17 @@ The crash window is therefore decided and implemented: `Durability::Now` for eve
 * both copies reported completion and both shutdowns were clean, so this is not a truncated run: the files
   exist and their contents are wrong.
 
-So write-back is selectable and **loses data**.  And the run localises it precisely: the guest's **own**
-comparison passed -- `guest_files_ok_out 26`, `guest_files_fail_out 0` -- while the image fails.  The bytes are
-right when read through the driver (which reads through `writer.view()`, i.e. the pending state) and wrong when
-read from the checkpoint.  So the write path is fine and **the publication is not**: the deferred inode/NAT
-updates never reach a checkpoint, even though both shutdowns were clean.
+So write-back is selectable and **loses data**.
+
+**Correction (2026-10-28, later): the "guest's own comparison passed" claim was not evidence.**  It rested on
+`guest_files_ok_out 26` / `guest_files_fail_out 0` from `facts.tsv`, and that run has **no guest logs at all** --
+`ls run-*/guest-*.LOG` finds nothing -- so those two numbers were produced from a log that does not exist.  They
+count files, they do not compare digests, and they therefore say nothing about whether the content matched.  The
+conclusion drawn from them at the time -- "the write path is fine, only publication is broken" -- is withdrawn.
+
+What survives is what can be read directly: **the sizes publish and the bytes are zero** (`f2fsnt cat` on the
+image, against the dataset, shown above), and the write-through control on the same dataset passes.  Those are
+enough to say write-back loses payloads; they are not enough to say which layer does it.
 
 Reading the volume settles what "wrong contents" means, and it is narrower than publication:
 
