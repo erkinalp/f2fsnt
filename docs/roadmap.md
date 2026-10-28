@@ -157,15 +157,25 @@ The crash window is therefore decided and implemented: `Durability::Now` for eve
 
 So write-back is selectable and **loses data**.
 
-**Correction (2026-10-28, later): the "guest's own comparison passed" claim was not evidence.**  It rested on
-`guest_files_ok_out 26` / `guest_files_fail_out 0` from `facts.tsv`, and that run has **no guest logs at all** --
-`ls run-*/guest-*.LOG` finds nothing -- so those two numbers were produced from a log that does not exist.  They
-count files, they do not compare digests, and they therefore say nothing about whether the content matched.  The
-conclusion drawn from them at the time -- "the write path is fine, only publication is broken" -- is withdrawn.
+**Correction (2026-10-28, later): the "guest's own comparison passed" claim was wrong, twice over.**
 
-What survives is what can be read directly: **the sizes publish and the bytes are zero** (`f2fsnt cat` on the
-image, against the dataset, shown above), and the write-through control on the same dataset passes.  Those are
-enough to say write-back loses payloads; they are not enough to say which layer does it.
+First, I said the claim had no source log.  That was itself wrong: the logs exist as `guest-startup-in.log` and
+`guest-startup-out.log` (lowercase; my `ls` looked for uppercase `guest-*.LOG`), and `guest-startup-out.log`
+holds **26 `FILE ok` lines and no `FILE FAIL`**.
+
+Second, and this is the real point: `FILE ok` is emitted (`guest/torture.c:724`) when the copy returned no error
+**and the byte count matched the expected size** -- it never compares content.  So the guest was reporting
+"sizes match", which is exactly the state the image is in: correct sizes, zero bytes.  The claim "the guest's own
+comparison passed" therefore meant nothing about content, and the inference built on it -- "the write path is
+fine, only publication is broken" -- is withdrawn.
+
+What survives is what can be read directly: the sizes publish and the bytes are zero (`f2fsnt cat` on the image,
+against the dataset), and the write-through control on the same dataset passes.  Those say write-back loses
+payloads; they do not say which layer does it.
+
+**And the probe has a hole worth closing**: a copy tool that verifies only byte counts cannot tell a correct copy
+from a copy of zeros.  The round's verdict rests entirely on the host-side digests, which is fine -- they exist --
+but the guest would have said "all ok" while losing every byte.
 
 Reading the volume settles what "wrong contents" means, and it is narrower than publication:
 
