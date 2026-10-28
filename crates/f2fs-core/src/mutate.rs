@@ -2668,6 +2668,11 @@ impl<'d> Writer<'d> {
             &node_summaries,
         )?;
         self.dev.flush().map_err(Error::Io)?;
+        // **This session's NAT reader is stale as of this instant.**  The version bitmap moved and the journal
+        // we replayed has been published into the area; a lookup that still answered with the pre-commit entry
+        // made the next rewrite free an already-dead address, leaking one block per rewrite.  The last thing a
+        // commit does is tell its own reader that it changed the world.
+        self.nat.after_commit();
 
         // Remember the new state so a second commit alternates correctly.
         self.ck.raw = ck;
@@ -5388,6 +5393,40 @@ mod tests {
             "the SIT on disk must hold exactly the blocks the checkpoint counts: {} vs {}",
             sit.valid_blocks(),
             counted
+        );
+    }
+
+    /// **A commit must not make the next rewrite leak a block.**  The NAT reader was stale after a commit -- the
+    /// version bitmap had moved and the replayed journal had been published -- so `session_nat_entry` answered
+    /// with the address the inode had *before* the commit.  The write path freed that address, which was already
+    /// dead, so the free was a no-op while the new block stayed live: one leaked block per inode rewrite after
+    /// any commit.  Fourteen directories with a commit after each counted 43 live blocks where 30 exist, and
+    /// `fsck.f2fs` called the volume `[Fail] [0x2b]`; the same volume without intermediate commits was clean,
+    /// which is why every host mimic that committed once looked perfect.
+    #[test]
+    fn a_commit_does_not_make_the_next_rewrite_leak_a_block() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).expect("open");
+        // Root is two blocks (node + dentry); each directory adds two.
+        assert_eq!(w.counters().valid_blocks, 2, "the formatted root");
+        for k in 0..14u32 {
+            let name = alloc::format!("d{k}");
+            w.mkdir(3, name.as_bytes()).expect("mkdir");
+            w.commit().expect("commit");
+            assert_eq!(
+                w.counters().valid_blocks,
+                2 + 2 * u64::from(k + 1),
+                "after directory {k}: a commit must not leak a block"
+            );
+        }
+        // And the SIT on disk must agree with the counter, which it cannot if a rewrite leaked its old block.
+        let sb = crate::superblock::Superblock::read(&dev).expect("superblock");
+        let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).expect("checkpoint");
+        let sit = crate::sit::Sit::load(&dev, &sb.geometry, &ck).expect("sit");
+        assert_eq!(
+            sit.valid_blocks(),
+            30,
+            "the SIT must hold the 30 blocks that exist, not the 43 a leaked free would leave"
         );
     }
 

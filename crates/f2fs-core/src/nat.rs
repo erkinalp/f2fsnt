@@ -234,6 +234,20 @@ impl Nat {
         self.cache.borrow_mut().clear();
     }
 
+    /// The checkpoint has been rewritten: this reader's view of the NAT is now stale in **two** ways.
+    ///
+    /// The version bitmap moved, so a block cached before the commit is the wrong copy; and the journal this
+    /// reader replayed has been published into the NAT area and replaced by an empty one, so an entry that came
+    /// from the journal is no longer authoritative.  Keeping either makes `session_nat_entry` answer with the
+    /// address an inode had *before* the commit -- and the write path frees that address, which is already
+    /// dead, so the free is a no-op while the new block is live: **one leaked block per inode rewrite after any
+    /// commit.**  Measured: 14 directories with a commit after each counted 43 live blocks where 30 exist, and
+    /// `fsck` called the volume `[Fail] [0x2b]`.
+    pub fn after_commit(&mut self) {
+        self.cache.borrow_mut().clear();
+        self.journal.clear();
+    }
+
     /// Reads every NAT entry in `[from, to)` and yields `(nid, entry)`.
     ///
     /// This is the scan the write path needs to build its free-node-id set.

@@ -13,7 +13,7 @@ volume someone can write to into one an operating system can *run from*.
 
 | item | why it blocks a boot | how it is measured |
 | --- | --- | --- |
-| `fsck.f2fs` reports `valid_block_count matching with CP [Fail] [0x75]` | a boot volume that a checker calls inconsistent is a volume whose repair path runs at every mount, or fails | `fsck.f2fs` on the extracted image, write-back **and** write-through, zero not-ok lines |
+| ~~`fsck.f2fs` reports `valid_block_count matching with CP [Fail] [0x75]`~~ **fixed 2026-10-29** | a boot volume that a checker calls inconsistent is a volume whose repair path runs at every mount, or fails | `fsck.f2fs` on the extracted image, write-back **and** write-through, zero not-ok lines |
 
 **Measured on `wb-r51` (write-back), and it narrows the defect considerably.**  `fsck` prints the CP's value in
 brackets: 117.  Our own reader on the same image:

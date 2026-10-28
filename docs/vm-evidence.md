@@ -5666,3 +5666,36 @@ files written 1.5 s apart still carried one value.  The probe's "does the clock 
 said "a constant, not a clock", and the real cause was a clock sampled once.  `with_writer` now sets it per
 request.  A round trip of a value the caller *set* could never have caught either defect, and neither could a
 "near now" check: the constant is a date close to the build date, so it passed as current.
+
+## 2026-10-29, the `[0x75]` accounting defect: a stale NAT reader after every commit
+
+The defect that had followed every round since the first write path was one line's absence.  `Writer::commit`
+rewrites the checkpoint, which **moves the NAT version bitmap** and publishes the journal it replayed as an empty
+one -- and the session's `Nat` reader was never told.  `session_nat_entry` then answered with the address an inode
+had *before* the commit, the write path freed that address, and the free was a no-op because the bit was already
+clear while the new block stayed live: **one leaked block per inode rewrite after any commit.**  The module's own
+doc comment predicted it ("reusing one `Nat` across a write is the mistake"); nothing enforced it.
+
+Measured, on a host volume in seconds:
+
+| sequence | counter | `fsck` |
+| --- | --- | --- |
+| 14 directories, **one** commit at the end | 30 | `[Ok]` |
+| 14 directories, a commit after each | 43 | `[Fail] [0x75]` -> after the fix 30, `[Ok]` |
+| the tiny round's exact dataset (13 inline files, 14 directories), a commit per request | 68 | `[Fail] [0x2b]` -> after the fix 43, `[Ok]` |
+
+The trace that found it, on three directories with a commit between each:
+
+```
+mkdir 0: rewrite root: previous 4096 -> new 4098     (frees 4096: correct)
+mkdir 1: rewrite root: previous 4096 -> new 4100     (4096 again -- already dead)
+mkdir 2: rewrite root: previous 4096 -> new 4102
+```
+
+`Nat::after_commit` now clears both the block cache and the replayed journal, and `commit` calls it as its last
+act.  Regression test `a_commit_does_not_make_the_next_rewrite_leak_a_block` fails without the call (7 live blocks
+after the second directory where 6 exist) and passes with it, and the SIT it checks is read back from disk.
+
+Why this survived so long: **every host mimic committed once**, and the guest's write-through mode commits on
+*every request*.  A test that cannot fail is not evidence -- and neither is a test whose commit pattern differs
+from the mode under test.
