@@ -219,17 +219,18 @@ it is a claim.
   produces a counters disagreement, so the fix would be unverifiable.  `check`'s doc now says the CLI
   cannot settle it instead of claiming it can, and the fix is three lines in `repair`'s match once a
   fixture exists.  It is why `Chkdsk /f` refuses those volumes rather than repairing them.
-* **There are two security-descriptor codecs, and they disagree.**  `f2fs-core::ntsec` (672 lines) and
-  `f2fs-nt::security` (461 lines) are independent implementations of the same structure.  Measured while
-  trying to merge a partial security set: a descriptor written by the NT-side encoder, round-tripped through
-  the core's, comes back as `UnrepresentableAce` to the NT-side parser, because that one accepts only
-  `ACCESS_ALLOWED` ACEs without the inherit-only flag (`security.rs:373-374`) -- a POSIX mode cannot express
-  deny, audit or inheritance.  So a `DACL_SECURITY_INFORMATION`-only set would have stored a descriptor the
-  query path then refused.  The merge was reverted rather than shipped with that in it.
-  **The target shape is one codec in the core** (`ntsec`, host-testable and already used by the tools), with
-  the NT layer keeping only the *policy* -- which parts a mask names, and how a descriptor projects to a
-  POSIX mode.  Then a stored descriptor can round-trip through the same code that wrote it, which is the
-  precondition for "preserves" being a true statement about ACLs.
+* **Two security-descriptor codecs exist; measured, they agree on everything this driver produces.**  The
+  bullet here used to say they *disagree*, on the strength of an `UnrepresentableAce` failure.  That was
+  wrong, and the record matters: a matrix of every descriptor this driver writes (five modes x file and
+  directory) goes NT encoder -> core `ntsec` -> core re-encode -> NT parser and comes back **identical in
+  length and mode**.  The refusal came from my own partial-set merge substituting the header's owner while
+  leaving ACEs naming the old one -- a descriptor referencing a trustee it did not declare, which the parser
+  is right to refuse.
+  The duplication is still debt -- `f2fs-core::ntsec` (672 lines) and `f2fs-nt::security` (461 lines) are
+  independent implementations that must be kept in step by hand, with 15 call sites in three files -- but it
+  is not a live defect, and the target shape stands: **one codec in the core** (host-testable, already used
+  by the tools), the NT layer keeping only policy (which parts a mask names, how a descriptor projects to a
+  POSIX mode).  Until then, the matrix above is the guard, and it is a test rather than a paragraph.
 * **ACLs: both representations are stored, and a *partial* security set still falls back to the mode
   projection.**  A DACL set writes `system.posix_acl_access` in F2FS's own format, and a **full** set
   (DACL | OWNER | GROUP) also stores the caller's descriptor verbatim under
