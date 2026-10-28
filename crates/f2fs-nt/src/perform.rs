@@ -377,6 +377,23 @@ pub fn rename(
     if new_name.is_empty() {
         return Err(status::STATUS_OBJECT_NAME_INVALID);
     }
+    // **Renaming a name onto itself is a no-op, and it has to be handled before the replace logic.**  The
+    // target then *is* the source: with `ReplaceIfExists` clear it would look like a collision, and with it
+    // set the unlink below would delete the very entry the rename is about to look for.  The core makes the
+    // same check; here it has to come first, because the policy above it runs before the core does.
+    if new_name == old_name {
+        let same_parent = {
+            let fs = mount.open()?;
+            match fs.lookup_path(new_parent_path) {
+                Ok(parent) => parent.ino == old_parent,
+                Err(Error::NotFound) => false,
+                Err(error) => return Err(map_error(error)),
+            }
+        };
+        if same_parent {
+            return Ok(());
+        }
+    }
     if new_name.len() > f2fs_core::layout::F2FS_NAME_LEN {
         return Err(status::STATUS_NAME_TOO_LONG);
     }
@@ -2261,6 +2278,12 @@ mod tests {
         let collision = rename(&state.volume, 3, b"renamed.txt", "/two.txt", false);
         assert_eq!(collision, Err(status::STATUS_OBJECT_NAME_COLLISION), "no silent overwrite");
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").1 != before, true, "and it is untouched");
+
+        // Renaming a name onto itself is a no-op, not a collision and not a deletion -- with the replace
+        // logic above it, an unguarded implementation would unlink the very entry it then renames.
+        rename(&state.volume, 3, b"two.txt", "/two.txt", false).expect("self-rename with no replace");
+        rename(&state.volume, 3, b"two.txt", "/two.txt", true).expect("self-rename with replace");
+        assert_eq!(resolve(&state, "/two.txt").expect("resolve").0, Presence::File, "it is still there");
 
         // Asked to replace, it replaces.
         rename(&state.volume, 3, b"renamed.txt", "/two.txt", true).expect("replace");
