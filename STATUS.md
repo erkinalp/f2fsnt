@@ -298,6 +298,28 @@ while the path works -- which is a different and much smaller bug than where thi
 * **Deliberate extensions** -- the shadow-copy feature bit and our other superblock fields -- are kept: they
   fail neither a mount nor a check.
 
+## Which architectures this covers, and what a port needs
+
+The NT layer's architecture seam is **one `#[cfg(target_pointer_width)]` in `lib.rs`**: a 64-bit target
+compiles `measured_x64.rs`, a 32-bit target `measured_i386.rs`.  That is a claim, and it is worth stating
+as one:
+
+* **i686** -- measured with `i686-w64-mingw32-gcc` against the DDK, and the image is the one nine guest
+  rounds have run: 1,012,297 bytes, `machine=0x8664`'s 32-bit sibling, 17 `ntoskrnl` imports.
+* **x86_64** -- measured the same way; the image builds (`DRIVER IMAGE OK`, PE32+, `machine=0x8664`, the
+  same 17 imports, all of which Windows `ntoskrnl.exe` also exports) but **has never been loaded**.
+* **AArch64 and RISC-V 64** -- would compile against `measured_x64.rs` *because they are LP64*, and the
+  structures that file describes contain pointers, `ULONG`s and `BOOLEAN`s, whose alignment is the same
+  under AAPCS64 and RISC-V LP64D as under the x64 ABI.  **That is an argument, not a measurement**, and
+  this project does not promote one to the other: the table would have to be re-derived from the target's
+  own headers with the target's own compiler, exactly as the two existing ones were.
+  No cross toolchain for either is installed here, so nothing has been measured.
+* **A 32-bit ARM target** would *not* be covered by either table -- AAPCS32 has different alignment rules
+  from i386 -- and would need its own.
+
+The part that is portable today is the core: `f2fs-core` is `no_std` + `forbid(unsafe_code)` with no
+dependencies, and the same crate already runs in the host tools and in the boot-stage reader.
+
 ## Where the driver has been
 
 Seventy-three rounds of bring-up produced eighteen distinct defects, **every one invisible on an x86-64
