@@ -118,14 +118,16 @@ The paths that still open their own writer, and their call order, are:
 | `link` | **converted** | one commit |
 | `set_end_of_file` | **converted** | its two phases share one writer |
 | `remove` | **converted** | one commit |
-| `create` | **outstanding** | opens its own writer |
-| `set_security` | **outstanding** | two xattrs, commit between them (see below) |
+| `create` | **converted** | its replace lookup goes through `view()` |
+| `set_security` | **serialised** | commits the shared writer first, then uses its own |
 
-The converted four go through `with_writer` and the set-information handler now binds
-`device_state_of` rather than the read-only volume.  The mode is still **unreachable** -- selecting it
-with the two outstanding paths live would let two writers checkpoint past each other, which is the
-corruption `docs/vm-evidence.md` records -- so the remaining work is those two, and only then does
-`WriteMode` become selectable.
+Every mutating path now either shares the writer (`write`, `rename`, `link`, `set_end_of_file`, `remove`,
+`create`) or publishes it first and takes its own (`set_security`), so two writers are never live at once --
+the invariant whose violation `docs/vm-evidence.md` records.  `flush`, the last handle closing and shutdown
+all commit the shared writer.
+
+`WriteMode::WriteBack` is still **not selectable**: no production path sets it.  That is now a wiring
+decision rather than a correctness one, and the crash window below is what has to be decided with it.
 
 Two facts that make this a real refactor rather than a rename:
 
