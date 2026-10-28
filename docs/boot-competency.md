@@ -172,9 +172,21 @@ Two corrections to the plan this replaces:
   the `FsRtlFastCheckLockFor*` call takes that field.  (For a *filter* driver the field is the originating process;
   for an FSD it is the requester, which is what the per-process exclusion needs.)
 
-Still needed before code: those offsets as measured numbers from `tools/nt-offsets/off.c` -- `Key` is
-`POINTER_ALIGNMENT`, so its offset is not 8 on both targets, and this driver reads stack-location fields by
-measured offset and does not guess.
+**Measured, and the DDK disagrees with the filter header.**  `tools/nt-offsets` now emits the fields and reports:
+
+```
+lockcontrol_length      8 (x86-64)   4 (i386)      <- a POINTER to a LARGE_INTEGER, so the handler dereferences
+lockcontrol_key        16           8
+lockcontrol_byteoffset 24          12
+```
+
+Two fields the plan named do not exist in this toolchain's DDK at all: **`ProcessId` and `FailImmediately`** are
+rejected as members (`offsetof` fails to compile), while `fltkernel.h:327-334` declares them.  So the filter-driver
+header and the FSD view differ, and the plan's correction from last round was half wrong: the process is **not**
+available in these parameters on this compiler, so it must come from the IRP or the current thread, and the
+flags likewise must be read from where the FSD's own view puts them.  That is exactly the kind of assumption this
+project does not allow: it was caught because the measuring tool would not compile, which is a better outcome than
+a driver that locks a range read from the wrong offset.
 
 
 | item | why it blocks a boot | how it is measured |

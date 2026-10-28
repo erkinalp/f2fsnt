@@ -387,6 +387,21 @@ _off_setfile_class:
 _off_setfile_fileobject:
 	.long	12
 	.long	0
+	.globl	_off_lockcontrol_length
+	.align 8
+_off_lockcontrol_length:
+	.long	4
+	.long	0
+	.globl	_off_lockcontrol_key
+	.align 8
+_off_lockcontrol_key:
+	.long	8
+	.long	0
+	.globl	_off_lockcontrol_byteoffset
+	.align 8
+_off_lockcontrol_byteoffset:
+	.long	12
+	.long	0
 	.globl	_off_rename_replace
 	.align 8
 _off_rename_replace:

@@ -313,6 +313,18 @@ off_setfile_class:
 	.align 8
 off_setfile_fileobject:
 	.quad	24
+	.globl	off_lockcontrol_length
+	.align 8
+off_lockcontrol_length:
+	.quad	8
+	.globl	off_lockcontrol_key
+	.align 8
+off_lockcontrol_key:
+	.quad	16
+	.globl	off_lockcontrol_byteoffset
+	.align 8
+off_lockcontrol_byteoffset:
+	.quad	24
 	.globl	off_rename_replace
 	.align 8
 off_rename_replace:

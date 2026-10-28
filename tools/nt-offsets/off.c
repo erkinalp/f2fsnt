@@ -90,6 +90,14 @@ EMIT(setfile_class, offsetof(IO_STACK_LOCATION, Parameters.SetFile.FileInformati
    leaving `FileName` as the full NT path -- which is why a FSD that resolves the name as a path instead
    answers `STATUS_OBJECT_PATH_NOT_FOUND` for a name it just opened. */
 EMIT(setfile_fileobject, offsetof(IO_STACK_LOCATION, Parameters.SetFile.FileObject))
+/* IRP_MJ_LOCK_CONTROL: { PLARGE_INTEGER Length; ULONG POINTER_ALIGNMENT Key; LARGE_INTEGER ByteOffset;
+ * BOOLEAN FailImmediately; BOOLEAN ExclusiveLock; } -- Length is a POINTER and Key is POINTER_ALIGNMENT, so
+ * neither offset may be assumed.  **This mingw DDK declares a NARROWER struct than fltkernel.h:327-334**: it has
+ * no ProcessId and no FailImmediately (the compiler rejects each as a member), so the process must come from the
+ * IRP/thread and the flags from wherever the FSD's own view puts them -- both to be established, not assumed. */
+EMIT(lockcontrol_length, offsetof(IO_STACK_LOCATION, Parameters.LockControl.Length))
+EMIT(lockcontrol_key, offsetof(IO_STACK_LOCATION, Parameters.LockControl.Key))
+EMIT(lockcontrol_byteoffset, offsetof(IO_STACK_LOCATION, Parameters.LockControl.ByteOffset))
 /* `FILE_RENAME_INFORMATION` -- the structure the driver used to refuse a rename over, on the claim that
    this header did not declare it.  It does (ddk/ntifs.h:3125). */
 EMIT(rename_replace, offsetof(FILE_RENAME_INFORMATION, ReplaceIfExists))
