@@ -293,9 +293,20 @@ path".  That is no longer true, and the correction matters because it inverted w
   counters, a clean checkpoint -- and **refuses** any volume whose *structure* the check cannot vouch for.
   It was changed to refuse on (`aeb8650`) because the earlier version did something worse than fail: it wrote
   a fresh checkpoint over structural damage, making it permanent and consistent-looking.
-* **What is actually missing is the DLL wrapper and the `fmifs` contract**, not a checker.  `ChkdskEx` takes
-  a `PFMIFSCALLBACK` and reports progress through it; nothing in this tree implements that protocol, and
-  `nt-shim/` exports its own names on purpose so `fmifs.dll` cannot believe a contract that is not honoured.
+* **The DLL wrapper and the `fmifs` contract now exist, and this paragraph used to say they did not.**  It
+  read: "what is actually missing is the DLL wrapper and the `fmifs` contract ... nothing in this tree
+  implements that protocol, and `nt-shim/` exports its own names on purpose so `fmifs.dll` cannot believe a
+  contract that is not honoured."  `nt-shim/` implements the callback protocol (all seventeen
+  `CALLBACKCOMMAND` values, with a test asserting each number) and exports `Format`/`Chkdsk` in the
+  **provider** ABI that `fmifs.dll` actually calls -- `PULIB_FORMAT` and `PULIB_CHKDSK`, measured from
+  `init.c:51,54` and the argument counts at `format.c:120-126`/`chkdsk.c:74-84` -- with fmifs's own API
+  shapes beside them under prefixed names.
+
+  What has *not* changed is the honesty of the last clause, in a different form: **no `fmifs.dll` has ever
+  loaded this DLL.**  The only caller is our own host program under Wine 9.0, so the contract is verified
+  against a transcript we produce, not against the component that would consume it.  `FormatEx`/`ChkdskEx`
+  are deliberately not exported under those names: their provider-side shape is a `// FIXME:` in the header
+  (`fmifs.h:230,242`), and fmifs classifies a provider by counting names and requiring more than zero.
 
 The specification remains `fsck.f2fs` itself (`recon/fsck.c`), and the differential harness is what makes
 our verdicts mean anything -- an agreed verdict on a hand-corrupted image is the only evidence available
