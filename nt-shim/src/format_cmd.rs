@@ -191,5 +191,14 @@ pub fn run_format(
         cb.output("format: done — the volume reads back as F2FS");
         cb.progress(100);
     }
+    // **A stop that arrived late is still a stop.**  `cb.stopped()` is tested before the work starts
+    // (above), but the formatter itself is one call and cannot be interrupted, so a callback that
+    // answered FALSE to one of the messages *after* it cannot have the format undone.  What it can
+    // have is an honest answer: a call the caller asked to abandon is not reported as success.  The
+    // volume may therefore be written even though this returns a failure — `README.md` says exactly
+    // that, because the alternative wording ("failure" meaning "nothing was written") would be false.
+    if outcome.success && cb.stopped() {
+        return FormatOutcome { status: 2, success: false };
+    }
     outcome
 }

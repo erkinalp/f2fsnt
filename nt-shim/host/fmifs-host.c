@@ -33,7 +33,9 @@
  *
  * The `p*` modes are what `fmifs.dll` would call on a provider; the others are the API fmifs
  * *publishes*, kept so both shapes can be driven and compared from one binary.
- * Add -x anywhere to make the callback return FALSE on its first message (the "stop" path).
+ * Add `-x` anywhere to make the callback return FALSE on its first message, or `-xN` to make it
+ * return FALSE on message N (the "stop" path, and the test that a stop *after* work has started
+ * is still honoured rather than only the one before anything happens).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -158,11 +160,29 @@ static const char *command_name(CALLBACKCOMMAND c)
     return "OUT-OF-RANGE";
 }
 
-static int g_stop_after_first = 0;
+static int g_stop_after = 0;      /* 0 = never stop; N = answer FALSE on the Nth message */
 static int g_messages = 0;
 static int g_done_seen = 0;
 static int g_done_success = -1;   /* -1 until a DONE arrives */
 static ULONG g_done_status = 0;
+
+/* `-x` or `-xN`.  `-x` is message 1; `-x3` answers FALSE on the third message, which is the only
+ * way to test that a stop arriving *after* the operation started is honoured. */
+static int is_stop_flag(const char *arg)
+{
+    if (arg[0] != '-' || arg[1] != 'x') {
+        return 0;
+    }
+    if (arg[2] == '\0') {
+        return 1;
+    }
+    for (const char *p = arg + 2; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 /* Every message is printed with its numeric command and its name, so a DLL that sends the right
  * number with the wrong meaning is visible rather than plausible. */
@@ -191,8 +211,8 @@ static BOOLEAN WINAPI trace_callback(CALLBACKCOMMAND command, ULONG sub_action, 
         printf("[cb]   (ActionInfo not interpreted: the header associates no structure with %s)\n",
                command_name(command));
     }
-    if (g_stop_after_first) {
-        printf("[cb] returning FALSE: the caller asks the DLL to stop\n");
+    if (g_stop_after != 0 && g_messages >= g_stop_after) {
+        printf("[cb] returning FALSE on message %d: the caller asks the DLL to stop\n", g_messages);
         return 0;
     }
     return 1;
@@ -284,14 +304,14 @@ int main(int argc, char **argv)
 
     if (argc < 2) {
         fprintf(stderr,
-                "usage: %s <classify|format|formatex|chkdsk|chkdskex|pformat|pchkdsk> <args> [-x]\n",
+                "usage: %s <classify|format|formatex|chkdsk|chkdskex|pformat|pchkdsk> <args> [-x[N]]\n",
                 argv[0]);
         return 64;
     }
-    /* `-x` anywhere: the callback returns FALSE on its first message. */
+    /* `-x` / `-xN` anywhere: the callback returns FALSE on message 1, or on message N. */
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-x") == 0) {
-            g_stop_after_first = 1;
+        if (is_stop_flag(argv[i])) {
+            g_stop_after = (argv[i][2] == '\0') ? 1 : atoi(argv[i] + 2);
         }
     }
     mode = argv[argi++];
@@ -323,10 +343,10 @@ int main(int argc, char **argv)
             }
             cluster = (ULONG)strtoul(argv[argi++], NULL, 0);
         }
-        if (argi < argc && strcmp(argv[argi], "-x") != 0) {
+        if (argi < argc && !is_stop_flag(argv[argi])) {
             fsname = argv[argi++];
         }
-        if (argi < argc && strcmp(argv[argi], "-x") != 0) {
+        if (argi < argc && !is_stop_flag(argv[argi])) {
             label = argv[argi++];
         }
         dll = load();
@@ -376,7 +396,7 @@ int main(int argc, char **argv)
         int rc;
 
         if (argc < 3) {
-            fprintf(stderr, "usage: %s %s <img> [fsname] [-f] [-v] [-d] [-s]\n", argv[0], mode);
+            fprintf(stderr, "usage: %s %s <img> [fsname] [-f] [-v] [-d] [-s] [-x[N]]\n", argv[0], mode);
             return 64;
         }
         image = argv[argi++];
@@ -389,7 +409,7 @@ int main(int argc, char **argv)
                 only_dirty = 1;
             } else if (strcmp(argv[argi], "-s") == 0) {
                 scan = 1;
-            } else if (strcmp(argv[argi], "-x") != 0) {
+            } else if (!is_stop_flag(argv[argi])) {
                 fsname = argv[argi];
             }
         }
@@ -438,7 +458,7 @@ int main(int argc, char **argv)
             return 64;
         }
         image = argv[argi++];
-        if (argi < argc && strcmp(argv[argi], "-x") != 0) {
+        if (argi < argc && !is_stop_flag(argv[argi])) {
             /* A numeric argument is the cluster size; anything else is taken as the label. */
             char *end = NULL;
             unsigned long value = strtoul(argv[argi], &end, 0);
@@ -447,7 +467,7 @@ int main(int argc, char **argv)
                 argi++;
             }
         }
-        if (argi < argc && strcmp(argv[argi], "-x") != 0) {
+        if (argi < argc && !is_stop_flag(argv[argi])) {
             label = argv[argi++];
         }
         dll = load();

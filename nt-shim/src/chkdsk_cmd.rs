@@ -204,6 +204,14 @@ pub fn run_check(
         }
     }
 
+    // 7. A stop that arrived late is still a stop.  The checks above test `cb.stopped()` at the points
+    //    where the request can still be abandoned, but the audit's report is *buffered* and forwarded
+    //    after `f2fs_cli::check` returns (a callback that stops during those lines is answering a
+    //    message the audit had already produced).  The audit cannot be un-run — it writes nothing, so
+    //    that costs nothing — but the call must not answer "success" to a caller that said stop.
+    if cb.stopped() {
+        return CheckOutcome { status: 2, success: false };
+    }
     cb.progress(100);
     CheckOutcome { status, success: true }
 }

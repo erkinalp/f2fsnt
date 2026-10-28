@@ -1,0 +1,661 @@
+# uf2fs.dll, provider ABI on the plain names — transcript under Wine 9.0
+#
+# DLL:  97d8b791974c0ac1416e2268512e3b556cc9539863ee7e0ee55f523190ecc62e
+#       1765234 bytes; export table:
+#      	[   0] +base[   1]  0000 Chkdsk
+#      	[   1] +base[   2]  0001 Format
+#      	[   2] +base[   3]  0002 f2fs_uf2fs_check
+#      	[   3] +base[   4]  0003 f2fs_uf2fs_fmifs_chkdsk
+#      	[   4] +base[   5]  0004 f2fs_uf2fs_fmifs_chkdskex
+#      	[   5] +base[   6]  0005 f2fs_uf2fs_fmifs_format
+#      	[   6] +base[   7]  0006 f2fs_uf2fs_fmifs_formatex
+#      
+#      
+#      PE File Base Relocations (interpreted .reloc section contents)
+# wine: wine-9.0
+# date: 2026-10-28T06:50:07Z
+#
+/var/tmp/fmifs-work/img/dirty.img: committed a checkpoint without CP_UMOUNT_FLAG (a dirty volume)
+
+# Fixtures: 64 MiB zero files (dd); clean/corrupt/symlink/ckptbody from mkfs.f2fs+sload.f2fs and
+# the CLI's own 'corrupt --class=...'; garbage = /dev/urandom; dirty = mkfixture (the project's
+# writer, CP_UMOUNT_FLAG cleared).
+
+### classify            (GetProcAddress on all five names, as init.c:104-113 does)
+loaded uf2fs.dll at 7b9d0000
+GetProcAddress("Chkdsk") -> 7b9d1470
+GetProcAddress("ChkdskEx") -> 00000000   NOT FOUND
+GetProcAddress("Extend") -> 00000000   NOT FOUND
+GetProcAddress("Format") -> 7b9d1590
+GetProcAddress("FormatEx") -> 00000000   NOT FOUND
+classification: ProcCount=2 (init.c:104-113); a provider is anything above 0
+--- exit 0
+
+loaded uf2fs.dll at 7b9d0000
+calling Format("Z:\var\tmp\fmifs-work\img\fmt.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=0)
+GetProcAddress("f2fs_uf2fs_fmifs_format") -> 7b9d36b0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: QuickFormat is set, but the F2FS formatter has one behaviour: it writes the superblock, both checkpoint packs and the root inode, and zeroes the rest of the device. Nothing is skipped"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: FMIFS media flag 12 (FMIFS_HARDDISK); an F2FS layout does not depend on the media type, so it is recorded and not acted on"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume label "fmifs-host""
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: 16384 blocks of 4096 bytes, formatting through f2fs_cli::format::run"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: formatted 16384 blocks, 16777216 usable"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume name    : fmifs-host"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: uuid           : c56178a7-d96a-8c4f-aba8-b94c034b1836"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: features       : 0x00000000 (none)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: state          : cleanly unmounted, compacted summaries, trimmed"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: blocks written : 16408"
+[cb] cmd=PROGRESS(0) sub=90 actioninfo=00000000
+[cb]   PROGRESS percentage=90 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: done — the volume reads back as F2FS"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe0c
+[cb]   DONE status=0 success=1
+Format returned (it is VOID; the result must come through DONE)
+summary: format messages=16 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### format fmt2.img NTFS   (the request names a file system this provider does not format)
+loaded uf2fs.dll at 7b9d0000
+calling Format("Z:\var\tmp\fmifs-work\img\fmt2.img", FMIFS_HARDDISK, "NTFS", "fmifs-host", quick=1, cluster=0)
+GetProcAddress("f2fs_uf2fs_fmifs_format") -> 7b9d36b0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: this provider formats F2FS; the request names "NTFS". Refusing, nothing written"
+[cb] cmd=FSNOTSUPPORTED(7) sub=0 actioninfo=00000000
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe0c
+[cb]   DONE status=1 success=0
+Format returned (it is VOID; the result must come through DONE)
+summary: format messages=3 done_status=1 done_success=0
+exit 3 (DONE success=0 status=1)
+--- exit 3
+
+### formatex fmt-b.img 4096   (the one granularity F2FS has)
+loaded uf2fs.dll at 7b9d0000
+calling FormatEx("Z:\var\tmp\fmifs-work\img\fmt-b.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=4096)
+GetProcAddress("f2fs_uf2fs_fmifs_formatex") -> 7b9d36e0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 4096 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: QuickFormat is set, but the F2FS formatter has one behaviour: it writes the superblock, both checkpoint packs and the root inode, and zeroes the rest of the device. Nothing is skipped"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: FMIFS media flag 12 (FMIFS_HARDDISK); an F2FS layout does not depend on the media type, so it is recorded and not acted on"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume label "fmifs-host""
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: 16384 blocks of 4096 bytes, formatting through f2fs_cli::format::run"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: formatted 16384 blocks, 16777216 usable"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume name    : fmifs-host"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: uuid           : e46e8c89-788e-404a-a5eb-2f874b9004a8"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: features       : 0x00000000 (none)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: state          : cleanly unmounted, compacted summaries, trimmed"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: blocks written : 16408"
+[cb] cmd=PROGRESS(0) sub=90 actioninfo=00000000
+[cb]   PROGRESS percentage=90 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: done — the volume reads back as F2FS"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+FormatEx returned (it is VOID; the result must come through DONE)
+summary: formatex messages=16 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### formatex fmt-e.img 512   (below one F2FS block)
+loaded uf2fs.dll at 7b9d0000
+calling FormatEx("Z:\var\tmp\fmifs-work\img\fmt-e.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=512)
+GetProcAddress("f2fs_uf2fs_fmifs_formatex") -> 7b9d36e0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 512 is smaller than an F2FS block (4096); refusing, nothing written"
+[cb] cmd=CLUSTERSIZETOOSMALL(16) sub=4096 actioninfo=00000000
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe30
+[cb]   DONE status=1 success=0
+FormatEx returned (it is VOID; the result must come through DONE)
+summary: formatex messages=3 done_status=1 done_success=0
+exit 3 (DONE success=0 status=1)
+--- exit 3
+
+### formatex fmt-e2.img 8192   (a granularity F2FS does not have)
+loaded uf2fs.dll at 7b9d0000
+calling FormatEx("Z:\var\tmp\fmifs-work\img\fmt-e2.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=8192)
+GetProcAddress("f2fs_uf2fs_fmifs_formatex") -> 7b9d36e0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc9c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: F2FS has no allocation granularity of 8192 bytes — the format's block is 4096 and mkfs.f2fs has no option that changes it. Refusing, nothing written"
+[cb] cmd=FSNOTSUPPORTED(7) sub=0 actioninfo=00000000
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe30
+[cb]   DONE status=1 success=0
+FormatEx returned (it is VOID; the result must come through DONE)
+summary: formatex messages=3 done_status=1 done_success=0
+exit 3 (DONE success=0 status=1)
+--- exit 3
+
+### pformat fmt-d.img   (provider ABI: PUNICODE_STRING, no DONE from the DLL)
+loaded uf2fs.dll at 7b9d0000
+calling provider Format(PUNICODE_STRING "Z:\var\tmp\fmifs-work\img\fmt-d.img", cb, quick=1, backward=0, MediaType=FixedMedia(12), PUNICODE_STRING "provider-format", cluster=0)
+GetProcAddress("Format") -> 7b9d1590
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: QuickFormat is set, but the F2FS formatter has one behaviour: it writes the superblock, both checkpoint packs and the root inode, and zeroes the rest of the device. Nothing is skipped"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: NT MEDIA_TYPE 12 (winioctl.h:339-366); this provider does not act on it; an F2FS layout does not depend on the media type, so it is recorded and not acted on"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume label "provider-format""
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: 16384 blocks of 4096 bytes, formatting through f2fs_cli::format::run"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: formatted 16384 blocks, 16777216 usable"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume name    : provider-format"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: uuid           : ebf733de-1535-8d4d-bc90-e63d0819dbd9"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: features       : 0x00000000 (none)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: state          : cleanly unmounted, compacted summaries, trimmed"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: blocks written : 16408"
+[cb] cmd=PROGRESS(0) sub=90 actioninfo=00000000
+[cb]   PROGRESS percentage=90 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc94
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: done — the volume reads back as F2FS"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+provider Format returned 1 (success)
+summary: pformat messages=15 done=none (expected: the provider shape lets fmifs emit DONE)
+--- exit 0
+
+### format tiny4k.img   (a single 4 KiB block)
+loaded uf2fs.dll at 7b9d0000
+calling Format("Z:\var\tmp\fmifs-work\img\tiny4k.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=0)
+GetProcAddress("f2fs_uf2fs_fmifs_format") -> 7b9d36b0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: QuickFormat is set, but the F2FS formatter has one behaviour: it writes the superblock, both checkpoint packs and the root inode, and zeroes the rest of the device. Nothing is skipped"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: FMIFS media flag 12 (FMIFS_HARDDISK); an F2FS layout does not depend on the media type, so it is recorded and not acted on"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume label "fmifs-host""
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: 1 blocks of 4096 bytes, formatting through f2fs_cli::format::run"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: refusing to format: device is too small for this segments-per-section: the zone-aligned start alone needs segs_per_sec segments"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: refused; nothing was written"
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe0c
+[cb]   DONE status=1 success=0
+Format returned (it is VOID; the result must come through DONE)
+summary: format messages=9 done_status=1 done_success=0
+exit 3 (DONE success=0 status=1)
+--- exit 3
+
+### format small4m.img   (4 MiB, too small for an F2FS volume)
+loaded uf2fs.dll at 7b9d0000
+calling Format("Z:\var\tmp\fmifs-work\img\small4m.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=0)
+GetProcAddress("f2fs_uf2fs_fmifs_format") -> 7b9d36b0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: QuickFormat is set, but the F2FS formatter has one behaviour: it writes the superblock, both checkpoint packs and the root inode, and zeroes the rest of the device. Nothing is skipped"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: FMIFS media flag 12 (FMIFS_HARDDISK); an F2FS layout does not depend on the media type, so it is recorded and not acted on"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume label "fmifs-host""
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: 1024 blocks of 4096 bytes, formatting through f2fs_cli::format::run"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: refusing to format: device is too small for an F2FS volume: the checkpoint and SIT areas alone need more segments than the device has"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: refused; nothing was written"
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe0c
+[cb]   DONE status=1 success=0
+Format returned (it is VOID; the result must come through DONE)
+summary: format messages=9 done_status=1 done_success=0
+exit 3 (DONE success=0 status=1)
+--- exit 3
+
+### format missing.img   (a path that does not exist)
+loaded uf2fs.dll at 7b9d0000
+calling Format("Z:\var\tmp\fmifs-work\img\missing.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=0)
+GetProcAddress("f2fs_uf2fs_fmifs_format") -> 7b9d36b0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: QuickFormat is set, but the F2FS formatter has one behaviour: it writes the superblock, both checkpoint packs and the root inode, and zeroes the rest of the device. Nothing is skipped"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: FMIFS media flag 12 (FMIFS_HARDDISK); an F2FS layout does not depend on the media type, so it is recorded and not acted on"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: volume label "fmifs-host""
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cannot open Z:\var\tmp\fmifs-work\img\missing.img: block device I/O failed (OutOfRange, code 2). Nothing written"
+[cb] cmd=DONE(11) sub=2 actioninfo=0064fe0c
+[cb]   DONE status=2 success=0
+Format returned (it is VOID; the result must come through DONE)
+summary: format messages=7 done_status=2 done_success=0
+exit 3 (DONE success=0 status=2)
+--- exit 3
+
+### format fmt-c.img -x   (the callback answers FALSE on the first message)
+loaded uf2fs.dll at 7b9d0000
+calling Format("Z:\var\tmp\fmifs-work\img\fmt-c.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=0)
+GetProcAddress("f2fs_uf2fs_fmifs_format") -> 7b9d36b0
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
+[cb] returning FALSE on message 1: the caller asks the DLL to stop
+Format returned (it is VOID; the result must come through DONE)
+summary: format messages=1 done=none (the DLL sent no DONE at all)
+--- exit 72
+
+### chkdsk clean.img
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\clean.img", "F2FS", correct=0, verbose=0, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 0 problem(s) found; 2 checker line(s) withheld, Verbose would print them"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=5 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### chkdsk clean.img -v
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\clean.img", "F2FS", correct=0, verbose=1, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: checked 4 inodes, 12346 bytes, 7 live blocks in 24 segments"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: no problems found"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=6 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### chkdsk corrupt.img      (corrupt --class=root-inode-links)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\corrupt.img", "F2FS", correct=0, verbose=0, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 2 problem(s) found; 4 checker line(s) withheld, Verbose would print them"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe30
+[cb]   DONE status=1 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=5 done_status=1 done_success=1
+exit 1 (DONE success=1 status=1)
+--- exit 1
+
+### chkdsk corrupt.img -v
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\corrupt.img", "F2FS", correct=0, verbose=1, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: problem: /: inode 3 has no links"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: problem: root: link count is 0, the tree implies 2"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: checked 4 inodes, 12346 bytes, 7 live blocks in 24 segments"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 2 problem(s) found"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe30
+[cb]   DONE status=1 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=8 done_status=1 done_success=1
+exit 1 (DONE success=1 status=1)
+--- exit 1
+
+### chkdsk corrupt.img -v -x3   (the callback answers FALSE on the THIRD message: a late stop)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\corrupt.img", "F2FS", correct=0, verbose=1, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: problem: /: inode 3 has no links"
+[cb] returning FALSE on message 3: the caller asks the DLL to stop
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=3 done=none (the DLL sent no DONE at all)
+--- exit 72
+
+### chkdsk garbage.img      (64 MiB of /dev/urandom)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\garbage.img", "F2FS", correct=0, verbose=0, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: could not check the volume: no superblock copy carries the F2FS magic"
+[cb] cmd=DONE(11) sub=2 actioninfo=0064fe30
+[cb]   DONE status=2 success=0
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=4 done_status=2 done_success=0
+exit 3 (DONE success=0 status=2)
+--- exit 3
+
+### chkdsk corrupt.img -f   (CorrectErrors: repair is asked for and refused)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\corrupt.img", "F2FS", correct=1, verbose=0, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 2 problem(s) found; 4 checker line(s) withheld, Verbose would print them"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 2 problem(s) found and CorrectErrors was requested, but this provider has no repair path — the volume is opened read-only and f2fs_cli::check never writes. Nothing was changed. Reporting failure rather than claiming a repair"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fe30
+[cb]   DONE status=1 success=0
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=6 done_status=1 done_success=0
+exit 3 (DONE success=0 status=1)
+--- exit 3
+
+### chkdsk clean.img -f
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\clean.img", "F2FS", correct=1, verbose=0, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 0 problem(s) found; 2 checker line(s) withheld, Verbose would print them"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: no problems to correct, so nothing needed repairing"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=6 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### chkdsk clean.img -d    (CheckOnlyIfDirty on a cleanly-unmounted volume)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\clean.img", "F2FS", correct=0, verbose=0, only_if_dirty=1, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: the volume is cleanly unmounted and carries no error or fsck flag, so CheckOnlyIfDirty skips the audit. Nothing was checked"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=4 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### chkdsk dirty.img -d    (CheckOnlyIfDirty on a dirty-but-consistent volume)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\dirty.img", "F2FS", correct=0, verbose=0, only_if_dirty=1, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: the volume is dirty (cleanly_unmounted=false, error_flag=false, needs_fsck=false), so the audit runs"
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 0 problem(s) found; 2 checker line(s) withheld, Verbose would print them"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=6 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### chkdsk corrupt.img -d   (CheckOnlyIfDirty on a damaged, cleanly-unmounted volume)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\corrupt.img", "F2FS", correct=0, verbose=0, only_if_dirty=1, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: the volume is cleanly unmounted and carries no error or fsck flag, so CheckOnlyIfDirty skips the audit. Nothing was checked"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=4 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### chkdsk clean.img -s    (ScanDrive: every block read once)
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\clean.img", "F2FS", correct=0, verbose=0, only_if_dirty=0, scan=1)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 0 problem(s) found; 2 checker line(s) withheld, Verbose would print them"
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: scan read 16384 of 16384 blocks (67108864 bytes) without an I/O error"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=0 actioninfo=0064fe30
+[cb]   DONE status=0 success=1
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=6 done_status=0 done_success=1
+exit 0 (DONE success=1 status=0)
+--- exit 0
+
+### chkdskex corrupt.img
+loaded uf2fs.dll at 7b9d0000
+calling ChkdskEx("Z:\var\tmp\fmifs-work\img\corrupt.img", "F2FS", correct=0, verbose=0, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdskex") -> 7b9d3660
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e31c
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 2 problem(s) found; 4 checker line(s) withheld, Verbose would print them"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+[cb] cmd=DONE(11) sub=1 actioninfo=0064fdf8
+[cb]   DONE status=1 success=1
+chkdskex returned (it is VOID; the result must come through DONE)
+summary: chkdskex messages=5 done_status=1 done_success=1
+exit 1 (DONE success=1 status=1)
+--- exit 1
+
+### chkdsk clean.img NTFS
+loaded uf2fs.dll at 7b9d0000
+calling Chkdsk("Z:\var\tmp\fmifs-work\img\clean.img", "NTFS", correct=0, verbose=0, only_if_dirty=0, scan=0)
+GetProcAddress("f2fs_uf2fs_fmifs_chkdsk") -> 7b9d3520
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: this provider checks F2FS; the request names "NTFS". Refusing"
+[cb] cmd=FSNOTSUPPORTED(7) sub=0 actioninfo=00000000
+[cb] cmd=DONE(11) sub=2 actioninfo=0064fe30
+[cb]   DONE status=2 success=0
+chkdsk returned (it is VOID; the result must come through DONE)
+summary: chkdsk messages=3 done_status=2 done_success=0
+exit 3 (DONE success=0 status=2)
+--- exit 3
+
+### pchkdsk clean.img      (provider ABI on a clean volume: BOOLEAN=1, ExitStatus=0)
+loaded uf2fs.dll at 7b9d0000
+calling provider Chkdsk(PUNICODE_STRING "Z:\var\tmp\fmifs-work\img\clean.img", cb, fix=0, verbose=0, only_if_dirty=0, scan=0, ExitStatus=&0xdeadbeef)
+GetProcAddress("Chkdsk") -> 7b9d1470
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 0 problem(s) found; 2 checker line(s) withheld, Verbose would print them"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+provider Chkdsk returned 1 (success) and wrote ExitStatus=0
+summary: pchkdsk messages=4 done=none (expected: the provider shape lets fmifs emit DONE)
+--- exit 0
+
+### pchkdsk corrupt.img    (provider ABI: BOOLEAN return + written ExitStatus)
+loaded uf2fs.dll at 7b9d0000
+calling provider Chkdsk(PUNICODE_STRING "Z:\var\tmp\fmifs-work\img\corrupt.img", cb, fix=0, verbose=0, only_if_dirty=0, scan=0, ExitStatus=&0xdeadbeef)
+GetProcAddress("Chkdsk") -> 7b9d1470
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 2 problem(s) found; 4 checker line(s) withheld, Verbose would print them"
+[cb] cmd=PROGRESS(0) sub=100 actioninfo=00000000
+[cb]   PROGRESS percentage=100 (SubAction; ActionInfo is NULL)
+provider Chkdsk returned 1 (success) and wrote ExitStatus=1
+summary: pchkdsk messages=4 done=none (expected: the provider shape lets fmifs emit DONE)
+--- exit 0
+
+### pchkdsk garbage.img
+loaded uf2fs.dll at 7b9d0000
+calling provider Chkdsk(PUNICODE_STRING "Z:\var\tmp\fmifs-work\img\garbage.img", cb, fix=0, verbose=0, only_if_dirty=0, scan=0, ExitStatus=&0xdeadbeef)
+GetProcAddress("Chkdsk") -> 7b9d1470
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: could not check the volume: no superblock copy carries the F2FS magic"
+provider Chkdsk returned 0 (failure) and wrote ExitStatus=2
+summary: pchkdsk messages=3 done=none (expected: the provider shape lets fmifs emit DONE)
+--- exit 1
+
+### pchkdsk corrupt.img -x3   (a late stop must reach the BOOLEAN return, not just the stream)
+loaded uf2fs.dll at 7b9d0000
+calling provider Chkdsk(PUNICODE_STRING "Z:\var\tmp\fmifs-work\img\corrupt.img", cb, fix=0, verbose=0, only_if_dirty=0, scan=0, ExitStatus=&0xdeadbeef)
+GetProcAddress("Chkdsk") -> 7b9d1470
+[cb] cmd=PROGRESS(0) sub=0 actioninfo=00000000
+[cb]   PROGRESS percentage=0 (SubAction; ActionInfo is NULL)
+[cb] cmd=PROGRESS(0) sub=10 actioninfo=00000000
+[cb]   PROGRESS percentage=10 (SubAction; ActionInfo is NULL)
+[cb] cmd=OUTPUT(14) sub=1 actioninfo=0064e354
+[cb]   OUTPUT.Lines=1 OUTPUT.Output="chkdsk: 2 problem(s) found; 4 checker line(s) withheld, Verbose would print them"
+[cb] returning FALSE on message 3: the caller asks the DLL to stop
+provider Chkdsk returned 0 (failure) and wrote ExitStatus=2
+summary: pchkdsk messages=3 done=none (expected: the provider shape lets fmifs emit DONE)
+--- exit 1
+
+### what the DLL wrote, read back from the Linux side
+-- fmt.img: f2fsnt check exit=0
+   checked 1 inodes, 4096 bytes, 2 live blocks in 24 segments
+   no problems found
+-- fmt-b.img: f2fsnt check exit=0
+   checked 1 inodes, 4096 bytes, 2 live blocks in 24 segments
+   no problems found
+-- fmt-d.img: f2fsnt check exit=0
+   checked 1 inodes, 4096 bytes, 2 live blocks in 24 segments
+   no problems found
+-- dirty.img: f2fsnt check exit=0
+   checked 4 inodes, 12346 bytes, 7 live blocks in 24 segments
+   no problems found
+-- fmt.img: fsck.f2fs -f (on a COPY, because fsck may write)
+   fsck.f2fs -f exit=0
+   [FSCK] fixing SIT types
+   [FSCK] other corrupted bugs                           [Ok..]
+   
+   Done: 0.044780 secs
+-- the refusal rows must have written NOTHING
+   fmt-c.img: identical to 64 MiB of zeros
+   fmt-e.img: identical to 64 MiB of zeros
+   fmt-e2.img: identical to 64 MiB of zeros
+   small4m.img: identical to 4 MiB of zeros
+
+### the pre-existing f2fs_uf2fs_check host, on the five images from the earlier session
+-- clean.img (expected status 0)
+loaded uf2fs.dll at 7b9d0000
+f2fs_uf2fs_check at 7b9d33d0, checking Z:\var\tmp\fmifs-work\img\clean.img
+verdict: status=0 (clean) problems=0
+   exit 0
+-- corrupt.img (expected status 1)
+loaded uf2fs.dll at 7b9d0000
+f2fs_uf2fs_check at 7b9d33d0, checking Z:\var\tmp\fmifs-work\img\corrupt.img
+verdict: status=1 (problems found) problems=2
+   exit 1
+-- symlink.img (expected status 1)
+loaded uf2fs.dll at 7b9d0000
+f2fs_uf2fs_check at 7b9d33d0, checking Z:\var\tmp\fmifs-work\img\symlink.img
+verdict: status=1 (problems found) problems=1
+   exit 1
+-- ckptbody.img (expected status 2)
+loaded uf2fs.dll at 7b9d0000
+f2fs_uf2fs_check at 7b9d33d0, checking Z:\var\tmp\fmifs-work\img\ckptbody.img
+verdict: status=2 (could not be checked) problems=0
+   exit 2
+-- garbage.img (expected status 2)
+loaded uf2fs.dll at 7b9d0000
+f2fs_uf2fs_check at 7b9d33d0, checking Z:\var\tmp\fmifs-work\img\garbage.img
+verdict: status=2 (could not be checked) problems=0
+   exit 2

@@ -125,8 +125,11 @@ impl CallbackCommand {
 /// The `BOOLEAN` return is treated as "continue?": `FALSE` from any message stops the operation and
 /// makes it report failure.  The header types the return but does not document its meaning; the
 /// "continue?" reading is **inferred** and is stated as such in `README.md`.  It is at least
-/// falsifiable: `host/fmifs-host.c stop` returns `FALSE` on the first message and the operation then
-/// stops with nothing written.
+/// falsifiable, twice: `fmifs-host -x` returns `FALSE` on the first message (nothing is written), and
+/// `fmifs-host -xN` returns `FALSE` on the Nth, i.e. after the work has started — and the call still
+/// answers failure rather than success (`format_cmd.rs`/`chkdsk_cmd.rs` test `stopped()` at the end for
+/// exactly that case, because a stop that arrives late cannot undo the work but must not be called a
+/// success).
 pub type PfmifsCallback =
     unsafe extern "system" fn(CallbackCommand, Ulong, *mut c_void) -> Boolean;
 

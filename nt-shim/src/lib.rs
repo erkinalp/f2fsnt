@@ -1,24 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The NT-side entry points, over the *same* code the CLI runs.
 //!
-//! `fmifs.dll` loads a filesystem provider by name and decides what it is from its exports: `FormatEx` makes
-//! it a formatter, `ChkdskEx` a checker, and `format`, `chkdsk` and Disk Management all reach the filesystem
-//! through that one DLL.  This crate exists to be those exports -- and deliberately not to contain any logic of
-//! its own.  A second implementation of the checker or the formatter would be a second thing to be wrong;
-//! there is exactly one of each, and the CLI and this shim both call them (`f2fs_cli::check`,
-//! `f2fs_cli::format::run`).
+//! `fmifs.dll` loads a filesystem provider by name, decides it is one by counting how many of five
+//! well-known names resolve (`dll/win32/fmifs/init.c:104-113`), and calls `Format`/`Chkdsk` if they are
+//! there (`init.c:51,54`).  This crate exists to be those exports -- and deliberately not to contain any
+//! logic of its own.  A second implementation of the checker or the formatter would be a second thing to
+//! be wrong; there is exactly one of each, and the CLI and this shim both call them
+//! (`f2fs_cli::check`, `f2fs_cli::format::run`).
 //!
 //! # What is here
 //!
 //! | export | shape | why |
 //! | --- | --- | --- |
+//! | `Format`, `Chkdsk` | the **measured** `PULIB_FORMAT`/`PULIB_CHKDSK` provider ABI | the plain names, because that is what `fmifs.dll` calls *on a provider* |
+//! | `f2fs_uf2fs_fmifs_format`, `…_formatex`, `…_chkdsk`, `…_chkdskex` | the **documented** `fmifs.h:109-168` signatures | fmifs's own API -- what `format.com`/`chkdsk.exe` call *on fmifs*, not what fmifs calls on us |
 //! | `f2fs_uf2fs_check` | this crate's own, prefixed | the verdict path the earlier evidence covers |
-//! | `Format`, `FormatEx`, `Chkdsk`, `ChkdskEx` | the **documented** `fmifs.h:109-168` signatures | the names `fmifs.dll` exports and classifies |
-//! | `f2fs_uf2fs_provider_format`, `f2fs_uf2fs_provider_chkdsk` | the **measured** `PULIB_*` provider ABI | how ReactOS's `fmifs.dll` really calls a provider |
 //!
 //! The two shapes are not the same signature -- `PWCHAR` against `PUNICODE_STRING` in argument 1, and a
-//! different tail -- so one name cannot honour both.  `entry.rs` and `README.md` state which is which, and
-//! what remains unverified: **no `fmifs.dll` has ever loaded this DLL.**  The only caller is `host/`.
+//! different tail (9 arguments against 11, 6 against 7) -- so one name cannot honour both.  `entry.rs`
+//! and `README.md` carry the source lines: `init.c:51,54` casts the two names to
+//! `PULIB_CHKDSK`/`PULIB_FORMAT`, and `chkdsk.c:74-84` / `format.c:120-126` are the calls that do it.
+//! `FormatEx` and `ChkdskEx` are deliberately **not** exported under their plain names: their
+//! provider-side shape is a `// FIXME:` in the header (`fmifs.h:230,242`), and a guessed ABI is the
+//! failure this crate exists to avoid.  What remains unverified: **no `fmifs.dll` has ever loaded this
+//! DLL.**  The only caller is `host/`.
 //!
 //! # What is verified
 //!
