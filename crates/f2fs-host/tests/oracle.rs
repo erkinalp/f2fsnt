@@ -993,6 +993,82 @@ fn a_sparse_file_past_the_indirect_levels_is_accepted_by_fsck_f2fs() {
 /// indirect level, and the NT side used to be unable to shrink or delete it: `truncate` refused past
 /// 3.7 MiB and `free_inode` refused whenever `i_nid[1..]` was set, which is every file over 7.58 MiB.
 /// The fix is only meaningful if it works on an image **`f2fs-tools` made**, not just on ours -- this
+/// A hard link is **one more dentry naming the same inode plus `i_links`**, which is what the Linux
+/// driver writes (`f2fs_link`: `FI_INC_LINK` + `f2fs_add_link`, `recon/k_namei.c:418-462`).  The test does
+/// not invent that shape: it takes an image **made by `sload.f2fs` from a tree with a real hard link**,
+/// removes one of the names with our writer, adds it back with our writer, and requires the three facts
+/// the reference established -- same inode, link count 2, `fsck.f2fs` accepting the volume -- to hold
+/// again.  A round trip that starts from the reference's own output is the only one that can fail for the
+/// right reason.
+#[test]
+fn a_hard_link_reproduces_the_shape_sload_writes() {
+    let root = oracle_dir();
+    let img_dir = root.join("img");
+    std::fs::create_dir_all(&img_dir).expect("img dir");
+    let tree = img_dir.join("linux-link-tree");
+    // The oracle directory survives between runs, and `hard_link` refuses an existing name -- so the
+    // fixture is rebuilt rather than assumed absent.
+    let _ = std::fs::remove_dir_all(&tree);
+    std::fs::create_dir_all(&tree).expect("tree dir");
+    std::fs::write(tree.join("a.txt"), b"hard-linked\n").expect("write the fixture");
+    std::fs::hard_link(tree.join("a.txt"), tree.join("b.txt")).expect("hard link in the fixture");
+
+    let image = img_dir.join("f2fs-linux-link.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    if Command::new("mkfs.f2fs").args(["-f"]).arg(&image).output().is_err() {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    }
+    assert!(
+        Command::new("mkfs.f2fs").args(["-f"]).arg(&image).status().expect("mkfs").success(),
+        "mkfs.f2fs failed"
+    );
+    let sload = Command::new("sload.f2fs").arg("-f").arg(&tree).arg(&image).output().expect("sload");
+    assert!(sload.status.success(), "sload.f2fs failed");
+
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    // (1) the reference's own shape.
+    let (ino, links) = {
+        let fs = F2fs::mount(&dev).expect("mount the Linux-made image");
+        let root_inode = fs.inode(fs.root_ino()).expect("root inode");
+        let a = fs.lookup(&root_inode, b"a.txt", false).expect("lookup").expect("a.txt");
+        let b = fs.lookup(&root_inode, b"b.txt", false).expect("lookup").expect("b.txt");
+        assert_eq!(a, b, "sload kept one inode for two names -- the fixture is only useful if so");
+        let inode = fs.inode(a).expect("inode");
+        assert_eq!(inode.i.i_links, 2, "and raised the link count to 2");
+        (a, inode.i.i_links)
+    };
+
+    // (2) remove one name and put it back with *our* writer.
+    let mut w = f2fs_core::Writer::open(&dev).expect("open the writer");
+    w.unlink(3, b"b.txt").expect("unlink the second name");
+    w.commit().expect("commit the unlink");
+    let mut w = f2fs_core::Writer::open(&dev).expect("reopen the writer");
+    w.link(ino, 3, b"b.txt").expect("link it again");
+    w.commit().expect("commit the link");
+
+    // (3) the same three facts, re-established.
+    {
+        let fs = F2fs::mount(&dev).expect("remount");
+        let root_inode = fs.inode(fs.root_ino()).expect("root inode");
+        let a = fs.lookup(&root_inode, b"a.txt", false).expect("lookup").expect("a.txt");
+        let b = fs.lookup(&root_inode, b"b.txt", false).expect("lookup").expect("b.txt");
+        assert_eq!((a, b), (ino, ino), "both names name the inode sload created");
+        assert_eq!(fs.inode(ino).expect("inode").i.i_links, links, "the link count is back to 2");
+    }
+    let fsck = Command::new("fsck.f2fs").arg("-f").arg(&image).output().expect("fsck.f2fs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+    assert!(fsck.status.success(), "fsck.f2fs rejected the volume:\n{text}");
+    assert!(!text.contains("wrong ext"), "fsck.f2fs found a structural complaint:\n{text}");
+}
+
 /// builds one with `mkfs.f2fs` + `sload.f2fs`, then shrinks and deletes through our writer and asks
 /// `fsck.f2fs` whether the result is still a valid F2FS volume.
 #[test]

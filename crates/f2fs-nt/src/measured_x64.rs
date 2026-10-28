@@ -177,6 +177,18 @@ pub const READ_OFFSET: usize = 24;
 /// structure and therefore zero.
 pub const RENAME_REPLACE: usize = 0;
 
+/// Measured: `link_replace`: `FILE_LINK_INFORMATION.ReplaceIfExists`, first field hence zero.
+pub const LINK_REPLACE: usize = 0;
+
+/// Measured: `link_root`.
+pub const LINK_ROOT: usize = 8;
+
+/// Measured: `link_length`.
+pub const LINK_LENGTH: usize = 16;
+
+/// Measured: `link_name`.
+pub const LINK_NAME: usize = 20;
+
 /// Measured: `rename_root`.
 pub const RENAME_ROOT: usize = 8;
 

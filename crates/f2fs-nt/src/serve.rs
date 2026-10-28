@@ -466,7 +466,10 @@ mod tests {
             serial: 0x1234_5678,
             label: "f2fsnt".encode_utf16().collect(),
             file_system_name: "F2FS".encode_utf16().collect(),
-            attributes: 0x0080_0003,
+            // FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_SUPPORTS_HARD_LINKS |
+            // FILE_SUPPORTS_EXTENDED_ATTRIBUTES.  Hard links are claimed because they are served
+            // (`FileLinkInformation`) and because the core writes the shape the Linux driver expects.
+            attributes: 0x00c0_0003,
             component_name_limit: 255,
             total_units: 65536,
             available_units: 40000,
@@ -529,7 +532,7 @@ mod tests {
         let mut attributes = vec![0u8; 12 + 8];
         let served = serve_volume(Query::FsAttribute, &facts, &mut attributes);
         assert_eq!(served.information, 20);
-        assert_eq!(&attributes[..4], &0x0080_0003u32.to_le_bytes(), "FileSystemAttributes");
+        assert_eq!(&attributes[..4], &0x00c0_0003u32.to_le_bytes(), "FileSystemAttributes");
         assert_eq!(&attributes[8..12], &8u32.to_le_bytes(), "FileSystemNameLength in bytes");
         assert_eq!(&attributes[12..14], &(b'F' as u16).to_le_bytes(), "F2FS at 12");
 

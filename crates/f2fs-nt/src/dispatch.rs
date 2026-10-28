@@ -554,6 +554,55 @@ unsafe extern "system" fn flush_buffers(device: Pvoid, irp_ptr: Pvoid) -> NTSTAT
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a set-information request.
+/// Reads the structure `FileRenameInformation` and `FileLinkInformation` share.
+///
+/// The four offsets are passed in rather than assumed, because each class has its own measured set and they
+/// happen to coincide: `(ReplaceIfExists, RootDirectory, FileNameLength, FileName)`.  Returns the name as
+/// UTF-16 units and the replace flag; the caller translates the path, so this cannot disagree with how a
+/// create turns a name into one.
+///
+/// A non-null `RootDirectory` is refused by name -- resolving it needs `ObReferenceObjectByHandle`, which
+/// this driver does not import, and guessing which directory it names is not something a filesystem should
+/// do.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a set-information request.
+unsafe fn name_and_replace(
+    irp: &irp::Irp,
+    length: usize,
+    offsets: (usize, usize, usize, usize),
+) -> core::result::Result<(alloc::vec::Vec<u16>, bool), i32> {
+    let (replace_at, root_at, length_at, name_at) = offsets;
+    if length < name_at + 2 {
+        return Err(ffi::STATUS_INVALID_PARAMETER);
+    }
+    // SAFETY: the caller guarantees a live IRP.
+    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+        return Err(ffi::STATUS_INVALID_PARAMETER);
+    };
+    let root = usize::from_le_bytes(
+        buffer[root_at..root_at + core::mem::size_of::<usize>()]
+            .try_into()
+            .expect("a pointer-sized slice"),
+    );
+    if root != 0 {
+        return Err(ffi::STATUS_NOT_SUPPORTED);
+    }
+    let name_bytes = u32::from_le_bytes([
+        buffer[length_at],
+        buffer[length_at + 1],
+        buffer[length_at + 2],
+        buffer[length_at + 3],
+    ]) as usize;
+    if name_bytes == 0 || name_bytes % 2 != 0 || name_at + name_bytes > buffer.len() {
+        return Err(ffi::STATUS_INVALID_PARAMETER);
+    }
+    let units: alloc::vec::Vec<u16> = (0..name_bytes / 2)
+        .map(|k| u16::from_le_bytes([buffer[name_at + 2 * k], buffer[name_at + 2 * k + 1]]))
+        .collect();
+    Ok((units, buffer[replace_at] != 0))
+}
+
 unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the caller is the I/O manager.
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
@@ -607,41 +656,21 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
         // `RootDirectory` is a handle to the directory the new name is relative to.  Resolving a handle
         // needs `ObReferenceObjectByHandle`, which this driver does not import, so a **non-null** one is
         // refused by name rather than guessed at; every caller measured so far passes a full path.
+        // **Rename and link share one structure.**  `FILE_RENAME_INFORMATION` and `FILE_LINK_INFORMATION` are
+        // `{ BOOLEAN ReplaceIfExists; HANDLE RootDirectory; ULONG FileNameLength; WCHAR FileName[1]; }`, and
+        // the offsets were measured for both rather than assumed to match: `0/4/8/12` on i386 and
+        // `0/8/16/20` on x86-64, sizes 16 and 24.  So one reader serves both classes and neither can drift.
         classes::FILE_RENAME_INFORMATION => {
-            let name_at = crate::measured::RENAME_NAME;
-            if length < name_at + 2 {
-                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
-            }
-            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
-                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
-            };
-            let handle_at = crate::measured::RENAME_ROOT;
-            let root = usize::from_le_bytes(
-                buffer[handle_at..handle_at + core::mem::size_of::<usize>()]
-                    .try_into()
-                    .expect("a pointer-sized slice"),
+            let offsets = (
+                crate::measured::RENAME_REPLACE,
+                crate::measured::RENAME_ROOT,
+                crate::measured::RENAME_LENGTH,
+                crate::measured::RENAME_NAME,
             );
-            if root != 0 {
-                return unsafe { fail(irp, ffi::STATUS_NOT_SUPPORTED) };
-            }
-            let length_at = crate::measured::RENAME_LENGTH;
-            let name_bytes = u32::from_le_bytes([
-                buffer[length_at],
-                buffer[length_at + 1],
-                buffer[length_at + 2],
-                buffer[length_at + 3],
-            ]) as usize;
-            if name_bytes == 0 || name_bytes % 2 != 0 || name_at + name_bytes > buffer.len() {
-                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
-            }
-            let units: alloc::vec::Vec<u16> = (0..name_bytes / 2)
-                .map(|k| {
-                    u16::from_le_bytes([
-                        buffer[name_at + 2 * k],
-                        buffer[name_at + 2 * k + 1],
-                    ])
-                })
-                .collect();
+            let (units, replace) = match unsafe { name_and_replace(irp, length, offsets) } {
+                Ok(pair) => pair,
+                Err(status) => return unsafe { fail(irp, status) },
+            };
             let path = match crate::path::to_f2fs_path(&units) {
                 Ok(path) => path,
                 Err(status) => return unsafe { fail(irp, status) },
@@ -649,8 +678,28 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             let Ok(text) = core::str::from_utf8(&path) else {
                 return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
             };
-            let replace = buffer[crate::measured::RENAME_REPLACE] != 0;
             crate::perform::rename(volume, context.parent_ino, &context.name, text, replace)
+        }
+        // **Hard link.**  The same structure, and the same refusal for a non-null `RootDirectory`.
+        classes::FILE_LINK_INFORMATION => {
+            let offsets = (
+                crate::measured::LINK_REPLACE,
+                crate::measured::LINK_ROOT,
+                crate::measured::LINK_LENGTH,
+                crate::measured::LINK_NAME,
+            );
+            let (units, _replace) = match unsafe { name_and_replace(irp, length, offsets) } {
+                Ok(pair) => pair,
+                Err(status) => return unsafe { fail(irp, status) },
+            };
+            let path = match crate::path::to_f2fs_path(&units) {
+                Ok(path) => path,
+                Err(status) => return unsafe { fail(irp, status) },
+            };
+            let Ok(text) = core::str::from_utf8(&path) else {
+                return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+            };
+            crate::perform::link(volume, context.ino, text)
         }
         classes::FILE_DISPOSITION_INFORMATION => {
             if length < 1 {

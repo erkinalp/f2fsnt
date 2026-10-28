@@ -791,6 +791,6 @@ mod tests {
         );
         // And the flags it does advertise are still the ones the volume has: case-sensitive search,
         // case-preserving names, and open-by-file-id.
-        assert_eq!(facts.attributes, 0x0080_0003, "the volume's attribute word");
+        assert_eq!(facts.attributes, 0x00c0_0003, "the volume's attribute word");
     }
 }

@@ -44,6 +44,10 @@ pub const FILE_ACCESS_INFORMATION: u32 = 8;
 pub const FILE_NAME_INFORMATION: u32 = 9;
 /// `FileRenameInformation` -- measured `0x0a` from the DDK, and the class a rename sends.
 pub const FILE_RENAME_INFORMATION: u32 = 10;
+/// `FileLinkInformation` -- measured `0x0b`, and the class a hard link sends.  Its structure is
+/// `FILE_LINK_INFORMATION`, which has the same shape as `FILE_RENAME_INFORMATION` (measured on both
+/// architectures rather than assumed: `0/4/8/12` on i386 and `0/8/16/20` on x86-64, sizes 16 and 24).
+pub const FILE_LINK_INFORMATION: u32 = 11;
 /// `FileDispositionInformation`.
 pub const FILE_DISPOSITION_INFORMATION: u32 = 13;
 /// `FileDispositionInformationEx` -- the class a modern caller sends.

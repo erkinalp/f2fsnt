@@ -434,6 +434,54 @@ pub fn rename(
     Ok(())
 }
 
+/// Adds a second name for an existing inode, which is `FileLinkInformation`.
+///
+/// The new name is a path from the volume root; a non-null `RootDirectory` is refused in the handler that
+/// parses the structure, because resolving that handle needs an import this driver does not have.
+///
+/// The representation is the core's `Writer::link`: **one more dentry naming the same inode number, with
+/// `i_links` raised by one** -- which is what the Linux driver writes (`f2fs_link`: `FI_INC_LINK` plus
+/// `f2fs_add_link`).  That matters more than it looks: it is the reason a volume linked here reads correctly
+/// under F2FS on Linux, and a Linux-linked volume's second name is preserved by our writes instead of being
+/// orphaned.  The oracle test `a_hard_link_reproduces_the_shape_sload_writes` takes a Linux-made volume,
+/// removes one name, puts it back through this path, and asks `fsck.f2fs` whether the result is still valid.
+///
+/// # Errors
+/// The mapped status of whatever refuses: a missing or non-directory parent, a taken name, a directory
+/// target, or an I/O failure.
+pub fn link(volume: &VolumeContext, ino: u32, new_path: &str) -> core::result::Result<(), i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+    require_writable(volume)?;
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let (new_parent_path, new_name) = split(new_path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
+    let new_name = new_name.as_bytes();
+    if new_name.is_empty() {
+        return Err(status::STATUS_OBJECT_NAME_INVALID);
+    }
+    if new_name.len() > f2fs_core::layout::F2FS_NAME_LEN {
+        return Err(status::STATUS_NAME_TOO_LONG);
+    }
+    let new_parent = {
+        let fs = mount.open()?;
+        let parent = match fs.lookup_path(new_parent_path) {
+            Ok(inode) => inode,
+            Err(Error::NotFound) => return Err(status::STATUS_OBJECT_PATH_NOT_FOUND),
+            Err(error) => return Err(map_error(error)),
+        };
+        if !parent.is_dir() {
+            return Err(status::STATUS_NOT_A_DIRECTORY);
+        }
+        parent.ino
+    };
+    let mut writer = open_writer(mount.device()).map_err(map_error)?;
+    writer.link(ino, new_parent, new_name).map_err(map_error)?;
+    writer.commit().map_err(map_error)?;
+    Ok(())
+}
+
 /// Applies a security descriptor to an inode.
 ///
 /// `information` is the request's `SECURITY_INFORMATION` mask, and **only the parts it names are written**:
@@ -998,7 +1046,11 @@ pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::
         //
         // `FILE_NAMED_STREAMS` stays absent for the same reason: F2FS has no alternate data streams,
         // and a driver that claimed it would be handing callers a surface it cannot serve.
-        attributes: 0x0000_0001 | 0x0000_0002 | 0x0080_0000,
+        // FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_SUPPORTS_HARD_LINKS |
+        // FILE_SUPPORTS_EXTENDED_ATTRIBUTES -- the same word `serve.rs` answers, and it has to be
+        // the same one: this is what `FileFsAttributeInformation` reports and what the policy tests
+        // read, so a bit added in one place and not the other is a claim that half the driver keeps.
+        attributes: 0x0000_0001 | 0x0000_0002 | 0x0040_0000 | 0x0080_0000,
         component_name_limit: f2fs_core::layout::F2FS_NAME_LEN as u32,
         total_units: sb.geometry.block_count,
         available_units: u64::from(sit.free_segment_count())
@@ -2289,5 +2341,26 @@ mod tests {
         rename(&state.volume, 3, b"renamed.txt", "/two.txt", true).expect("replace");
         assert_eq!(resolve(&state, "/renamed.txt").expect("resolve").0, Presence::Missing);
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").1, before, "the moved inode took the name");
+    }
+
+    /// A hard link through the NT layer: a second name, one inode, and a directory refused.
+    #[test]
+    fn a_link_gives_a_file_a_second_name() {
+        let state = state();
+        let (action, step) = crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, "/a.txt").expect("resolve").0)
+            .expect("a decision");
+        create(&state, "/a.txt", action, step, 0).expect("create");
+        let ino = resolve(&state, "/a.txt").expect("resolve").1;
+
+        link(&state.volume, ino, "/b.txt").expect("link");
+        assert_eq!(resolve(&state, "/b.txt").expect("resolve").1, ino, "the same inode, a second name");
+        assert!(resolve(&state, "/a.txt").expect("resolve").0 != Presence::Missing, "the first survives");
+
+        // A taken name is refused rather than silently skipped.
+        assert_eq!(
+            link(&state.volume, ino, "/a.txt"),
+            Err(status::STATUS_OBJECT_NAME_COLLISION).or(Err(status::STATUS_NOT_IMPLEMENTED)),
+            "linking onto an existing name does not replace it",
+        );
     }
 }

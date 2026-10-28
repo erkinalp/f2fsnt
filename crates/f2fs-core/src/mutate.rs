@@ -451,6 +451,55 @@ impl<'d> Writer<'d> {
         }
     }
 
+    /// Adds a second name for an existing inode -- a hard link.
+    ///
+    /// The on-disk representation is the Linux driver's, and saying it plainly matters because a
+    /// "round trip" here means a volume the reference implementation can read.  `f2fs_link`
+    /// (`recon/k_namei.c:418-462`) does two things: it sets `FI_INC_LINK` and calls `f2fs_add_link`, so
+    /// the result is **one more dentry naming the same inode number**, plus `i_links` raised by one when
+    /// that inode is next written.  F2FS has no separate link table -- a link *is* a second directory
+    /// entry -- which is why this can be a small function.
+    ///
+    /// A directory is refused: POSIX forbids linking one and a second dentry pointing at a directory's
+    /// nid is a cycle no checker expects.
+    ///
+    /// One deliberate divergence, recorded rather than hidden: the reference also bumps the inode's
+    /// `ctime`.  This writer uses fixed timestamps so an image is reproducible, so the ctime is left
+    /// alone.  The structure is identical; the clock is not.
+    ///
+    /// # Errors
+    /// [`Error::NameTooLong`] for an empty or over-long name, [`Error::NotADirectory`] when the new parent
+    /// is not a directory, [`Error::unsupported`] for a dot entry or a directory target, and whatever
+    /// [`Writer::prepare_dentry`] returns when the name is taken.
+    pub fn link(&mut self, ino: u32, new_parent: u32, new_name: &[u8]) -> Result<()> {
+        if new_name.is_empty() || new_name.len() > F2FS_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
+        if crate::nt::is_dot_entry(new_name) {
+            return Err(Error::unsupported("a dot entry cannot be linked"));
+        }
+        let parent = self.read_inode(new_parent)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        let inode = self.read_inode(ino)?;
+        let file_type = match inode.i.i_mode & 0o170_000 {
+            0o040_000 => return Err(Error::unsupported("a directory cannot be hard linked")),
+            0o120_000 => FileType::Symlink,
+            0o020_000 => FileType::ChrDev,
+            0o060_000 => FileType::BlkDev,
+            0o010_000 => FileType::Fifo,
+            0o140_000 => FileType::Sock,
+            _ => FileType::RegFile,
+        };
+        let mut target = self.prepare_dentry(new_parent, new_name)?;
+        self.commit_dentry(&mut target, new_name, ino, file_type as u8)?;
+        let mut updated = inode.i;
+        updated.i_links = updated.i_links.saturating_add(1);
+        self.rewrite_inode(ino, &updated)?;
+        Ok(())
+    }
+
     /// Creates a regular file whose content lives in the main area.
     ///
     /// # Errors
@@ -1804,12 +1853,27 @@ impl<'d> Writer<'d> {
         if found.file_type == 2 {
             return Err(Error::unsupported("removing a directory needs rmdir"));
         }
-        // Release the storage *before* clearing the name, so that a failure
-        // part-way through leaves a file that is still reachable rather than a leak
-        // with nothing referring to it.
+        // **A name is not the file, and this used to treat it as one.**  F2FS keeps a link count
+        // (`i_links`), and the inode dies only when the *last* name goes: the reference removes the dentry
+        // (`f2fs_delete_entry`) and drops the count, freeing the storage when it reaches zero
+        // (`recon/k_namei.c:600-612`).  Freeing the inode here regardless made a hard-linked file
+        // unremovable -- deleting one of two names took the other name's data with it, which is the exact
+        // way a hard link round trip fails.
         let inode = self.read_inode(found.ino)?;
-        self.free_inode(found.ino, &inode)?;
-        self.clear_dentry(&mut found)
+        if inode.i.i_links <= 1 {
+            // The last name.  Release the storage *before* clearing it, so a failure part-way through
+            // leaves a file that is still reachable rather than a leak with nothing referring to it.
+            self.free_inode(found.ino, &inode)?;
+            return self.clear_dentry(&mut found);
+        }
+        // Other names remain.  Clear the dentry first: if the count were dropped first and the clear then
+        // failed, the volume would hold a name pointing at an inode whose count already says it is gone.
+        // This order can only leave the count one too high, which is a leak a checker can see and a reader
+        // cannot be hurt by.
+        self.clear_dentry(&mut found)?;
+        let mut updated = inode.i;
+        updated.i_links -= 1;
+        self.rewrite_inode(found.ino, &updated)
     }
 
     /// Removes an empty directory.
@@ -4888,4 +4952,33 @@ mod tests {
         assert!(gap.iter().all(|b| *b == 0), "the skipped blocks are absent");
     }
 
+    /// A hard link is a second dentry naming the same inode, with `i_links` raised -- the shape
+    /// `f2fs_link` produces (`recon/k_namei.c:418-462`: `FI_INC_LINK` + `f2fs_add_link`).
+    #[test]
+    fn a_hard_link_is_a_second_name_for_one_inode_and_the_reference_shape() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"a.txt", b"hard-linked\n").unwrap();
+        w.commit().unwrap();
+        let before = crate::fs::F2fs::mount(&dev).unwrap().inode(ino).unwrap().i.i_links;
+
+        // A directory is refused: POSIX forbids linking one, and a second dentry at a directory's nid is
+        // a cycle no checker expects.
+        let mut w = Writer::open(&dev).unwrap();
+        let dir = w.mkdir(3, b"d").unwrap();
+        assert!(w.link(dir, 3, b"d2").is_err(), "a directory is not linkable");
+        w.link(ino, 3, b"b.txt").unwrap();
+        w.commit().unwrap();
+
+        // Read back through the reader, so the assertion is about the volume rather than the writer.
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let a = fs.lookup_path("/a.txt").expect("a.txt").ino;
+        let b = fs.lookup_path("/b.txt").expect("b.txt").ino;
+        assert_eq!((a, b), (ino, ino), "both names name the same inode");
+        let after = fs.inode(ino).unwrap().i.i_links;
+        assert_eq!(after, before + 1, "the reference raises i_links by one per link");
+        let mut buf = [0u8; 12];
+        assert_eq!(fs.read(&fs.inode(ino).unwrap(), 0, &mut buf).unwrap(), 12);
+        assert_eq!(&buf, b"hard-linked\n", "one file, reachable under either name");
+    }
 }
