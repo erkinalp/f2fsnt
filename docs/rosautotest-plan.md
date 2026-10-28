@@ -52,10 +52,27 @@ Pointing it at this driver means three changes, in increasing order of honesty:
 
 That leaves two functions that are worth more than anything we would write ourselves:
 
-* **`TestAllInformation`** -- the `FILE_ALL_INFORMATION` query matrix.  This is the class-coverage surface
-  where two of the night's bugs lived (`FileAttributeTagInformation` for `DeleteFile`, class 7 for free
-  space), and it enumerates the sub-classes a driver should answer.
-* **`TestRelativeNames`** -- opens with `FILE_OBJECT.RelatedFileObject` and a name relative to it.
+* **`TestAllInformation`** (line 108) -- queries one file, `\SystemRoot\system32\ntoskrnl.exe`, for the whole
+  `FILE_ALL_INFORMATION`, and is also where the filesystem is classified: it asks
+  `FileFsAttributeInformation` and compares `FileSystemName` against `L"NTFS"` (8 bytes) then `L"FAT32"`
+  (10 bytes), falling through to `Unknown`.  This is the class-coverage surface where two of the night's bugs
+  lived (`FileAttributeTagInformation` for `DeleteFile`, class 7 for free space).
+* **`TestRelativeNames`** (line 388) -- and it is **not** a relative-name smoke test: it holds the *path
+  matrix*, 51 `C:` strings and 46 `\SystemRoot` ones across the file, with expected statuses per entry
+  (`IoFilesystem.c:422` has `C:\` + `\` -> `STATUS_OBJECT_NAME_INVALID`; `:456` has `C:` + `\` ->
+  `STATUS_OBJECT_PATH_NOT_FOUND`).  That is the name-resolution surface, and it is the one this driver is
+  weakest on.
+
+**The test volume is the system volume, and that is the real obstacle.**  It is not "an FSD test that takes a
+path": it opens `\SystemRoot` throughout, because what it encodes is *system-volume* semantics -- which differ
+from a data volume's (`\SystemRoot` resolution, the root directory's own name rules, the boot-critical files a
+checker may find).  Pointing it at an F2FS `D:` therefore means either booting ReactOS from F2FS -- which is
+what `contrib/freeldr-f2fs/` and PR #103 are for -- or parameterising the volume *and* splitting the
+expectations, which is a change to the test's meaning and not to a constant.
+
+Our driver does already report the name a classifier needs: `FileFsAttributeInformation` returns `"F2FS"`
+(`perform.rs:971`), four UTF-16 units, so the `>= 8` length test and an 8-byte compare would match.  That is
+the easy half.
 
 ### `TestRelativeNames` would find a hole on its first run
 
