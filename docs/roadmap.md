@@ -271,10 +271,22 @@ write-back a session may allocate dozens of blocks between commits, so an alloca
 room to appear there and nowhere else -- which is exactly why five host shapes pass and one guest run loses
 everything.
 
-The next experiment is therefore precise and host-side: a **recording device** that logs every
-`(block, address)` write, then compare the addresses against the block list of the published inode.  Duplicate
-addresses inside one session are the bug; distinct addresses are not, and the search moves to the pointer
-rewrite instead.
+**Aliasing: ruled out for the shape that matters.**  A test inside the module walks `data_at` for 26 files
+written in one session with a commit after each -- two files sharing a data block fails it -- and no two files
+share a block (`two_files_never_name_the_same_data_block_in_one_session`).
+
+**And a real defect found on the way, which is *not* the cause.**  `irp::buffer_of` picks a buffer from
+`SystemBuffer` when `IRP_BUFFERED_IO` is set and from `UserBuffer` otherwise, and the driver **never reads
+`MdlAddress` at all** (`grep -n 'MdlAddress|mdl' irp.rs` finds nothing).  For direct, unbuffered I/O the buffer
+the I/O manager locks is reached through the MDL, and `UserBuffer` is a *user* virtual address -- usable here
+only because the handler happens to run in the requesting thread's context at PASSIVE_LEVEL.  That is a latent
+correctness hole worth fixing, and it cannot be the write-back bug: the same probe performs the same unbuffered
+requests in both modes, and write-through passes.
+
+So the search stands where it was, with three mechanisms eliminated (never issued, metadata publication, block
+aliasing) and one difference left that no host test models: **the real device path**.  The next experiment is the
+guest one that was voided by my own cleanup -- one large file under write-back, with `write_block` counted
+against the blocks the published inode names -- run on a work root nobody else is cleaning.
 
 Two facts that make this a real refactor rather than a rename:
 

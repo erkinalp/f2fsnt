@@ -5091,4 +5091,43 @@ mod tests {
         let n = after.read(&after.inode(ino).unwrap(), 0, &mut now).unwrap();
         assert_eq!(&now[..n], b"NEW", "and the commit publishes it");
     }
+
+    /// **Aliasing check**: no two files may name the same data block inside one session.
+    ///
+    /// This is the remaining hypothesis for the guest's write-back loss -- sizes published, bytes zero -- and it
+    /// is testable without a device wrapper because `data_at` is in scope here.  Write-through cannot alias (one
+    /// write, one commit); a write-back session allocates many blocks between commits, so this is the shape where
+    /// a bookkeeping slip would first appear.
+    #[test]
+    fn two_files_never_name_the_same_data_block_in_one_session() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).expect("open");
+        let payload: alloc::vec::Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let mut files = alloc::vec::Vec::new();
+        for index in 0..26u32 {
+            let name = alloc::format!("a{index:02}.bin");
+            let ino = w.create_file(3, name.as_bytes(), &[]).expect("create");
+            w.write_at(ino, 0, &payload).expect("write");
+            // Mirror the driver: a metadata operation publishes what the last one deferred.
+            w.commit().expect("commit");
+            files.push(ino);
+        }
+        let mut seen: alloc::collections::BTreeMap<u32, u32> = alloc::collections::BTreeMap::new();
+        for ino in &files {
+            let inode = w.read_inode(*ino).expect("inode");
+            let blocks = inode.size().div_ceil(BLK_SIZE as u64);
+            for n in 0..blocks {
+                let addr = w.data_at(&inode, n).expect("data address");
+                if addr == 0 {
+                    continue;
+                }
+                if let Some(other) = seen.insert(addr, *ino) {
+                    assert!(
+                        false,
+                        "inode {ino} block {n} and inode {other} share data block {addr}"
+                    );
+                }
+            }
+        }
+    }
 }
