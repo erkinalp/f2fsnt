@@ -231,18 +231,20 @@ it is a claim.
   is not a live defect, and the target shape stands: **one codec in the core** (host-testable, already used
   by the tools), the NT layer keeping only policy (which parts a mask names, how a descriptor projects to a
   POSIX mode).  Until then, the matrix above is the guard, and it is a test rather than a paragraph.
-* **ACLs: both representations are stored, and a *partial* security set still falls back to the mode
-  projection.**  A DACL set writes `system.posix_acl_access` in F2FS's own format, and a **full** set
-  (DACL | OWNER | GROUP) also stores the caller's descriptor verbatim under
-  `trusted.f2fsnt.security_descriptor`, which `QUERY_SECURITY` then returns byte for byte.  Three gaps
-  remain, and they are why `FILE_PERSISTENT_ACLS` is still not claimed:
-  * a **partial** set (the common `DACL_SECURITY_INFORMATION` alone) stores no descriptor, because the
-    stored one carries its own owner/group and QUERY would then report an owner the inode never got.
-    Merging needs an SD **decoder** (`security::parse` reduces to mode/uid/gid and drops the ACE list);
+* **ACLs: both representations are stored, and a partial set no longer falls back.**  A DACL set writes
+  `system.posix_acl_access` in F2FS's own format; every set also stores a descriptor under
+  `trusted.f2fsnt.security_descriptor`, which `QUERY_SECURITY` returns to the caller.  Ownership lives in
+  the inode, so the stored owner and group are their RFC 2307 form and **every ACE that names the old owner
+  or group is renamed with it** -- without that, the descriptor references a trustee it does not declare,
+  and the parser is right to refuse it (`UnrepresentableAce`, measured).  ACE order, types, masks, flags and
+  other trustees are preserved; no SID is ever resolved against an account database, because a stored
+  descriptor must not depend on the machine it is read on.
+  Two gaps remain, and they are why `FILE_PERSISTENT_ACLS` is still **not** claimed:
   * the driver does not yet **read** the POSIX ACL to answer a query, so a volume whose ACL was written by
     Linux answers from mode bits rather than from the richer ACL -- the "read both" half of the design;
-  * nothing enforces a descriptor on create/read/write, which is the *other* half of what the
-    `FILE_PERSISTENT_ACLS` bit promises ("preserves **and enforces**").
+  * nothing **enforces** a descriptor on create/read/write, which is the other half of what the
+    `FILE_PERSISTENT_ACLS` bit promises ("preserves **and** enforces").  Preservation is now real; enforcement
+    is absent, and a bit that says both would be half a lie.
 * **Roll-forward recovery** is not implemented: an in-place dentry whose node id the surviving checkpoint no
   longer maps is not reconciled.  **A third level of indirect nodes** is refused with a clear error rather
   than approximated, which puts the ceiling at 4 GiB.
