@@ -114,7 +114,9 @@ to the boot-time set.  That is the next step, and it needs the installer, which 
     206,293,152 becomes `0x00`, with or without `--sparse=always`); `dd` and a Python copy are faithful.
     A `cp` copy can therefore differ from its source, which shows up as a changing hash on an unchanged
     file, or as a checker complaining about a volume the driver never touched.  Also: `f2fsnt check` is
-    read-only, and `fsck.f2fs -f` **rewrites its input**, so run it on a throwaway copy.
+    read-only, and `fsck.f2fs -f` **rewrites its input when it fixes something** -- on a clean volume it
+    changes nothing (measured: boot 1's volume was byte-identical before and after), so a changed hash
+    means it found something and an unchanged one does not mean the run did not happen.
 12. **A raw-disk `ReadFile` needs a sector-aligned *buffer*, not just an aligned offset.**  Reading 8
    bytes at 1024 out of a stack array failed with `ERROR_INVALID_PARAMETER`; the same read into a
    `__attribute__((aligned(4096)))` buffer returns the F2FS magic `10 20 f5 f2`.  `\\.\PhysicalDrive0`

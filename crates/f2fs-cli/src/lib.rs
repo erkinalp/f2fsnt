@@ -643,7 +643,16 @@ pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
 ///
 /// # Errors
 /// I/O, or a volume that cannot be mounted at all, plus [`f2fs_core::Error::NeedsRepair`] when the checkpoint
-/// counters disagree with the SIT -- a volume that `repair` can settle.
+/// counters disagree with the SIT.
+///
+/// **`repair` cannot settle that case today, and the sentence that used to sit here said it could.**  The
+/// diagnostic is real and `repair` *should* accept it: the core reads the SIT through
+/// [`f2fs_core::Sit::load_observed`] when the writer is repairing (`mutate.rs:343`), precisely so derived
+/// counters can be reconciled without touching a data block.  What blocks it is `repair`'s own pre-check,
+/// which treats every `Err` from `check` as "the volume cannot be checked" -- so the one diagnostic that
+/// means "this is exactly what repair is for" is the one it refuses.  Recorded in `STATUS.md` as an open
+/// defect rather than changed here, because no fixture produces a counters disagreement yet and a
+/// behaviour change without one would be unverifiable.
 pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
     let fs = F2fs::mount(dev)?;
     let g = *fs.geometry();

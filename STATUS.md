@@ -209,6 +209,15 @@ it is a claim.
   The bullet that used to be here said the console never returns after a write probe; that was the
   completion defect, and it is fixed and confirmed -- the probe exits and is absent from a shutdown list
   that names fifteen other processes.
+* **`repair` refuses the one diagnostic that means "this is what I am for".**  `check` reports
+  `Error::NeedsRepair` when the checkpoint's counters disagree with the SIT, and `repair`'s pre-check treats
+  every `Err` from `check` as "cannot be checked" and refuses -- so the counter mismatch is unrepairable
+  through the CLI.  The core supports it: `Writer::open_with(repair = true)` reads the SIT through
+  `Sit::load_observed` (`mutate.rs:343`), which exists precisely to reconcile derived counters without
+  touching a data block.  **Not changed yet, and the reason is the project's own rule**: no fixture
+  produces a counters disagreement, so the fix would be unverifiable.  `check`'s doc now says the CLI
+  cannot settle it instead of claiming it can, and the fix is three lines in `repair`'s match once a
+  fixture exists.  It is why `Chkdsk /f` refuses those volumes rather than repairing them.
 * **Roll-forward recovery** is not implemented: an in-place dentry whose node id the surviving checkpoint no
   longer maps is not reconciled.  **A third level of indirect nodes** is refused with a clear error rather
   than approximated, which puts the ceiling at 4 GiB.
