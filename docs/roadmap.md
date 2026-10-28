@@ -459,6 +459,19 @@ inode's node block instead of a data block, and the node block written does not 
 That fits the one fact nothing else explained: `size-0.bin` (nothing to store) passes while every file with bytes
 fails.
 
+**Withdrawn the same round, by reading the code it accused.**  `write_at`'s inline branch (`mutate.rs:1638-1665`)
+copies the payload into the inode's body and calls `self.rewrite_inode(ino, &updated)?` before returning.  For a file
+that fits inline -- which is most of this dataset -- the bytes are therefore written **inside the node block**, whose
+first bytes are the inode magic (`10 20 f5 f2`), not `a06e`.  A block whose leading bytes are not the payload's is
+exactly what correct inline storage looks like, so "0 of 200 block writes start with a0" is **not** evidence that the
+payload never reached the device.  The 200-sample budget may also have been spent entirely on metadata before the
+first file's data.
+
+So the claim is withdrawn rather than argued, and the same lesson lands for the fourth time: a measurement is only
+evidence if the thing being measured is known to have passed through it.  The instrument needs to log *which block
+kind* it is writing -- data, node, dentry -- before its silence about a payload means anything, and that is the next
+step.
+
 (The guest volume is **not** pre-populated -- `build-media.sh`'s own header says `mkfs.f2fs` and empty -- so
 "overwriting existing data" is not the difference either.)
 
