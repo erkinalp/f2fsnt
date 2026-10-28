@@ -265,9 +265,9 @@ reg query \"HKLM\\System\\CurrentControlSet\\Services\\f2fs\\Parameters\" /v Wri
     fi
     cat > "$RUN/torture.cmd" <<EOF
 @echo off
+${write_mode_cmd}
 sc start f2fs > C:\\STARTUP.LOG 2>&1
 echo SC EXIT %ERRORLEVEL% >> C:\\STARTUP.LOG
-${write_mode_cmd}
 if exist C:\\PHASE2.FLG goto phaseout
 C:\\TORTURE.EXE in auto auto 65536 65536 token=$token_in >> C:\\STARTUP-IN.LOG 2>&1
 echo TOOL EXIT %ERRORLEVEL% >> C:\\STARTUP-IN.LOG

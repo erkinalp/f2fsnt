@@ -19,3 +19,6 @@ EXPORTS
     SeAccessCheck@40
     SeCaptureSubjectContext@4
     SeReleaseSubjectContext@4
+    ZwClose@4
+    ZwOpenKey@12
+    ZwQueryValueKey@24
