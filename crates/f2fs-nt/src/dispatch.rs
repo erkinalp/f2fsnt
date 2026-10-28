@@ -30,6 +30,15 @@ type Pvoid = *mut c_void;
 ///
 /// # Safety
 /// Called by the I/O manager with an `IRP`; the arguments are unused.
+/// How many write samples have been logged: enough to cover the first files of a copy, few enough to leave the
+/// serial log readable.
+static WRITE_SAMPLES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this write is one of the first few worth logging.
+fn claims_write_sample() -> bool {
+    WRITE_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+}
+
 unsafe extern "system" fn not_implemented(_device: Pvoid, _irp: Pvoid) -> NTSTATUS {
     ffi::STATUS_NOT_IMPLEMENTED
 }
@@ -796,6 +805,24 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    // **Log what the write path actually receives.**  The guest's in-phase check says a file does not read back
+    // its own bytes; that leaves two candidates -- the buffer this request holds, or the writer's storage of it --
+    // and one line of the first four bytes separates them.  The serial line is captured, so this costs a boot and
+    // no guesswork.  Bounded to the first writes so a copy does not flood the log.
+    if claims_write_sample() {
+        let mut line = crate::allocator::PanicBuffer::new();
+        let a = buffer.first().copied().unwrap_or(0);
+        let b = buffer.get(1).copied().unwrap_or(0);
+        let c = buffer.get(2).copied().unwrap_or(0);
+        let d = buffer.get(3).copied().unwrap_or(0);
+        let _ = core::fmt::Write::write_fmt(
+            &mut line,
+            format_args!("f2fs.sys: write sample ino={} len={} first={:02x}{:02x}{:02x}{:02x}\n",
+                         context.ino, buffer.len(), a, b, c, d),
+        );
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { ffi::DbgPrint(line.as_c_str()) };
+    }
     // A paging write is the memory manager flushing a mapped page: it is already the durable layer of the
     // stack, so it commits like a write-through handle even when the volume defers.
     let paging = (irp.flags() & crate::measured::IRP_PAGING_IO != 0) || context.write_through;
