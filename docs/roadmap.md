@@ -956,3 +956,56 @@ mismatches at once -- and it means the payloads may have been on the volume all 
 
 The next step is therefore not in the writer at all: compare `data_at` against the block a *released* volume's inode
 names, using the image that produced this evidence, and check `cat`'s mapping against `stat`'s.
+
+### Solved: `SetEndOfFile` zeroed every file write-back had written
+
+The experiment the previous section proposed, run on the round's own image instead of on a new guest boot.
+
+`f2fsnt stat d-after-phase1.img /boundary/size-4096.bin` prints `addr : [5640, 0, 0, 0]`. Scanning that image for
+the file's 4096 bytes finds them in exactly **one** block, 5639, and block 5640 is all zeros. The same shape holds
+for `size-65537.bin`: its payload is intact at 5723..5739, while the inode names 5740..5756, which are all zeros.
+
+So the writer is right -- again, and now on the guest's own volume -- and the mapping is right too: `cat` reads
+`i_addr[0]` and gets zeros because block 5640 really is zeros. The data is not misplaced; **it was replaced**.
+
+`SetEndOfFile` is the only call between the write and the damage, and the driver implemented it like this:
+
+    let fs = mount.open()?;                  // a FRESH mount
+    let current = fs.inode(ino)?.size();     // write-back: the deferred write is not committed, so 0
+    if size == current { return Ok(()); }    // write-through takes this branch
+    // size > current -> "extend with zeros, written for real"
+
+In write-back the payload is deferred, so the fresh mount reports the *create-time* length, 0. The caller asks for
+the length it just wrote, 4096; the comparison reads that as an **extension**; the extension path writes 4096 zeros
+out of place and repoints `i_addr`. The payload is orphaned, not freed (the fresh inode never named it), which is
+why the round's `fsck.f2fs` also reported `valid_block_count matching with CP [Fail] [0x75]`. The empty file was the
+only survivor of the 26, because for it `size == current` and the branch returned early.
+
+Reproduced host-side, in 1.8 s, on a 64 MiB volume, with the old decision written out verbatim: the inode ends up
+naming block 5634, all zeros, with the payload orphaned -- the same `+1` from the payload's block that the guest's
+5639/5640 pair shows. The control test was temporary; the permanent tests are the other way round:
+
+* `an_end_of_file_at_the_current_length_keeps_a_deferred_payload` asserts the hazard itself (a fresh mount reports 0
+  bytes while the session reports 4096), then requires the payload to survive;
+* `extending_through_end_of_file_writes_zeros_past_the_old_end` keeps the extension path honest, since zeros are the
+  right answer there.
+
+The fix is the rule the rest of the write path already followed and this call site did not: **a decision that depends
+on an inode's contents is made inside the session.**  Both the host test above and a driver-level test of the same
+sequence were made to fail against the old decision before the fix was accepted: with `end_of_file` reading its length
+through a fresh mount, `an_end_of_file_at_the_current_length_keeps_a_deferred_payload` reports
+`(4096, Some(1))` -- the right length, the payload replaced by zeros -- and with the session read it reports
+`(4096, None)`.  The driver-level test does *not* discriminate, and says so: once the decision lives in the core, a
+handler that pre-reads a fresh mount is ignored, which is exactly why the rule belongs in the core. `Writer::end_of_file` reads through `Writer::read_inode`, the
+driver calls it inside `with_writer` and publishes only when something changed, so a no-op can no longer flush --
+or destroy -- a session's deferred data. `Writer::read_inode` is now public for exactly that reason, with the rule
+written on it.
+
+Two corrections to the record, both from reading the round's own logs:
+
+* the phase-out boot's `ok=26 failed=0` is **not** evidence. That phase copies *from* the volume under test *to* a
+  second volume and compares the copy against what it read, so a volume that reads zeros produces a zeros copy that
+  matches its zeros source. It cannot fail for the reason that matters. The host `verify.py` run is the authority,
+  and it failed on both volumes, as it should have;
+* `SetEndOfFile`'s `win32=87` warning is what the probe recorded while the damage was already done. A refused call is
+  not a harmless one.

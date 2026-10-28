@@ -1466,6 +1466,48 @@ impl<'d> Writer<'d> {
         self.rewrite_inode(ino, &inode.i)
     }
 
+    /// Sets a file's length: extends it with real zeros, shrinks it through [`Self::truncate`].
+    ///
+    /// **The length this compares against is read through *this session*, and a write-back volume's
+    /// data depends on that single choice.**  A fresh [`crate::F2fs::mount`] sees only what has been
+    /// committed, so after a deferred write the file it returns still has its create-time length --
+    /// zero, for a file that was just created.  The caller then asks for the length it already wrote,
+    /// the comparison calls that an *extension*, and writing zeros for an extension replaces the
+    /// payload with a block of zeros.  The old blocks are not freed (the fresh inode never named them),
+    /// so the volume also leaks them and `fsck.f2fs` reports `valid_block_count matching with CP`.
+    ///
+    /// Measured on ReactOS 2026-10-28 in write-back mode: 25 of 26 files came back the right length and
+    /// all zeros, their payloads still intact at the *previous* addresses, and `SetEndOfFile` was the
+    /// only call between the write and the damage.  The one file that survived was the empty one, whose
+    /// requested length equals what the fresh mount reported, so it took the `size == current` path.
+    ///
+    /// # Errors
+    /// As [`Self::truncate`], plus `Unsupported` for a directory.
+    pub fn end_of_file(&mut self, ino: u32, size: u64) -> Result<()> {
+        let inode = self.read_inode(ino)?;
+        if inode.is_dir() {
+            return Err(Error::unsupported("setting the length of a directory"));
+        }
+        let current = inode.size();
+        if size == current {
+            return Ok(());
+        }
+        if size < current {
+            return self.truncate(ino, size);
+        }
+        // Extending: the bytes between the old end and the new one are zeros, written for real, because
+        // this filesystem has no reservation concept and "make the file this long" means "allocate it".
+        // Only the extension is written -- the payload below `current` is never touched.
+        let zeros = alloc::vec![0u8; BLK_SIZE];
+        let mut at = current;
+        while at < size {
+            let n = usize::try_from((size - at).min(BLK_SIZE as u64)).unwrap_or(0);
+            self.write_at(ino, at, &zeros[..n])?;
+            at += n as u64;
+        }
+        Ok(())
+    }
+
     /// How many blocks the inode accounts for: its own node block, the data blocks its addresses
     /// name, and the direct nodes that name the rest.
     ///
@@ -2521,7 +2563,17 @@ impl<'d> Writer<'d> {
         Ok(b)
     }
 
-    fn read_inode(&self, ino: u32) -> Result<crate::fs::Inode> {
+    /// The inode as **this session** sees it: buffered NAT entries first, the device second.
+    ///
+    /// This is the accessor a caller must use whenever a decision depends on an inode's current
+    /// contents.  A fresh [`crate::F2fs::mount`] sees only committed state, so after a deferred write
+    /// it still reports the create-time length -- and a decision made on that number was what destroyed
+    /// 25 files on a ReactOS volume: `SetEndOfFile` read length 0, called the caller's 4096 an
+    /// extension, and zero-filled the payload it had just written.  See [`Self::end_of_file`].
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the inode is unallocated, plus I/O and corruption errors.
+    pub fn read_inode(&self, ino: u32) -> Result<crate::fs::Inode> {
         // A node rewritten in this session is addressed by its **buffered** NAT entry:
         // node blocks reach the device as they are written, but their NAT entries only
         // at `commit`, so the on-disk entry still names the previous block.  Reading
@@ -5177,4 +5229,77 @@ mod tests {
         let first = block.iter().zip(payload.iter()).position(|(a, b)| a != b);
         assert_eq!(first, None, "block {addr} must hold the payload, not zeros or a neighbour's data");
     }
+
+    /// **The blocker of write-back, as a test.**  `SetEndOfFile` on the length a file already has must
+    /// change nothing -- and in a write-back session the evidence that it *is* that length lives only in
+    /// the session, because the payload is not committed yet.
+    ///
+    /// This mirrors the guest sequence exactly: create (committed), write (deferred), set the end of file
+    /// to what was written, commit.  The assertion in the middle is the hazard itself, so a future change
+    /// that decides the length from a fresh mount fails here rather than on a volume: a fresh mount reports
+    /// 0 bytes, that reads as an *extension*, and writing zeros for the extension replaces the payload with
+    /// zeros at a new address -- which is what happened to 25 of the guest's 26 files.
+    #[test]
+    fn an_end_of_file_at_the_current_length_keeps_a_deferred_payload() {
+        let dev = fresh_volume();
+        let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let ino = {
+            let mut w = Writer::open(&dev).expect("open");
+            let ino = w.create_file(3, b"eof.bin", &[]).expect("create");
+            // `create` is metadata, so the driver publishes it before the write.
+            w.commit().expect("the create's commit");
+            w.write_at(ino, 0, &payload).expect("the deferred write");
+
+            // The hazard, asserted: a fresh mount cannot see a deferred write.
+            let fresh = crate::F2fs::mount(&dev).expect("fresh mount");
+            assert_eq!(
+                fresh.inode(ino).expect("inode").size(),
+                0,
+                "a fresh mount sees only committed state -- this is why the decision cannot be made there"
+            );
+            drop(fresh);
+            // The session, where the file is the length the caller wrote.
+            assert_eq!(w.read_inode(ino).expect("inode").size(), 4096, "the session knows");
+
+            w.end_of_file(ino, 4096).expect("set the length it already has");
+            w.commit().expect("commit");
+            ino
+        };
+
+        let fs = crate::F2fs::mount(&dev).expect("mount the released volume");
+        let inode = fs.inode(ino).expect("inode");
+        assert_eq!(inode.size(), 4096, "the length is unchanged");
+        let mut buf = alloc::vec![0u8; 4096];
+        let n = fs.read(&inode, 0, &mut buf).expect("read back");
+        let first = buf[..n].iter().zip(payload.iter()).position(|(a, b)| a != b);
+        assert_eq!((n, first), (4096, None), "the payload must survive an end-of-file that changes nothing");
+    }
+
+    /// Extending is the case where zeros are the *right* answer, and it must write them only past the old
+    /// end.  The same guest call comes through here for a file the caller really does want longer, so the
+    /// extension path has to keep working now that the decision reads through the session.
+    #[test]
+    fn extending_through_end_of_file_writes_zeros_past_the_old_end() {
+        let dev = fresh_volume();
+        let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let ino = {
+            let mut w = Writer::open(&dev).expect("open");
+            let ino = w.create_file(3, b"grow.bin", &[]).expect("create");
+            w.commit().expect("the create's commit");
+            w.write_at(ino, 0, &payload).expect("the deferred write");
+            w.end_of_file(ino, 8192).expect("extend to 8192");
+            w.commit().expect("commit");
+            ino
+        };
+
+        let fs = crate::F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        assert_eq!(inode.size(), 8192, "the extension is recorded");
+        let mut buf = alloc::vec![0u8; 8192];
+        let n = fs.read(&inode, 0, &mut buf).expect("read back");
+        assert_eq!(n, 8192, "the whole file reads back");
+        assert_eq!(&buf[..4096], &payload[..], "the extension must not touch the payload");
+        assert_eq!(buf[4096..8192], alloc::vec![0u8; 4096][..], "the extension is zeros");
+    }
 }
+

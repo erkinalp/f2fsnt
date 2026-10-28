@@ -861,6 +861,19 @@ pub fn write(
 /// A write of zeros is not free, and it is what "allocate this much" means on a filesystem with no
 /// reservation concept.
 ///
+/// **The comparison that decides which of those happens reads through the session's writer, not
+/// through `mount.open()`**, and that is the whole of this function's correctness.  It used to open a
+/// fresh mount, which sees only committed state: in write-back mode a file's deferred payload is not
+/// committed, so the fresh inode still reported the create-time length of 0, the caller's 4096 became
+/// an *extension*, and the extension zeroed every file the probe had just written.  Measured on
+/// ReactOS 2026-10-28: 25 of 26 files came back the right length and all zeros, payloads intact at the
+/// previous addresses, and this call was the only one between the write and the damage.  The empty
+/// file was the only survivor, because its requested length equalled what the fresh mount reported.
+///
+/// The general rule the bug broke is stated at [`crate::perform::write`]'s durability comment: in
+/// write-back a session reads its own uncommitted state, so any decision that depends on an inode's
+/// current contents has to be made inside `with_writer`.
+///
 /// # Errors
 /// As [`read`] and [`write`].
 pub fn set_end_of_file(
@@ -871,33 +884,29 @@ pub fn set_end_of_file(
     let _held = crate::gate::enter();
     // A read-only mount answers like a write-protected volume rather than pretending to write.
     require_writable(&state.volume)?;
-    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
-    {
-        let fs = mount.open()?;
-        let inode = fs.inode(ino).map_err(map_error)?;
+    if state.volume.mount.is_none() {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
+    let changed = with_writer(state, Durability::Deferred, |writer| {
+        // The inode is read *here*, in the session, so a deferred write is visible and a request for the
+        // length the file already has stays a no-op instead of becoming a zero-filling "extension".
+        let inode = writer.read_inode(ino).map_err(map_error)?;
         if inode.is_dir() {
             return Err(status::STATUS_INVALID_DEVICE_REQUEST);
         }
-        let current = inode.size();
-        if size == current {
-            return Ok(());
+        if size == inode.size() {
+            return Ok(false);
         }
-        drop(fs);
-        if size < current {
-            return with_writer(state, Durability::Now, |writer| writer.truncate(ino, size).map_err(map_error));
-        }
-        // Extending: the bytes between the old end and the new one are zeros, written for real.
-        return with_writer(state, Durability::Now, |writer| {
-            let zeros = alloc::vec![0u8; 64 * 1024];
-            let mut at = current;
-            while at < size {
-                let n = usize::try_from((size - at).min(zeros.len() as u64)).unwrap_or(0);
-                writer.write_at(ino, at, &zeros[..n]).map_err(map_error)?;
-                at += n as u64;
-            }
-            Ok(())
-        });
+        writer.end_of_file(ino, size).map_err(map_error)?;
+        Ok(true)
+    })?;
+    if changed {
+        // A shrink frees blocks and an extension allocates them; either has to be published before the
+        // request returns.  A request that changed nothing deliberately publishes nothing, so it cannot
+        // turn a caller's no-op into a flush of the session's deferred data.
+        commit_pending(state)?;
     }
+    Ok(())
 }
 
 /// Removes a name from a directory and releases what it referred to.
@@ -2358,6 +2367,41 @@ mod tests {
         let mut gap = [0xFFu8; 16];
         read(&state, outcome.ino, 100, &mut gap).expect("read hole");
         assert!(gap.iter().all(|b| *b == 0), "the hole reads as zeros: {gap:?}");
+    }
+
+    /// **The guest's exact sequence, through the handler**: create (which commits), a deferred write, then
+    /// `SetEndOfFile` on the length that write gave the file, then a read back.
+    ///
+    /// The damage this sequence caused was measured on ReactOS and reproduced on the host, but the guard that
+    /// *discriminates* lives in the core: `Writer::end_of_file` re-reads the length through the session, so this
+    /// handler can no longer get it wrong by looking at a fresh mount first (tried: pre-reading `mount.open()`
+    /// here still passes, because the core ignores that number).  That is the point of putting the rule there.
+    /// This test pins the behaviour through the handler; `an_end_of_file_at_the_current_length_keeps_a_deferred
+    /// _payload` in `f2fs-core` pins the mechanism, and fails when the decision reads a fresh mount.
+    #[test]
+    fn an_end_of_file_after_a_deferred_write_keeps_the_payload() {
+        let (mut state, ino) = rw_volume_with_file();
+        let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        // `false` is a plain data write, which write-back defers.
+        assert_eq!(write(&mut state, ino, 0, &payload, false).expect("write"), 4096);
+        // The size the session knows, asked for back: this must be a no-op, not an extension.
+        set_end_of_file(&mut state, ino, 4096).expect("set the length it already has");
+        read_back(&state, ino, &payload, "a deferred payload after an end-of-file");
+    }
+
+    /// Extending is the case where zeros are the right answer, so it has to keep working now that the
+    /// decision reads through the session.
+    #[test]
+    fn an_end_of_file_past_a_deferred_write_extends_with_zeros() {
+        let (mut state, ino) = rw_volume_with_file();
+        let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(write(&mut state, ino, 0, &payload, false).expect("write"), 4096);
+        set_end_of_file(&mut state, ino, 8192).expect("extend");
+
+        let mut both = alloc::vec![0u8; 8192];
+        assert_eq!(read(&state, ino, 0, &mut both).expect("read back"), 8192);
+        assert_eq!(&both[..4096], &payload[..], "the extension must not touch the payload");
+        assert!(both[4096..].iter().all(|b| *b == 0), "the extension is zeros");
     }
 
     /// The two refusals: a directory, and a volume with no mount.
