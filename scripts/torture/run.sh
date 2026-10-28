@@ -43,6 +43,10 @@ MAX_SIZE=0
 PHASE_TIMEOUT=${TORTURE_PHASE_TIMEOUT:-3600}
 DO_BUILD=1
 KEEP_VM=0
+# The volume's write mode, as the driver reads it from
+# `HKLM\System\CurrentControlSet\Services\f2fs\Parameters\WriteBack`.  Empty leaves it alone, which is
+# also how an unconfigured machine looks; 0 and 1 set it explicitly.
+WRITE_MODE=
 RUN_OVERRIDE=""
 
 while (($#)); do
@@ -53,6 +57,7 @@ while (($#)); do
         --phase-timeout) PHASE_TIMEOUT=$2; shift 2 ;;
         --no-build) DO_BUILD=0; shift ;;
         --keep-vm) KEEP_VM=1; shift ;;
+        --write-mode) WRITE_MODE=$2; shift 2 ;;
         --run-dir) RUN_OVERRIDE=$2; shift 2 ;;
         -h|--help) sed -n '3,40p' "$0"; exit 0 ;;
         *) echo "run: unknown argument $1" >&2; exit 2 ;;
@@ -249,10 +254,20 @@ write_startup() { # write_startup <token-in> <token-out>
     # and the guest then failed an assertion in ReactOS's pool code after two
     # "Freeing pool - invalid tag specified: VPB != Fatv" messages.  The C: test is a plain FAT
     # lookup that cmd does all the time.
+    # **Set the write mode before the service starts, and read it back.**  The driver reads the parameter at
+    # mount, so it has to be in place first; and the value is read back because a `reg add` that failed is
+    # otherwise indistinguishable from a parameter nobody set -- both leave the driver write-through.
+    write_mode_cmd=""
+    if [[ -n $WRITE_MODE ]]; then
+        write_mode_cmd="reg add \"HKLM\\System\\CurrentControlSet\\Services\\f2fs\\Parameters\" /v WriteBack /t REG_DWORD /d $WRITE_MODE /f >> C:\\REGSET.LOG 2>&1
+echo REG ADD EXIT %ERRORLEVEL% >> C:\\REGSET.LOG
+reg query \"HKLM\\System\\CurrentControlSet\\Services\\f2fs\\Parameters\" /v WriteBack >> C:\\REGSET.LOG 2>&1"
+    fi
     cat > "$RUN/torture.cmd" <<EOF
 @echo off
 sc start f2fs > C:\\STARTUP.LOG 2>&1
 echo SC EXIT %ERRORLEVEL% >> C:\\STARTUP.LOG
+${write_mode_cmd}
 if exist C:\\PHASE2.FLG goto phaseout
 C:\\TORTURE.EXE in auto auto 65536 65536 token=$token_in >> C:\\STARTUP-IN.LOG 2>&1
 echo TOOL EXIT %ERRORLEVEL% >> C:\\STARTUP-IN.LOG
