@@ -2362,6 +2362,20 @@ impl<'d> Writer<'d> {
         // `mkfs.f2fs` + `sload.f2fs` image whose nat_bits `fsck.f2fs` had just called valid.  Clearing the
         // claim is the honest state and costs only the optimisation the flag names, which was never taken.
         self.ck.raw.ckpt_flags &= !crate::layout::CP_NAT_BITS_FLAG;
+
+        // **Never publish a full current segment.**  The kernel's own checkpoint sanity check refuses
+        // `cur_*_blkoff >= blocks_per_seg` (`recon/k_super.c:4275` and `:4294`), and this writer matches it --
+        // but only at *allocation* time, so a segment filled exactly by the last write was published full.
+        // Measured consequence, on a guest and then reproduced here in 1.8 s: after about 255 creates the
+        // newest checkpoint carried `cur_node_blkoff[0] == 512`, every later request answered
+        // `STATUS_FILE_CORRUPT_ERROR`, our reader refused the volume with `ERROR_INVALID_CURSEG` and
+        // `fsck.f2fs` called the checkpoint polluted.  A write path that dies after one segment of files.
+        //
+        // Rotating here is the same thing the next allocation would have done, done before the state is
+        // published rather than after it became unrecoverable.  `ensure_room` returns immediately when the
+        // segment has room, so the cost on every ordinary commit is one comparison.
+        self.ensure_room(true)?;
+        self.ensure_room(false)?;
         // Before anything reads the SSA area to build the pack: a segment that was already
         // current when this session opened keeps its summaries in the *pack*, not in its
         // SSA block, so they have to be put there first or the pack publishes them wrong.
@@ -4980,5 +4994,33 @@ mod tests {
         let mut buf = [0u8; 12];
         assert_eq!(fs.read(&fs.inode(ino).unwrap(), 0, &mut buf).unwrap(), 12);
         assert_eq!(&buf, b"hard-linked\n", "one file, reachable under either name");
+    }
+
+    /// Filling the node segment must not poison the checkpoint.
+    ///
+    /// Measured on a guest (torture round, 2026-10-28): after about 255 creates -- each write commits, and
+    /// each commit writes a node block -- the newest checkpoint published `cur_node_blkoff[0] == 512`,
+    /// exactly `blocks_per_seg`.  Every later request then failed with `STATUS_FILE_CORRUPT_ERROR` and the
+    /// volume was unopenable: `ERROR_INVALID_CURSEG` from this reader, `Checkpoint is polluted` from
+    /// `fsck.f2fs`.  That is a write path that dies after one segment's worth of files, which no amount of
+    /// write-back changes.
+    #[test]
+    fn a_node_segment_filling_leaves_a_volume_that_still_mounts() {
+        use alloc::format;
+        let dev = fresh_volume();
+        let blocks_per_seg = Superblock::read(&dev).expect("superblock").geometry.blocks_per_seg;
+        let count = blocks_per_seg as usize + 8;
+        for i in 0..count {
+            let mut w = Writer::open(&dev).unwrap_or_else(|e| panic!("open before create {i}: {e:?}"));
+            let name = format!("f{i:04}.txt");
+            w.create_file(3, name.as_bytes(), b"x")
+                .unwrap_or_else(|e| panic!("create {i}: {e:?}"));
+            w.commit().unwrap_or_else(|e| panic!("commit {i}: {e:?}"));
+        }
+        // The volume has to still be openable: a full node segment is a state the format allows, and the
+        // next allocation is what rotates -- not a reason to refuse the checkpoint.
+        let fs = crate::fs::F2fs::mount(&dev)
+            .unwrap_or_else(|e| panic!("the volume must still mount after {count} creates: {e:?}"));
+        let _ = fs.inode(fs.root_ino()).expect("root readable");
     }
 }
