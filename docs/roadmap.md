@@ -111,15 +111,21 @@ writer, and the create path still opens its own"*.
 
 The paths that still open their own writer, and their call order, are:
 
-| function | line | commits |
+| function | state | note |
 |---|---|---|
-| `rename` | 362 | one |
-| `link` | 452 | one |
-| `set_security` | 509 | **two**, with a commit between them (see below) |
-| `write` | 814 | already splits on the mode |
-| `set_end_of_file` | 883 | two |
-| `remove` | 934 | one |
-| `create` | 1051 | one |
+| `write` | **converted** | split on the mode from the start |
+| `rename` | **converted** | one commit |
+| `link` | **converted** | one commit |
+| `set_end_of_file` | **converted** | its two phases share one writer |
+| `remove` | **converted** | one commit |
+| `create` | **outstanding** | opens its own writer |
+| `set_security` | **outstanding** | two xattrs, commit between them (see below) |
+
+The converted four go through `with_writer` and the set-information handler now binds
+`device_state_of` rather than the read-only volume.  The mode is still **unreachable** -- selecting it
+with the two outstanding paths live would let two writers checkpoint past each other, which is the
+corruption `docs/vm-evidence.md` records -- so the remaining work is those two, and only then does
+`WriteMode` become selectable.
 
 Two facts that make this a real refactor rather than a rename:
 
