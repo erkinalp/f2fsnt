@@ -73,6 +73,38 @@ opening their own -- **and** then the measurement.  Until both exist, write-thro
 write-back is unreachable, and the reason is now a prerequisite rather than a preference.  `context.rs` and
 the `IRP_MJ_CLEANUP` handler record the same constraint where the code is.
 
+### What write-back actually requires (measured 2026-10-28)
+
+The single-writer refactor is necessary and **not sufficient**, and the core says so about itself
+(`mutate.rs:38-46`):
+
+> *An operation cannot see what the same session has not yet committed. `read_inode` reads through the
+> device, and NAT changes are buffered until `Writer::commit`... A kernel keeps the inode in its cache
+> and has no such step, so this is an artifact of the writer's shape rather than of the format.*
+
+So a shared writer alone would make reads **stale**, not just slower: a file written and then read
+back within one session would answer from the last committed checkpoint.  Write-back is therefore a
+**cache**, and the phases are:
+
+1. **One writer in the volume context**, commit-per-request unchanged.  No behaviour change; it exists so
+   the plumbing can be proven neutral before anything depends on it.
+2. **Read-your-writes in the writer**: `inode`, `lookup` and `read_at` that consult pending state.  This
+   is the piece the core explicitly does not have, and it is the real work.
+3. **Lazy commits**: flush on `IRP_MJ_FLUSH_BUFFERS`, on the last handle closing, on `IRP_MJ_SHUTDOWN`, and
+   on a dirty threshold -- with the threshold low enough that a power loss costs seconds, not a session.
+4. **The widened crash window, named rather than assumed away.**  F2FS writes a dentry **in place**, so a
+   crash between that write and the next commit leaves an entry naming a node id the surviving checkpoint
+   does not map -- and roll-forward recovery, which exists to reconcile exactly that, is *not implemented*
+   here.  Write-back widens that window from one request to the whole dirty interval.  Either roll-forward
+   lands first, or the commit policy has to commit after any dentry-changing operation, which gives back
+   most of the benefit for create/rename/delete and keeps it for plain writes.
+5. **Measure**: the torture harness is the instrument, before and after, with `IRP_MJ_FLUSH_BUFFERS` and a
+   clean shutdown in both runs.
+
+Nothing above is implemented yet; the phases are ordered so that each one can be tested on its own and
+reverted without the others.
+
+
 ### How it got there: three attempts, and what each one found
 
 Kept because the record is the point: each failure located a prerequisite that was not visible in the
