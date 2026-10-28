@@ -472,6 +472,31 @@ evidence if the thing being measured is known to have passed through it.  The in
 kind* it is writing -- data, node, dentry -- before its silence about a payload means anything, and that is the next
 step.
 
+### Where `write_at` puts the bytes, read from the code
+
+Three cases, and each ends by publishing an inode:
+
+| case | condition | where the content goes |
+|---|---|---|
+| 1, inline fits | `has_inline_data()` and `end <= max_inline_data()` | copied into the **inode body**, `rewrite_inode` (`mutate.rs:1638-1665`) |
+| 2, conversion | inline, but the write no longer fits | inline bytes read out, data block allocated, `rewrite_inode` |
+| 3, block-backed | not inline | `write_one_block` -> data block, then `rewrite_inode` with the new addresses |
+
+All three rewrite the inode, so "the writer dropped the bytes" is not supported by the code either.  What the guest
+shows is therefore narrower than any of the explanations tried so far: **the inode is rewritten and the payload is
+not where the inode says it is** -- or the inode the reader uses is not the one that was written.
+
+### The two experiments that would settle it, in order of cost
+
+1. **Kind-tagged block log.**  `BlockDevice` does not know whether a block is data or node, so the logger cannot
+   tag it; the tags have to come from the writer.  A `#[cfg]`-gated hook at `write_one_block` / `rewrite_inode` /
+   `commit_dentry` that calls an optional sink would let a guest build log "data block N, first bytes ...", and
+   then silence about a payload would mean something.
+2. **Read back through a remount instead of the live view.**  The probe's in-phase readback goes through
+   `Writer::view()`; a read after `sc stop f2fs` + `sc start f2fs` would come from the checkpoint.  If that read
+   returns the bytes, the live view is the broken half; if it returns zeros, storage is.  Two lines of the guest
+   script and no kernel change.
+
 (The guest volume is **not** pre-populated -- `build-media.sh`'s own header says `mkfs.f2fs` and empty -- so
 "overwriting existing data" is not the difference either.)
 
