@@ -120,7 +120,7 @@ it is a claim.
   extracted partition with the volume clean.  The delete path itself was always fine.  (The earlier
   diagnosis here -- "it sends the Ex disposition class" -- was wrong; a disassembly of the guest's own
   `kernel32.dll` refuted it.)
-* **The listing's names were never the problem, and the assert is ours.**  The guest now enumerates five
+* **The listing's names were never the problem, and the assert was ours -- both fixed and confirmed.**  The guest now enumerates five
   correct records -- right names, attributes, timestamps, a 528-byte chain -- so the read-buffer fix
   (`4475d87`) did cure the blank names, and the record builder was consistent all along (`align8(94 +
   name_bytes)` gives 96 + 104 + 112 = **312**, which is what `place` wrote and what
@@ -144,6 +144,22 @@ it is a claim.
     state (`e709304`).  A unit test reproduces the guest's symptom exactly when the fix is reverted --
     `["alpha.log", "alpha.log", "alpha.log"]` -- which is how it should have been caught the first time;
     my first falsification passed because it reverted only half the bug, which is the lesson worth keeping.
+
+  **All three are confirmed on the guest (sixth round).**  `dir D:\` lists seven rows with no assertion;
+  `dir D:\*.txt` returns exactly the three matches with no duplicate; `FindFirstFile`/`FindNextFile` walks
+  7, 3 and 4 entries and terminates.  And the number that proves the flags are the *caller's* now: with a
+  64 KiB buffer and the single-entry flag clear, **one query returns seven records**, where every query for
+  three rounds had returned exactly one (66 of 66 in the previous census).  `dir` was working by luck before
+  that and is working by contract after it.
+
+  Two smaller things the same round found, one fixed and one not:
+  * a pattern matching **nothing** answered `STATUS_NO_MORE_FILES` where Win32 wants
+    `ERROR_FILE_NOT_FOUND`; fixed in `7eacca4` by the reference's rule -- an initial query that returns
+    nothing is `STATUS_NO_SUCH_FILE`, a later one is `STATUS_NO_MORE_FILES`
+    (`fastfat/dirctrl.c:797-815`) -- and **awaiting its boot**;
+  * a first query with `FileName = NULL`, which NT defines as "no filter", is read as an empty pattern and
+    returns nothing.  Measured, **not fixed**, and not reachable from `dir` or `FindFirstFile`; it predates
+    this work.
 * **A directory query could panic the driver.**  `UnicodeString::as_units` built a slice from `Buffer`, and
   `from_raw_parts` panics on a null or unaligned pointer -- one query took the guest down that way after a
   plausibility check on the *length* had passed.  The check now includes the pointer, `units_checked`
