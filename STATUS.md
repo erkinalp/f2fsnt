@@ -219,6 +219,18 @@ it is a claim.
   produces a counters disagreement, so the fix would be unverifiable.  `check`'s doc now says the CLI
   cannot settle it instead of claiming it can, and the fix is three lines in `repair`'s match once a
   fixture exists.  It is why `Chkdsk /f` refuses those volumes rather than repairing them.
+* **ACLs: both representations are stored, and a *partial* security set still falls back to the mode
+  projection.**  A DACL set writes `system.posix_acl_access` in F2FS's own format, and a **full** set
+  (DACL | OWNER | GROUP) also stores the caller's descriptor verbatim under
+  `trusted.f2fsnt.security_descriptor`, which `QUERY_SECURITY` then returns byte for byte.  Three gaps
+  remain, and they are why `FILE_PERSISTENT_ACLS` is still not claimed:
+  * a **partial** set (the common `DACL_SECURITY_INFORMATION` alone) stores no descriptor, because the
+    stored one carries its own owner/group and QUERY would then report an owner the inode never got.
+    Merging needs an SD **decoder** (`security::parse` reduces to mode/uid/gid and drops the ACE list);
+  * the driver does not yet **read** the POSIX ACL to answer a query, so a volume whose ACL was written by
+    Linux answers from mode bits rather than from the richer ACL -- the "read both" half of the design;
+  * nothing enforces a descriptor on create/read/write, which is the *other* half of what the
+    `FILE_PERSISTENT_ACLS` bit promises ("preserves **and enforces**").
 * **Roll-forward recovery** is not implemented: an in-place dentry whose node id the surviving checkpoint no
   longer maps is not reconciled.  **A third level of indirect nodes** is refused with a clear error rather
   than approximated, which puts the ceiling at 4 GiB.
