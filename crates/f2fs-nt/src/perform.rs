@@ -2820,4 +2820,29 @@ mod tests {
         let n = fresh.read(&inode, 0, &mut buf).expect("read");
         assert_eq!(&buf[..n], b"durable", "the handle's promise has to be kept");
     }
+
+    /// The guest failure, shrunk to the host: write-back, a write big enough to leave inline storage, then
+    /// `cleanup` rather than `flush`, then a remount as the judge.
+    ///
+    /// This is the combination the torture round failed on (26 files, contents wrong, shutdown clean) and that
+    /// no test covered: the existing write-back tests use either a 13-byte write or `flush`, and the guest uses
+    /// a 4 KiB one and `cleanup`.
+    #[test]
+    fn a_deferred_large_write_survives_cleanup() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        // Four blocks: past the inline-data limit, so the inode's storage changes shape as well as its size.
+        let payload: alloc::vec::Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        write(&mut state, ino, 0, &payload, false).expect("write");
+        cleanup(&mut state).expect("cleanup commits");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        let inode = fresh.inode(ino).expect("inode");
+        assert_eq!(inode.size(), payload.len() as u64, "the size has to be published");
+        let mut buf = alloc::vec![0u8; payload.len()];
+        let n = fresh.read(&inode, 0, &mut buf).expect("read");
+        assert_eq!(n, payload.len(), "and the bytes with it");
+        assert_eq!(buf, payload, "byte for byte");
+    }
 }

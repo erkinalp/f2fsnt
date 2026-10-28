@@ -161,11 +161,22 @@ right when read through the driver (which reads through `writer.view()`, i.e. th
 read from the checkpoint.  So the write path is fine and **the publication is not**: the deferred inode/NAT
 updates never reach a checkpoint, even though both shutdowns were clean.
 
-That also explains why the unit test passes: `a_write_back_write_survives_cleanup_and_a_remount` exercises
-`cleanup` directly, and the guest run goes through the real close-and-shutdown sequence.  The next two things
-are a `--write-mode 0` control on the same 26-file dataset (re-proving the harness), and then the question of
-which of `cleanup` and the shutdown handler actually publishes -- the handler commits only if the IRP reaches
-the same `DeviceState` that holds the writer, and that is now the suspicious part.
+Reading the volume settles what "wrong contents" means, and it is narrower than publication:
+
+    -rw-r--r--        4096 ino=11 links=1  /boundary/size-4096.bin     <- size right
+    $ f2fsnt cat d-after-phase1.img /boundary/size-4096.bin | od       <- bytes zero
+    00 00 00 00 00 00 00 00 ...         (source: a0 6e 46 90 67 db ab 67 ...)
+
+**The inode is published and the data blocks are empty.**  So `commit` did run -- the sizes and the dentries
+are there -- and the data itself never reached the device, or reached blocks the inode does not name.  The host
+reproductions disagree with the guest in one visible way: a 16 KiB single `write` followed by `cleanup` under
+write-back publishes correctly
+(`a_deferred_large_write_survives_cleanup`), while the guest writes in **64 KiB chunks**
+(`TORTURE.EXE in auto auto 65536 65536`), which is the case no test covers.
+
+So the next experiments, in order: the 64 KiB-chunk version of that host test; and reading the raw device
+blocks the published inode points at, to tell "never written" from "written somewhere else" -- those need
+different fixes and the image cannot distinguish them by inspection.
 
 Two facts that make this a real refactor rather than a rename:
 
