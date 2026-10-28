@@ -103,7 +103,27 @@ set, Mesa/LLVMpipe), not an OS ISO -- so the round against it starts with buildi
 Both source fixes are **local to the checkout** and are not an upstream proposal.  They are worth
 reporting to LiberNT, because a GCC build of their own tree hits them.
 
-Once `bootcd.iso` exists, the round is the same three volumes, the same probe and the same verifier.
+### The round was run, and it stopped before the driver
+
+Measured 2026-10-28 (evidence: the LiberNT section of `docs/vm-evidence.md`): **eight boots, no prompt**,
+so the driver was never offered to LiberNT -- "not reached", not "failed".  The live medium bugchecks
+after ~15 s with `0x0000001E` carrying `0x80000003`, which the debug-console path resolves to
+`Assertion failed: Irp->Type == IO_TYPE_IRP` (`ntoskrnl/io/iomgr/irp.c:1609`), in LiberNT's own fastfat
+completing an IRP from FreeLoader's 499 MB FAT32 RAM disk.  Three controls say it is not our disk: the
+same bugcheck with the ISO alone; the same at 2 GB; and on the path where the kernel does run, it reaches
+a desktop with the F2FS disk attached throughout, leaving the partition byte-identical.
+
+Two routes to a prompt, both untried here:
+
+1. **Compile the ASSERT out** -- a release build (`-DDBG=0`) drops it, and the RAM-disk bugcheck with it.
+   Cheapest, but it needs a second full build tree (~10k ninja steps) and this host was at 92 % disk when
+   the idea came up, so it waits for space.
+2. **IA32 UEFI**, which is what LiberNT's own boot menu asks for ("BIOS boot is not maintained and may
+   crash.  Use UEFI with CSM disabled").  The ISO ships only `/efi/boot/bootia32.efi`, and this host has
+   only **X64** OVMF -- `qemu-efi-i386` is not in the repository -- so the recommended path is blocked on
+   firmware that is not installed rather than on anything in this tree.
+
+Once an image reaches a prompt, the round is the same three volumes, the same probe and the same verifier.
 The extra steps are: copy `f2fs.sys` in, `sc create f2fs type= filesystem start= boot`, and see whether
 LiberNT's mount path behaves like ReactOS's.  The driver's 17 `ntoskrnl` imports were already checked
 against **LiberNT's own `ntoskrnl.spec`** (`SeAccessCheck@40`, the `Se*SubjectContext` pair,
