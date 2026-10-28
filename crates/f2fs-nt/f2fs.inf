@@ -22,11 +22,34 @@ AddReg    = f2fs.AddReg
 [DefaultInstall.Services]
 AddService = f2fs,0x00000002,f2fs.Service
 
+; **The decorated sections are not optional on a 64-bit Windows.**  SetupAPI resolves
+; `DefaultInstall.NTamd64` for an x64 machine and does not fall back to the undecorated
+; `[DefaultInstall]` for a *driver* install, so an INF without them installs for the wrong
+; architecture or refuses.  The two are identical on purpose: the driver copies one file and
+; creates one service, and there is nothing architecture-specific to say about either.
+[DefaultInstall.NTamd64]
+CopyFiles = @f2fs.sys
+AddReg    = f2fs.AddReg
+
+[DefaultInstall.NTamd64.Services]
+AddService = f2fs,0x00000002,f2fs.Service
+
+[DefaultInstall.NTx86]
+CopyFiles = @f2fs.sys
+AddReg    = f2fs.AddReg
+
+[DefaultInstall.NTx86.Services]
+AddService = f2fs,0x00000002,f2fs.Service
+
 [f2fs.Service]
 DisplayName    = %ServiceName%
 Description    = %ServiceDesc%
 ServiceBinary  = %12%\f2fs.sys
 ServiceType    = 2                  ; SERVICE_FILE_SYSTEM_DRIVER
+; The load-order group, which was only mentioned in the header comment and never actually
+; written into the service.  `File System` is the group every FSD on Windows sits in, and a
+; boot-start driver without one is ordered by nothing in particular.
+Group          = "File System"
 ; `Start = 0` (boot) rather than 3 (demand), which is the opposite of what NTFS
 ; uses here -- and deliberately so.  A demand-start FSD is loaded by fs_rec.sys, which
 ; recognises a volume and calls ZwLoadDriver for the matching driver; ReactOS's
