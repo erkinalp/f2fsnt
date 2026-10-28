@@ -241,3 +241,22 @@ against the reference**:
 
 Each was found by measuring against `fsck.f2fs` on a volume built host-side or in the guest, and each has a test
 that fails without the fix.  **A test that cannot fail is not evidence** applied three times in one phase.
+
+### Phase B: start here
+
+1. **Establish where the process and the flags come from.**  The parameters give `Length` (a pointer), `Key` and
+   `ByteOffset` at measured offsets 8/16/24 (x86-64) and 4/8/12 (i386); they do **not** give the process or
+   `FailImmediately` in this toolchain's DDK.  The IRP's originating thread (`Tail.Overlay.Thread`, already
+   measured as `irp_stack`'s neighbour) or `IoGetCurrentProcess()` is the candidate, and the choice has to be
+   measured, not picked.
+2. **One `FILE_LOCK` per inode**, in `DeviceState`, created with `FsRtlAllocateFileLock` on the first lock request
+   for that inode and freed on the last close (with `FsRtlUninitializeFileLock` before `FsRtlFreeFileLock`).
+   fastfat's FCB is the shape to copy, and two handles on one file must see one lock state.
+3. **The handler**: `IRP_MJ_LOCK_CONTROL` (0x11) already exists in `majors.rs` as a scaffold; `FsRtlProcessFileLock`
+   consumes the IRP, so the handler must not complete it afterwards.
+4. **Enforcement**: `FsRtlFastCheckLockForRead`/`ForWrite` return **TRUE when the I/O is allowed** (`filelock.c:895`)
+   -- call them in read and write with the file object and the process, and answer `STATUS_FILE_LOCK_CONFLICT`
+   when they return FALSE.
+5. **The measurement** is already written: `scripts/torture/guest/torture.c`, stage `lock` (`LockFileEx` /
+   `UnlockFileEx`), which is the only failing check in the ordinary-program suite (32 of 33) and reports
+   `win32=1` today.
