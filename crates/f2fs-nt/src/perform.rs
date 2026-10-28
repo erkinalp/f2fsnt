@@ -805,6 +805,8 @@ pub fn write(
     // A directory is refused here, as the read path refuses it, rather than left to the core's
     // "unsupported": both handlers should agree on what a directory is not.
     {
+        let inode = with_view(state, |fs| fs.inode(ino).map_err(map_error))?;
+        refuse_if_readonly(&inode)?;
         let fs = mount.open()?;
         if fs.inode(ino).map_err(map_error)?.is_dir() {
             return Err(status::STATUS_INVALID_DEVICE_REQUEST);
@@ -866,6 +868,10 @@ pub fn set_end_of_file(
     require_writable(&state.volume)?;
     if state.volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
+    {
+        let inode = with_view(state, |fs| fs.inode(ino).map_err(map_error))?;
+        refuse_if_readonly(&inode)?;
     }
     // Traced because a refusal here is invisible in Win32's error code alone: `SetEndOfFile` answers
     // `win32=87` whether the length was refused by the core, by the writer, or by a read of the inode.
@@ -1025,6 +1031,24 @@ pub fn remove(
     let _held = crate::gate::enter();
     if state.volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
+    // A read-only **file** cannot be deleted either, and NT says so with ACCESS_DENIED.  Directories are decided
+    // by the core (emptiness), so only a regular file is checked here.
+    {
+        let parent = with_view(state, |fs| fs.inode(parent_ino).map_err(map_error))?;
+        // The lookup yields the inode number; the inode itself is what carries the mode.
+        let found = with_view(state, |fs| {
+            let ino = fs.lookup(&parent, name, false).map_err(map_error)?;
+            match ino {
+                Some(ino) => Ok(Some(fs.inode(ino).map_err(map_error)?)),
+                None => Ok(None),
+            }
+        })?;
+        if let Some(found) = found {
+            if !found.is_dir() {
+                refuse_if_readonly(&found)?;
+            }
+        }
     }
     // **`RemoveDirectoryW` arrives here too, and this used to refuse it unconditionally.**  The core has
     // had `Writer::rmdir` all along -- it checks emptiness, drops the parent's link and frees the
@@ -1326,6 +1350,19 @@ pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::
         device_type: 7,
         characteristics: 0,
     })
+}
+
+/// **READONLY is a permission, so it must be enforced and not merely reported.**  `SetFileAttributes` writes it
+/// into the mode's write bits, and a reader derives the attribute back from them -- but a mode bit nothing checks
+/// is a round trip, not a rule.  NT answers `ACCESS_DENIED` when a write, a truncation or a delete targets a
+/// read-only file, and a driver that accepts them instead turns a caller's protection into a success that is not
+/// true (the shape the guest's probe caught: `a READONLY file accepted a write`).
+fn refuse_if_readonly(inode: &f2fs_core::Inode) -> core::result::Result<(), i32> {
+    const WRITE_BITS: u16 = 0o222;
+    if inode.i.i_mode & WRITE_BITS == 0 {
+        return Err(status::STATUS_ACCESS_DENIED);
+    }
+    Ok(())
 }
 
 /// The facts a file context answers from, for the inode a create resolved.
@@ -2106,6 +2143,49 @@ mod tests {
         let mount = leak(Box::new(device), 3).expect("a mount with a UUID");
         let volume = with_mount(crate::serve::VolumeFacts::default(), mount);
         (crate::context::DeviceState { volume, writer: None, open_counts: Default::default() }, ino)
+    }
+
+    /// **A READONLY attribute that nothing enforces is a claim, not a protection.**  The guest's probe caught
+    /// exactly that: `SetFileAttributes(READONLY)` succeeded, `GetFileAttributes` reported it, and a write to the
+    /// file went through.  NT answers `ACCESS_DENIED` for a write, a truncation and a delete on a read-only file,
+    /// and clearing the attribute has to restore all three.
+    #[test]
+    fn a_readonly_file_refuses_writes_truncation_and_delete() {
+        use crate::info::attribute;
+        let (mut state, ino) = rw_volume_with_file();
+        let set = |state: &mut crate::context::DeviceState, word: u32| {
+            let mut buffer = [0u8; crate::measured::BASIC_SIZE];
+            buffer[crate::measured::BASIC_ATTRIBUTES..crate::measured::BASIC_ATTRIBUTES + 4]
+                .copy_from_slice(&word.to_le_bytes());
+            set_basic(state, ino, &buffer).expect("SetFileAttributes");
+        };
+
+        set(&mut state, attribute::READONLY | attribute::ARCHIVE);
+        assert_eq!(
+            write(&mut state, ino, 0, b"x", false),
+            Err(status::STATUS_ACCESS_DENIED),
+            "a write to a read-only file"
+        );
+        assert_eq!(
+            set_end_of_file(&mut state, ino, 8),
+            Err(status::STATUS_ACCESS_DENIED),
+            "a truncation of a read-only file"
+        );
+        // The file was created by `rw_volume_with_file` as `f` in the root.
+        assert_eq!(
+            remove(&mut state, 3, b"f"),
+            Err(status::STATUS_ACCESS_DENIED),
+            "deleting a read-only file"
+        );
+        // Reading is still allowed: READONLY is not a lock.
+        let mut buffer = [0u8; 1];
+        assert!(read(&state, ino, 0, &mut buffer).is_ok(), "reading a read-only file");
+
+        // Clearing the attribute restores the write, the truncation and the delete.
+        set(&mut state, attribute::ARCHIVE);
+        write(&mut state, ino, 0, b"y", false).expect("a write once READONLY is cleared");
+        set_end_of_file(&mut state, ino, 4).expect("a truncation once READONLY is cleared");
+        remove(&mut state, 3, b"f").expect("a delete once READONLY is cleared");
     }
 
     /// **`SetFileAttributes` is no longer a lie.**  The driver used to answer success for HIDDEN and SYSTEM and

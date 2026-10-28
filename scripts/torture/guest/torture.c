@@ -1578,6 +1578,73 @@ static void rw_exercise(const wchar_t *dst)
         }
     }
 
+    /* 15a. **DOS attributes**, which installers set and then read back.  The driver accepted HIDDEN and SYSTEM
+     * and stored nothing for a while -- a success that was not true -- so the probe demands the round trip, and
+     * demands that READONLY actually refuses a write rather than merely being reported. */
+    {
+        wchar_t attr_path[PATH_CAP];
+        DWORD got;
+        join_path(attr_path, PATH_CAP, dst, "rw/attr.bin", 2);
+        h = rw_open_write(attr_path, CREATE_ALWAYS);
+        if (h == INVALID_HANDLE_VALUE) {
+            rw_note(0, "setattr-setup", "rw/attr.bin", "cannot create", (DWORD)GetLastError());
+        } else {
+            DWORD wrote = 0;
+            unsigned char a_byte = 0x5A;
+            WriteFile(h, &a_byte, 1, &wrote, NULL);
+            CloseHandle(h);
+            if (SetFileAttributesW(attr_path, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE)) {
+                got = GetFileAttributesW(attr_path);
+                if (got != INVALID_FILE_ATTRIBUTES &&
+                    (got & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE)) ==
+                        (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE)) {
+                    rw_note(1, "setattr-roundtrip", "rw/attr.bin",
+                            "HIDDEN and ARCHIVE come back from GetFileAttributes", 0);
+                } else {
+                    rw_note(0, "setattr-roundtrip", "rw/attr.bin",
+                            "HIDDEN or ARCHIVE did not survive the set", got);
+                }
+            } else {
+                rw_note(0, "setattr-hidden", "rw/attr.bin", "SetFileAttributes(HIDDEN) refused",
+                        (DWORD)GetLastError());
+            }
+            /* HIDDEN is presentation data: the file must still open by name, and it must still be listed. */
+            h = rw_open_write(attr_path, OPEN_EXISTING);
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+                rw_note(1, "hidden-not-invisible", "rw/attr.bin",
+                        "a hidden file still opens by name, as NT says it must", 0);
+            } else {
+                rw_note(0, "hidden-not-invisible", "rw/attr.bin",
+                        "a hidden file could not be opened -- HIDDEN is not a permission", 0);
+            }
+            /* READONLY must refuse a write, not merely be reported. */
+            if (SetFileAttributesW(attr_path, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE)) {
+                HANDLE ro = CreateFileW(attr_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, NULL);
+                if (ro == INVALID_HANDLE_VALUE) {
+                    DWORD why = GetLastError();
+                    if (why == ERROR_ACCESS_DENIED) {
+                        rw_note(1, "readonly-refuses-write", "rw/attr.bin",
+                                "a READONLY file refuses a write with ACCESS_DENIED", why);
+                    } else {
+                        rw_note(0, "readonly-refuses-write", "rw/attr.bin",
+                                "refused, but with the wrong status", why);
+                    }
+                } else {
+                    DWORD wrote = 0;
+                    unsigned char b = 0x11;
+                    if (WriteFile(ro, &b, 1, &wrote, NULL)) {
+                        rw_note(0, "readonly-refuses-write", "rw/attr.bin",
+                                "a READONLY file accepted a write", 0);
+                    }
+                    CloseHandle(ro);
+                }
+            }
+            SetFileAttributesW(attr_path, FILE_ATTRIBUTE_NORMAL);
+        }
+    }
+
     /* 15. **Timestamps**, which `CopyFile` and every build tool set. */
     {
         wchar_t stamp[PATH_CAP];
@@ -1672,7 +1739,7 @@ cleanup:
     {
         static const char *leftovers[] = {
             "rw/b.bin", "rw/c.bin", "rw/d.bin", "rw/copysrc.bin", "rw/copydst.bin",
-            "rw/temp-delete-on-close.bin", "rw/lock.bin", "rw/stamp.bin",
+            "rw/temp-delete-on-close.bin", "rw/lock.bin", "rw/stamp.bin", "rw/attr.bin",
             "rw/clock-a.bin", "rw/clock-b.bin",
         };
         size_t k;
