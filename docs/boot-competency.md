@@ -41,15 +41,28 @@ also kept all three equal after every single commit.  So either the guest exerci
 not, or **the reader and the writer share a convention that `fsck` does not** -- the consistent-but-wrong pair this
 project keeps meeting.  Only the reference can tell those apart, which is why the next attempt used `fsck`.
 
-That attempt hit a second defect, and it is on the critical path for Phase D: **`f2fsnt install` lays out a disk
-and formats a volume, and the volume it produces has no F2FS superblock at its own printed offset** -- `f2fsnt
-info` and `fsck.f2fs` both say so after extracting bytes `0x2200000..0xfe00000` from the image it just built, and
-its own `--verify` reported "no superblock copy carries the F2FS magic" before that.  `install` is the host tool
-that builds and populates a boot volume, so it cannot be left in that state, and until it is fixed it cannot serve
-as the host-side reproducer either.
+**`install` is not broken, and that claim was mine to retract.**  `--verify` means *verify only*: with it,
+`install` skips the formatting and the copy and checks the image it was given -- which was empty.  Without it,
+`f2fsnt install` builds a disk whose volume starts exactly where it says (`0x2200000`), formats it, copies the
+payload, and its own checks all pass.  A fabricated defect, from not reading a flag.
 
-Order of work in Phase A is therefore: fix `install`'s volume (it formats at the wrong offset or loses the write),
-use it to reproduce `[0x75]` against `fsck`, fix the SIT persistence, then the attributes and the full dataset.
+**And the host-built volume is clean under the reference:** `fsck.f2fs -f` on the extracted volume reports every
+check `[Ok]`, including `valid_block_count matching with CP [0x1a]`.
+
+So the reproducer had to be the writer's own pattern, and three increasingly faithful mimics were all clean under
+`fsck`:
+
+| mimic | result |
+| --- | --- |
+| our `format`, 26 files, one long-lived writer, one commit | clean |
+| `mkfs.f2fs` start, same, writer per request, commit per file | clean |
+| `mkfs.f2fs` start, **a writer per request with a commit per create, per 64 KiB write and per `SetEndOfFile`** | clean |
+
+The last one is the closest model of write-through, and it is `[Ok]` on every line.  The drift therefore comes
+from something the *driver* does that these do not, and the suspects are now specific rather than general: the
+read path a copy performs after each file, the commit `cleanup` makes on close, the clean-shutdown path, and
+`FILE_OVERWRITE_IF` (the trace shows the guest's copy using dispositions 2 and 5, where a recreate may free and
+re-allocate).  Host-measured, the copy pattern is sound; guest-only, it is not.
 | DOS attributes stored or refused | `COPY`/installers set them; silently dropping one is the class of defect that lands on the OS author | probe: `SetFileAttributes` → `GetFileAttributes` round trip |
 | the full dataset (326 files, ~10 MB) completes | a system volume holds far more than the 26-file subset | `scripts/torture/run.sh` without `--many`, `verify.py` pass |
 
