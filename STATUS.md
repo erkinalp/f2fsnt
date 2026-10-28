@@ -317,6 +317,49 @@ as one:
 * **A 32-bit ARM target** would *not* be covered by either table -- AAPCS32 has different alignment rules
   from i386 -- and would need its own.
 
+**Where a port's numbers must come from.**  The two tables in this tree are derived from **mingw's**
+DDK headers, because that is the only NT header set the host has a compiler for.  A LiberNT port must not
+inherit them: the authority is LiberNT's own `sdk/include/`, and measuring against it is a different
+procedure than this tree's tool assumes.  What that costs, measured while looking:
+
+* their headers are **not plain C**.  They carry `$if`/`$elseif`/`$endif`/`$include`/`$define`
+  directives, `$ULONG`-style annotations, and per-architecture `POINTER_64` definitions.  `gcc` cannot
+  consume them directly; the first line of `xdk/iotypes.h` is `$if (_WDMDDK_ || _NTDDK_)`.
+* they ship the preprocessor: `sdk/tools/hpp/hpp.c`, one file, builds with a single `gcc` invocation.
+  Its syntax is parenthesised -- `$define(_WDMDDK_)`, `$include(xdk/iotypes.h)` -- and the **driver** view
+  is `_WDMDDK_`, not `_NTDDK_`: with `_NTDDK_` a wrapper produces 1,288 lines and no `IO_STACK_LOCATION`;
+  with `_WDMDDK_` it produces 5,235 and the structure is there.
+* a hand-built wrapper gets as far as 6,675 expanded lines and then stops on the architecture defines
+  (`POINTER_64`) and the `$ULONG` annotations, which their own build supplies.  **The route that will work
+  is their build**, feeding the generated headers to a probe like `tools/nt-offsets/off.c` -- not a wrapper
+  maintained here.
+* their layouts are **per-architecture directories** (`xdk/amd64/`, `xdk/arm64/`, `xdk/arm/`), which is the
+  right shape for this problem and means the target's own table is a real artefact, not a flag:
+  `xdk/amd64/`, `xdk/arm/`, `xdk/arm64/`, `xdk/riscv64/` -- all four exist, so every target in the port has
+  its own ABI in the tree rather than one being retrofitted.
+
+**The one check that decides a RISC-V port: how wide is `long` there.**  LiberNT builds every
+architecture with the triple `${arch}-w64-mingw32` (`toolchain-clang.cmake`), which is the Windows ABI --
+**LLP64**, where `long` is four bytes -- and that is why x86, x86_64 and ARM64 can share one table.  RISC-V
+is the case with no Windows precedent, and two flags there pull in opposite directions: the triple says
+Windows/LLP64, while the build also passes `-mabi=lp64` (`sdk/cmake/clang.cmake:173`), which conventionally
+means `long` is eight.
+
+It matters because of one line in their headers: `xdk/ntbasedef.h:370` is
+`typedef unsigned long ULONG`, **unconditional** -- while `LONG`, four lines above, has an escape hatch,
+`#if defined(__ROS_LONG64__) typedef int LONG; #else typedef long LONG;`.  Nothing in their build defines
+`__ROS_LONG64__` (it appears only in `#ifndef` guards), so on a target where `long` is eight, `ULONG` doubles
+in width and every NT structure containing one changes shape -- `IRP`, `IO_STACK_LOCATION`,
+`OBJECT_ATTRIBUTES`, the `FILE_*_INFORMATION` bodies.  `LONG` would be four and `ULONG` eight, which is not a
+thing NT has ever allowed.
+
+So the check is one compiled line on the target --
+`printf("%zu %zu\n", sizeof(long), sizeof(ULONG))` -- and it has two outcomes: four and four, in which case
+the Windows ABI holds and a 64-bit table transfers as the LP64 argument predicts; or eight, in which case
+`ntbasedef.h:370` needs `unsigned int` under `__ROS_LONG64__` and that symbol needs defining for the target.
+A driver built against the wrong answer would not fail to compile: it would read every structure at the wrong
+offset, which is the exact failure the two measured tables exist to prevent.
+
 The part that is portable today is the core: `f2fs-core` is `no_std` + `forbid(unsafe_code)` with no
 dependencies, and the same crate already runs in the host tools and in the boot-stage reader.
 
