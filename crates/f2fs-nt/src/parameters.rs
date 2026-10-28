@@ -83,7 +83,20 @@ pub fn write_mode_from(value: Option<u32>) -> WriteMode {
 pub fn write_mode() -> WriteMode {
     // SAFETY: `read_dword` builds both names in this function's own `Vec`s, which outlive the call, and
     // `ZwQueryValueKey` is asked for a 16-byte buffer and told its length.
-    write_mode_from(unsafe { read_dword(PARAMETERS_KEY, WRITE_BACK_VALUE) })
+    let value = unsafe { read_dword(PARAMETERS_KEY, WRITE_BACK_VALUE) };
+    let mode = write_mode_from(value);
+    // **Say which mode this mount took, and why.**  The mode is otherwise invisible: a read that failed and a
+    // volume that was never configured produce the same behaviour, and telling them apart from outside needs
+    // timing -- while the driver's own log is already captured on the guest's serial line.  A line per mount
+    // is cheaper than an experiment per question.
+    let line: &[u8] = match value {
+        Some(1) => &b"f2fs.sys: write mode=write-back (parameter=1)\0"[..],
+        Some(_) => &b"f2fs.sys: write mode=write-through (parameter present, not 1)\0"[..],
+        None => &b"f2fs.sys: write mode=write-through (parameter absent or unreadable)\0"[..],
+    };
+    // SAFETY: a NUL-terminated byte string with no format arguments.
+    unsafe { ffi::DbgPrint(line.as_ptr().cast()) };
+    mode
 }
 
 /// The write mode on a host without a registry: write-through, which is what an unconfigured driver does.
