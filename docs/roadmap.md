@@ -174,9 +174,20 @@ write-back publishes correctly
 (`a_deferred_large_write_survives_cleanup`), while the guest writes in **64 KiB chunks**
 (`TORTURE.EXE in auto auto 65536 65536`), which is the case no test covers.
 
-So the next experiments, in order: the 64 KiB-chunk version of that host test; and reading the raw device
-blocks the published inode points at, to tell "never written" from "written somewhere else" -- those need
-different fixes and the image cannot distinguish them by inspection.
+Three host reproductions now pass under write-back: one 16 KiB write, four 16 KiB writes at successive
+offsets, and **the guest's own shape**, four 64 KiB writes (`several_deferred_writes_at_successive_offsets_survive_cleanup`,
+renamed to say what it does). Each ends in `cleanup` and a remount, and each publishes byte-exact content.
+
+So the driver's deferred-write path is not the failing thing at the level a host test can reach, and the guest
+failure has to be explained by what the host does not model. The most valuable anomaly in the run is not the
+digests: **`C:\STARTUP-IN.LOG` was empty** -- the copy-in tool produced no output at all, while the verifier
+found 26 entries with correct sizes. A tool that never logged is a tool that may never have run, and files
+whose sizes are right and whose bytes are zero are what a *create* leaves behind, not what a write leaves.
+
+So before another driver theory: run the **same 26-file dataset with `--write-mode 0`**. If it fails the same
+way, the harness is broken for this dataset (and the earlier passing rounds used a different one) and no part
+of the last two rounds' conclusion about write-back survives. If it passes, the driver is implicated and the
+next step is the raw-block read.
 
 Two facts that make this a real refactor rather than a rename:
 

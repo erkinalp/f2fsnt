@@ -2845,4 +2845,38 @@ mod tests {
         assert_eq!(n, payload.len(), "and the bytes with it");
         assert_eq!(buf, payload, "byte for byte");
     }
+
+    /// The guest's shape: **several** deferred writes at increasing offsets, then `cleanup`.
+    ///
+    /// The single-write version passes, and the guest writes 64 KiB per request at successive offsets, so the
+    /// difference between one write and four is exactly the untested variable.
+    #[test]
+    fn several_deferred_writes_at_successive_offsets_survive_cleanup() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        // **64 KiB exactly**: the guest's `TORTURE.EXE in auto auto 65536 65536`.
+        let chunk: alloc::vec::Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        for index in 0..4u64 {
+            write(&mut state, ino, index * chunk.len() as u64, &chunk, false)
+                .unwrap_or_else(|e| panic!("write {index}: {e}"));
+        }
+        cleanup(&mut state).expect("cleanup commits");
+
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        let inode = fresh.inode(ino).expect("inode");
+        let total = chunk.len() * 4;
+        assert_eq!(inode.size(), total as u64, "size published");
+        let mut buf = alloc::vec![0u8; total];
+        let n = fresh.read(&inode, 0, &mut buf).expect("read");
+        assert_eq!(n, total, "all bytes present");
+        for index in 0..4 {
+            let start = index * chunk.len();
+            assert_eq!(
+                &buf[start..start + chunk.len()],
+                &chunk[..],
+                "chunk {index} must survive"
+            );
+        }
+    }
 }
