@@ -65,12 +65,24 @@ pub const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 /// `FILE_OPEN_REPARSE_POINT`.
 pub const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-/// The flags ReactOS's I/O manager refuses alongside `FILE_DIRECTORY_FILE`.
+/// The flags ReactOS's I/O manager **allows** alongside `FILE_DIRECTORY_FILE`.
 ///
-/// From `ntoskrnl/io/iomgr/file.c`: a create that asks for a directory *and* for one of these is
-/// `STATUS_INVALID_PARAMETER`, because each of them describes a file the caller also says is not
-/// one.
-pub const INCOMPATIBLE_WITH_DIRECTORY: u32 = 0x0001_0000 // FILE_OPEN_FOR_FREE_SPACE_QUERY
+/// The rule is a **whitelist**, not a list of forbidden flags, and this constant used to be the latter --
+/// which refused combinations the kernel permits and the kernel itself sends.  From
+/// `ntoskrnl/io/iomgr/file.c:3007-3020`, a create that sets `FILE_DIRECTORY_FILE` without
+/// `FILE_NON_DIRECTORY_FILE` is `STATUS_INVALID_PARAMETER` when any bit **outside** this set is present.
+/// `FILE_OPEN_REPARSE_POINT` is in the set, and `IopOpenLinkOrRenameTarget` sends
+/// `FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT` (measured on the guest as
+/// options `0x200021`) for the directory a rename or a link targets -- so the old rule refused the very
+/// open every `MoveFileExW` makes, and then accepted it on ReactOS's retry.
+pub const ALLOWED_WITH_DIRECTORY: u32 = FILE_DIRECTORY_FILE
+    | FILE_SYNCHRONOUS_IO_ALERT
+    | FILE_SYNCHRONOUS_IO_NONALERT
+    | FILE_WRITE_THROUGH
+    | 0x0000_0004 // FILE_COMPLETE_IF_OPLOCKED
+    | FILE_OPEN_FOR_BACKUP_INTENT
+    | FILE_DELETE_ON_CLOSE
+    | 0x0001_0000 // FILE_OPEN_FOR_FREE_SPACE_QUERY
     | FILE_OPEN_BY_FILE_ID
     | 0x0000_8000 // FILE_NO_COMPRESSION
     | FILE_OPEN_REPARSE_POINT;
@@ -109,7 +121,13 @@ pub fn validate(disposition: u32, options: u32) -> core::result::Result<(), i32>
             return Err(status::STATUS_INVALID_PARAMETER);
         }
     }
-    if (options & FILE_DIRECTORY_FILE) != 0 && (options & INCOMPATIBLE_WITH_DIRECTORY) != 0 {
+    // The kernel's whitelist, modelled as one: with `FILE_DIRECTORY_FILE` set and
+    // `FILE_NON_DIRECTORY_FILE` clear, a bit outside the allowed set is `STATUS_INVALID_PARAMETER`
+    // (`ntoskrnl/io/iomgr/file.c:3007-3020`).
+    if (options & FILE_DIRECTORY_FILE) != 0
+        && (options & FILE_NON_DIRECTORY_FILE) == 0
+        && (options & !ALLOWED_WITH_DIRECTORY) != 0
+    {
         return Err(status::STATUS_INVALID_PARAMETER);
     }
     Ok(())
@@ -274,10 +292,25 @@ mod tests {
         for disposition in [FILE_CREATE, FILE_OPEN, FILE_OPEN_IF] {
             assert!(validate(disposition, FILE_DIRECTORY_FILE).is_ok());
         }
-        // `FILE_OPEN_REPARSE_POINT` cannot accompany a directory request.
+        // **`FILE_OPEN_REPARSE_POINT` *can* accompany a directory request** -- the kernel's whitelist
+        // includes it, and `IopOpenLinkOrRenameTarget` sends exactly `FILE_DIRECTORY_FILE |
+        // FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT` for the directory a rename targets.
+        // This assertion used to demand the refusal, and that refusal is what made every `MoveFileExW`
+        // take its retry path.
+        assert!(validate(FILE_OPEN_IF, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT).is_ok());
+        assert!(
+            validate(
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT
+            )
+            .is_ok(),
+            "the exact combination the guest measured: options 0x200021"
+        );
+        // A bit the kernel does not allow is still refused.
         assert_eq!(
-            validate(FILE_OPEN_IF, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT),
-            Err(status::STATUS_INVALID_PARAMETER)
+            validate(FILE_OPEN, FILE_DIRECTORY_FILE | 0x0080_0000),
+            Err(status::STATUS_INVALID_PARAMETER),
+            "a flag outside the whitelist"
         );
         // Both type flags together is *not* this rule's business: ReactOS skips it then, and so
         // does this driver, rather than inventing a stricter one.

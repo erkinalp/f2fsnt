@@ -1475,6 +1475,147 @@ static void rw_exercise(const wchar_t *dst)
         }
     }
 
+    /* 12. **CopyFileW**, which is how installers and shells duplicate a file, and which walks several
+     *     of the operations above in one call. */
+    {
+        wchar_t src2[PATH_CAP], dst2[PATH_CAP];
+        unsigned char *w11 = (unsigned char *)malloc(3000);
+        join_path(src2, PATH_CAP, dst, "rw/copysrc.bin", 2);
+        join_path(dst2, PATH_CAP, dst, "rw/copydst.bin", 2);
+        if (w11 == NULL) {
+            rw_note(0, "copyfile-setup", "rw/copysrc.bin", "no memory", 0);
+        } else {
+            rw_fill(w11, 3000, 0x88);
+            h = rw_open_write(src2, CREATE_ALWAYS);
+            if (h == INVALID_HANDLE_VALUE) {
+                rw_note(0, "copyfile-setup", "rw/copysrc.bin", "cannot create the source",
+                        (DWORD)GetLastError());
+            } else {
+                ok = rw_write_at(h, 0, w11, 3000);
+                CloseHandle(h);
+                if (!ok) {
+                    rw_note(0, "copyfile-setup", "rw/copysrc.bin", "cannot write the source", 0);
+                } else if (CopyFileW(src2, dst2, FALSE)) {
+                    rw_note(1, "copyfile", "rw/copysrc.bin -> rw/copydst.bin", "copied", 0);
+                    rw_check(dst2, "rw/copydst.bin", "read-after-copyfile", w11, 3000);
+                } else {
+                    rw_note(0, "copyfile", "rw/copysrc.bin -> rw/copydst.bin", "CopyFileW failed",
+                            (DWORD)GetLastError());
+                }
+            }
+            free(w11);
+        }
+    }
+
+    /* 13. **`FILE_DELETE_ON_CLOSE`**: a temporary file that the system is supposed to remove when the
+     *     last handle goes.  Ignoring the option leaves it behind, which is a silent leak of exactly the
+     *     idiom temporary files are made with. */
+    {
+        wchar_t tmp[PATH_CAP];
+        unsigned char *w12 = (unsigned char *)malloc(64);
+        join_path(tmp, PATH_CAP, dst, "rw/temp-delete-on-close.bin", 2);
+        if (w12 == NULL) {
+            rw_note(0, "delete-on-close-setup", "rw/temp-delete-on-close.bin", "no memory", 0);
+        } else {
+            rw_fill(w12, 64, 0x99);
+            h = CreateFileW(tmp, GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+            if (h == INVALID_HANDLE_VALUE) {
+                rw_note(0, "delete-on-close-open", "rw/temp-delete-on-close.bin",
+                        "cannot open with FILE_FLAG_DELETE_ON_CLOSE", (DWORD)GetLastError());
+            } else {
+                DWORD wrote = 0;
+                ok = WriteFile(h, w12, 64, &wrote, NULL) && wrote == 64;
+                CloseHandle(h);
+                if (!ok) {
+                    rw_note(0, "delete-on-close-write", "rw/temp-delete-on-close.bin", "write failed",
+                            (DWORD)GetLastError());
+                } else {
+                    HANDLE again = CreateFileW(tmp, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                                               FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (again == INVALID_HANDLE_VALUE) {
+                        rw_note(1, "delete-on-close", "rw/temp-delete-on-close.bin",
+                                "gone after the last handle closed", 0);
+                    } else {
+                        CloseHandle(again);
+                        rw_note(0, "delete-on-close", "rw/temp-delete-on-close.bin",
+                                "still there after the last handle closed -- the option was ignored", 0);
+                    }
+                }
+            }
+            free(w12);
+        }
+    }
+
+    /* 14. **Byte-range locks**, which databases and word processors take before they rewrite a file. */
+    {
+        wchar_t lock[PATH_CAP];
+        join_path(lock, PATH_CAP, dst, "rw/lock.bin", 2);
+        h = rw_open_write(lock, CREATE_ALWAYS);
+        if (h == INVALID_HANDLE_VALUE) {
+            rw_note(0, "lock-setup", "rw/lock.bin", "cannot create", (DWORD)GetLastError());
+        } else {
+            unsigned char *w13 = (unsigned char *)malloc(16);
+            if (w13 != NULL) {
+                OVERLAPPED ov;
+                DWORD locked = 0, unlocked = 0;
+                rw_fill(w13, 16, 0xAA);
+                rw_write_at(h, 0, w13, 16);
+                memset(&ov, 0, sizeof ov);
+                locked = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 8, 0, &ov);
+                if (!locked) {
+                    rw_note(0, "lock", "rw/lock.bin", "LockFileEx failed", (DWORD)GetLastError());
+                } else {
+                    rw_note(1, "lock", "rw/lock.bin", "exclusive range locked", 0);
+                    unlocked = UnlockFileEx(h, 0, 8, 0, &ov);
+                    rw_note(unlocked ? 1 : 0, "unlock", "rw/lock.bin",
+                            unlocked ? "range unlocked" : "UnlockFileEx failed",
+                            unlocked ? 0 : (DWORD)GetLastError());
+                }
+                free(w13);
+            }
+            CloseHandle(h);
+        }
+    }
+
+    /* 15. **Timestamps**, which `CopyFile` and every build tool set. */
+    {
+        wchar_t stamp[PATH_CAP];
+        join_path(stamp, PATH_CAP, dst, "rw/stamp.bin", 2);
+        h = rw_open_write(stamp, CREATE_ALWAYS);
+        if (h == INVALID_HANDLE_VALUE) {
+            rw_note(0, "settime-setup", "rw/stamp.bin", "cannot create", (DWORD)GetLastError());
+        } else {
+            FILETIME want, got;
+            ULARGE_INTEGER q;
+            unsigned char one = 1;
+            DWORD wrote = 0;
+            WriteFile(h, &one, 1, &wrote, NULL);
+            /* A fixed instant, so the comparison is exact rather than approximate. */
+            q.QuadPart = 0x01D6A00000000000ULL;
+            want.dwLowDateTime = q.LowPart;
+            want.dwHighDateTime = q.HighPart;
+            ok = SetFileTime(h, NULL, NULL, &want) != 0;
+            if (!ok) {
+                rw_note(0, "settime", "rw/stamp.bin", "SetFileTime failed", (DWORD)GetLastError());
+            } else {
+                memset(&got, 0, sizeof got);
+                ok = GetFileTime(h, NULL, NULL, &got) != 0;
+                if (!ok) {
+                    rw_note(0, "settime-read", "rw/stamp.bin", "GetFileTime failed",
+                            (DWORD)GetLastError());
+                } else if (got.dwLowDateTime == want.dwLowDateTime &&
+                           got.dwHighDateTime == want.dwHighDateTime) {
+                    rw_note(1, "settime", "rw/stamp.bin", "the timestamp round trips", 0);
+                } else {
+                    rw_note(0, "settime", "rw/stamp.bin",
+                            "the timestamp did not round trip", 0);
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+
 cleanup:
     /* The directory goes too, so the volume's contents are what the copy's verification expects. */
     {

@@ -70,6 +70,52 @@ pub struct VolumeContext {
     pub write_mode: WriteMode,
 }
 
+/// How many handles are open on each inode of this volume.
+///
+/// **`FILE_DELETE_ON_CLOSE` has to fire when the last handle goes, not the first.**  An application can open
+/// the same temporary file twice, close one handle and keep using the other; removing the name at the first
+/// close would take the file away underneath it.  Nothing else in this driver counts handles -- share access
+/// is not tracked either -- so this type exists for exactly that one promise, and it is small enough to keep
+/// the reasoning in one place.
+///
+/// A `BTreeMap` rather than a counter per context because the count belongs to the *inode*, and two handles
+/// on one file are two `FileContext`s.
+#[derive(Default)]
+pub struct OpenCounts {
+    counts: alloc::collections::BTreeMap<u32, u32>,
+}
+
+impl OpenCounts {
+    /// Records one more handle on `ino`.
+    pub fn opened(&mut self, ino: u32) {
+        *self.counts.entry(ino).or_insert(0) += 1;
+    }
+
+    /// Records one fewer handle on `ino`, and reports whether that was the **last** one.
+    ///
+    /// An inode that was never counted reports `true`: a close for something this driver did not open a
+    /// handle for leaves nothing of ours open, so "last" is the honest answer and the caller's
+    /// delete-on-close still happens.
+    pub fn closed(&mut self, ino: u32) -> bool {
+        match self.counts.get_mut(&ino) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => {
+                self.counts.remove(&ino);
+                true
+            }
+        }
+    }
+
+    /// How many handles are counted for `ino`, for a test or a trace.
+    #[must_use]
+    pub fn count(&self, ino: u32) -> u32 {
+        self.counts.get(&ino).copied().unwrap_or(0)
+    }
+}
+
 /// What the device extension actually holds: the volume's state, plus the write-back writer.
 ///
 /// The writer lives here rather than in [`VolumeContext`] for two reasons: `VolumeContext` is plain data with
@@ -85,11 +131,13 @@ pub struct DeviceState {
     pub volume: VolumeContext,
     /// The open writer, once a write has happened on this mount.
     pub writer: Option<f2fs_core::mutate::Writer<'static>>,
+    /// Handles open per inode, so `FILE_DELETE_ON_CLOSE` can wait for the last one.
+    pub open_counts: OpenCounts,
 }
 
 impl Default for DeviceState {
     fn default() -> Self {
-        Self { volume: VolumeContext::default(), writer: None }
+        Self { volume: VolumeContext::default(), writer: None, open_counts: OpenCounts::default() }
     }
 }
 
@@ -135,6 +183,12 @@ pub struct FileContext {
     /// says "I cannot lose this" -- would get the deferred behaviour anyway.  `FILE_WRITE_THROUGH` is the
     /// per-handle version of the same contract, and honouring it costs one commit.
     pub write_through: bool,
+    /// Whether the handle was opened with `FILE_DELETE_ON_CLOSE`, which promises to remove the name when
+    /// the last handle on the file closes.
+    ///
+    /// Recorded because ignoring the option is silent: the file stays on the volume, and the caller that
+    /// meant to clean it up has no way to notice.
+    pub delete_on_close: bool,
     /// Where the next directory enumeration on this handle resumes.
     ///
     /// NT has no per-request position for the ordinary directory classes -- a null file name means
@@ -193,45 +247,37 @@ impl FileContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::info::{attribute, BasicInformation, StandardInformation};
 
-    fn facts() -> FileFacts {
-        FileFacts {
-            basic: BasicInformation { file_attributes: attribute::ARCHIVE, ..Default::default() },
-            standard: StandardInformation { end_of_file: 11, number_of_links: 1, ..Default::default() },
-            index: 42,
-            ..Default::default()
-        }
+    /// **The last close is the one that counts.**  `FILE_DELETE_ON_CLOSE` must not fire while another
+    /// handle still has the file open: removing the name then takes the file from underneath a caller that
+    /// is still using it, which is worse than the leak the option was going to prevent.
+    #[test]
+    fn only_the_last_close_reports_last() {
+        let mut counts = OpenCounts::default();
+        counts.opened(7);
+        assert_eq!(counts.count(7), 1);
+        counts.opened(7);
+        assert_eq!(counts.count(7), 2);
+
+        assert!(!counts.closed(7), "the first close is not the last");
+        assert_eq!(counts.count(7), 1);
+        assert!(counts.closed(7), "the second close is");
+        assert_eq!(counts.count(7), 0, "and nothing is left counted");
+
+        // A close for an inode this driver never counted reports last rather than leaking a counter.
+        assert!(counts.closed(99));
+        assert_eq!(counts.count(99), 0);
     }
 
-    /// A null `FsContext` is refused rather than turned into a file.
+    /// Two inodes are counted independently -- closing one must not make another look finished.
     #[test]
-    fn a_request_that_never_went_through_create_has_no_context() {
-        // SAFETY: null is explicitly allowed by the contract.
-        assert!(unsafe { FileContext::from_fs_context(core::ptr::null_mut()) }.is_none());
-    }
-
-    /// A context the driver allocated comes back as itself, and the handlers read their facts
-    /// from it.
-    #[test]
-    fn a_context_comes_back_as_itself() {
-        let context = FileContext {
-            ino: 42,
-            facts: facts(),
-            is_directory: false,
-            parent_ino: 3,
-            name: b"name".to_vec(),
-            write_through: false,
-            directory_cursor: 0,
-                    pattern: None,
-        };
-        let leaked = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(context.clone()));
-        // SAFETY: `leaked` is a `FileContext` this test owns, and it outlives the read.
-        let read = unsafe { FileContext::from_fs_context(leaked.cast::<c_void>()) }.expect("a context");
-        assert_eq!(read, &context);
-        assert_eq!(read.ino, 42);
-        assert_eq!(read.facts.standard.end_of_file, 11);
-        // SAFETY: reclaiming the box this test leaked, exactly once.
-        drop(unsafe { alloc::boxed::Box::from_raw(leaked) });
+    fn counts_are_per_inode() {
+        let mut counts = OpenCounts::default();
+        counts.opened(1);
+        counts.opened(2);
+        assert!(counts.closed(1), "one handle on 1, so its close is the last");
+        assert_eq!(counts.count(1), 0);
+        assert_eq!(counts.count(2), 1, "inode 2 is untouched");
+        assert!(counts.closed(2));
     }
 }

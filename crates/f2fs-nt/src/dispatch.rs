@@ -347,6 +347,10 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // `FILE_WRITE_THROUGH` is the per-handle promise that a write is durable when it returns, and it
         // outranks the volume's mode: write-back defers only writes that nobody asked to be durable.
         write_through: (options & crate::create::FILE_WRITE_THROUGH) != 0,
+        // `FILE_DELETE_ON_CLOSE`: the file goes when its **last** handle does, which is why this driver
+        // counts handles at all (`context::OpenCounts`).  Ignoring the option leaves a temporary file
+        // behind, silently, in the one idiom temporary files are made with.
+        delete_on_close: (options & crate::create::FILE_DELETE_ON_CLOSE) != 0,
         // A fresh handle's directory scan starts at the beginning, with no filter.
         directory_cursor: 0,
         pattern: None,
@@ -358,6 +362,8 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // follows the context or the completion itself.
     if !skip_context {
         unsafe { (*file).set_fs_context(context.cast()) };
+        // One more handle on this inode, so `FILE_DELETE_ON_CLOSE` can tell the last close from the first.
+        state.open_counts.opened(outcome.ino);
         {
             use core::fmt::Write;
             let mut line = crate::allocator::PanicBuffer::new();
@@ -504,26 +510,64 @@ match crate::perform::read(state, context.ino, offset, buffer) {
 
 /// Serves `IRP_MJ_CLEANUP`: the handle is closing, and this is the last chance to act on it.
 ///
-/// It has **nothing to do here**, and that is a consequence of two choices made earlier rather than an
-/// omission.  `FileDispositionInformation` deletes *immediately* -- NT's "delete on close" is satisfied
-/// the moment the name goes, because the open handle holds the inode rather than the dentry -- so no
-/// deletion is pending at cleanup.  And share access is not tracked, so there is nothing to release.
-/// Both are recorded in `docs/nt-integration.md` as the things a share-aware create would change; when
-/// either exists, this is the handler that would grow.
+/// It used to answer success and do nothing, with three reasons recorded here for why that was fine.  Two
+/// of those reasons stopped being true:
 ///
-/// A third reason is `WriteMode::WriteBack`: it keeps one writer for the mount's lifetime and commits at
-/// flush and shutdown, so a close would have to commit it here (`perform::cleanup` is that call).  It is
-/// not called because write-back is not selectable, and it is not selectable because it is only safe once
-/// every mutating path shares that one writer -- which the create path does not.  When both are true, this
-/// handler grows a commit.
+/// * **write-back is selectable now**, and measured (26 of 26 files in, reboot, 26 of 26 out, every digest
+///   matching), so a close has to publish what the mount's one writer still holds -- `perform::cleanup` is
+///   that commit, and this handler calls it;
+/// * **`FILE_DELETE_ON_CLOSE` is a create option, not a disposition request**, so no
+///   `FileDispositionInformation` ever arrives to do the work.  Ignoring the option leaves the file on the
+///   volume and the caller with no way to notice.  `context::OpenCounts` exists so the deletion happens on
+///   the *last* close: an application can hold two handles and close one, and removing the name then would
+///   take the file away from the handle still using it.
+///
+/// What is still true is that share access is not tracked, and that `FileDispositionInformation` deletes
+/// immediately, so the file it names is already gone by the time a handle closes.
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP`.
-unsafe extern "system" fn cleanup(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the caller is the I/O manager.
-    let Some((irp, _stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
+    let context = unsafe { FileContext::from_fs_context(file_context_of(stack)) };
+    let (ino, delete_on_close, parent_ino, name) = match &context {
+        Some(context) => (
+            context.ino,
+            context.delete_on_close,
+            context.parent_ino,
+            context.name.clone(),
+        ),
+        None => (0, false, 0, Vec::new()),
+    };
+    if let Some(state) = unsafe { device_state_of(device) } {
+        let last = ino == 0 || state.open_counts.closed(ino);
+        // **A pending delete happens here, on the last close.**  `FileDispositionInformation` deletes
+        // immediately (an open handle holds the inode, not the dentry), but `FILE_DELETE_ON_CLOSE` is a
+        // *create* option and no disposition request ever follows it, so this is the only place it can
+        // happen.  The name may already be gone -- a caller can delete it explicitly as well -- so
+        // `NotFound` is not a failure.
+        if last && delete_on_close {
+            match crate::perform::remove(state, parent_ino, &name) {
+                Ok(()) | Err(ffi::STATUS_OBJECT_NAME_NOT_FOUND) | Err(ffi::STATUS_OBJECT_PATH_NOT_FOUND) => {}
+                Err(status) => {
+                    crate::perform::trace_num(
+                        "cleanup: delete-on-close-failed",
+                        u32::try_from(status & 0xffff).unwrap_or(0xffff),
+                    );
+                }
+            }
+        }
+        // Write-back keeps one writer for the mount's lifetime; the close is the last chance to publish
+        // what is still in its log, so it commits here.
+        if let Err(status) = crate::perform::cleanup(state) {
+            crate::perform::trace_num("cleanup: commit-failed", 1);
+            irp::finish(irp, status, 0);
+            return status;
+        }
+    }
     irp::finish(irp, ffi::STATUS_SUCCESS, 0);
     ffi::STATUS_SUCCESS
 }
@@ -1802,6 +1846,7 @@ unsafe extern "system" fn mount_body(
                     write_mode: crate::parameters::write_mode(),
                 },
                 writer: None,
+                open_counts: Default::default(),
             },
         );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.

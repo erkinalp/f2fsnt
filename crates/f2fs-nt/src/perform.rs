@@ -1576,6 +1576,7 @@ mod tests {
         let mut state = crate::context::DeviceState {
             volume: with_mount(crate::serve::VolumeFacts::default(), mount),
             writer: None,
+            open_counts: Default::default(),
         };
         state.volume.read_only = true;
 
@@ -1979,7 +1980,7 @@ mod tests {
 
     /// The writable view of `volume()`: the same volume with an empty writer slot.
     fn state() -> crate::context::DeviceState {
-        crate::context::DeviceState { volume: volume(), writer: None }
+        crate::context::DeviceState { volume: volume(), writer: None, open_counts: Default::default() }
     }
 
     /// A formatted volume, mounted, with a directory to create in.
@@ -2011,7 +2012,7 @@ mod tests {
         };
         let mount = leak(Box::new(device), 3).expect("a mount with a UUID");
         let volume = with_mount(crate::serve::VolumeFacts::default(), mount);
-        (crate::context::DeviceState { volume, writer: None }, ino)
+        (crate::context::DeviceState { volume, writer: None, open_counts: Default::default() }, ino)
     }
 
     /// The same volume and file, **in write-back mode**.
