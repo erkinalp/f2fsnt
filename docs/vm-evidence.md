@@ -4242,8 +4242,11 @@ What is open **as of the seventh round (2026-10-28)**:
 * **Reads larger than one buffer.**  The largest file read through the driver on a guest is 6050 bytes; a
   read that crosses a 64 KiB boundary or spans many blocks is unmeasured.
 * **Deletes that are hard.**  A non-empty directory, a read-only file, and a file another handle holds open
-  are all untested.  So is `FileRenameInformation`, which is **refused** because
-  `FILE_RENAME_INFORMATION` is not declared in the headers this project measures against.
+  are all untested.  `FileRenameInformation` was **refused** until `26c0908`, on the claim that
+  `FILE_RENAME_INFORMATION` "is not declared in the headers this project measures against" -- which is
+  false: `ddk/ntifs.h:3125` declares it, `ntddk.h` (the one header the offsets probe included) does not,
+  and nobody checked.  The class is served now and the structure is measured like the rest; **no guest has
+  run a rename**, so the served path is host-tested only.
 * **A volume that takes a create-with-content and an in-place overwrite in one session** and is then handed
   to `fsck.f2fs`.  Each has been done separately and each left the volume clean; the combination is the
   round nobody has run.
