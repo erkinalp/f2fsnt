@@ -158,7 +158,8 @@ it is a claim.
   * a pattern matching **nothing** answered `STATUS_NO_MORE_FILES` where Win32 wants
     `ERROR_FILE_NOT_FOUND`; fixed in `7eacca4` by the reference's rule -- an initial query that returns
     nothing is `STATUS_NO_SUCH_FILE`, a later one is `STATUS_NO_MORE_FILES`
-    (`fastfat/dirctrl.c:797-815`) -- and **awaiting its boot**;
+    (`fastfat/dirctrl.c:797-815`) -- and **confirmed in both directions from one boot**: a non-matching
+    `FindFirstFile` gives `GetLastError()` 2, and a continuation that runs dry still gives 18;
   * a first query with `FileName = NULL`, which NT defines as "no filter", was read as an empty pattern and
     returned nothing -- a zero-length pattern matches no name.  Fixed in `27fd6e8`: a zeroed slot means no
     filter, which is the same test in both layouts (an embedded non-empty name has a non-zero `Length`, an
