@@ -83,6 +83,32 @@ already do.
 | fill the volume until ENOSPC, then verify what was written | owed |
 | **power loss mid-write** (kill QEMU), then check what recovery leaves | owed |
 
+## Running the same round against LiberNT
+
+LiberNT publishes **no bootable image** -- its GitHub releases are payload packages (an FFmpeg codec
+set, Mesa/LLVMpipe), not an OS ISO -- so the round against it starts with building it.  Measured on
+2026-10-28 on this host (GCC 13, i386, debug):
+
+* `sdk/include/xdk/iotypes.h` does not compile: a **flexible array member inside a union**
+  (`STORAGE_QUERY_DEPENDENT_VOLUME_LEV1_ENTRY Levv1Depends[]`).  GNU C rejects it; MSVC accepts it, which
+  is why the tree built for them.  `[1]` is the fix.
+* with that fixed, `-Werror` (debug builds only, `sdk/cmake/gcc.cmake`) meets a warning GCC 13 added --
+  `-Wold-style-declaration` in `psdk/ks.h` -- so the build stops with warnings-as-errors.
+* and **this host is flaky under load**: GCC 13 took an internal compiler error on
+  `dll/cpl/sysdm/virtmem.c`, which compiled fine on an immediate single-object retry.  The build is
+  therefore run as a retry loop rather than a single `ninja`; the same machine has produced a
+  one-off bit flip in a written file and a transient rustc SIGSEGV, so a retry is the method, not a
+  workaround for something suspicious.
+
+Both source fixes are **local to the checkout** and are not an upstream proposal.  They are worth
+reporting to LiberNT, because a GCC build of their own tree hits them.
+
+Once `bootcd.iso` exists, the round is the same three volumes, the same probe and the same verifier.
+The extra steps are: copy `f2fs.sys` in, `sc create f2fs type= filesystem start= boot`, and see whether
+LiberNT's mount path behaves like ReactOS's.  The driver's 17 `ntoskrnl` imports were already checked
+against **LiberNT's own `ntoskrnl.spec`** (`SeAccessCheck@40`, the `Se*SubjectContext` pair,
+`IoGetFileObjectGenericMapping`), so the link side is de-risked; loading it is what has never happened.
+
 ## What exists, and what is owed
 
 * `make-dataset.py` -- **done**, with `--self-test` (determinism plus manifest agreement).
