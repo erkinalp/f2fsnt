@@ -173,6 +173,19 @@ pub const READ_LENGTH: usize = 8;
 /// Measured: `read_offset`.
 pub const READ_OFFSET: usize = 24;
 
+/// Measured: `rename_replace`: `FILE_RENAME_INFORMATION.ReplaceIfExists`, which is first in the
+/// structure and therefore zero.
+pub const RENAME_REPLACE: usize = 0;
+
+/// Measured: `rename_root`.
+pub const RENAME_ROOT: usize = 8;
+
+/// Measured: `rename_length`.
+pub const RENAME_LENGTH: usize = 16;
+
+/// Measured: `rename_name`.
+pub const RENAME_NAME: usize = 20;
+
 /// Measured: `setfile_class`.
 pub const SETFILE_CLASS: usize = 16;
 

@@ -285,6 +285,22 @@ off_setfile_length:
 	.align 8
 off_setfile_class:
 	.quad	16
+	.globl	off_rename_replace
+	.align 8
+off_rename_replace:
+	.space 8
+	.globl	off_rename_root
+	.align 8
+off_rename_root:
+	.quad	8
+	.globl	off_rename_length
+	.align 8
+off_rename_length:
+	.quad	16
+	.globl	off_rename_name
+	.align 8
+off_rename_name:
+	.quad	20
 	.globl	off_eof_size
 	.align 8
 off_eof_size:

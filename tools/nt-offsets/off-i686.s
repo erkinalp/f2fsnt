@@ -352,6 +352,25 @@ _off_setfile_length:
 _off_setfile_class:
 	.long	8
 	.long	0
+	.globl	_off_rename_replace
+	.align 8
+_off_rename_replace:
+	.space 8
+	.globl	_off_rename_root
+	.align 8
+_off_rename_root:
+	.long	4
+	.long	0
+	.globl	_off_rename_length
+	.align 8
+_off_rename_length:
+	.long	8
+	.long	0
+	.globl	_off_rename_name
+	.align 8
+_off_rename_name:
+	.long	12
+	.long	0
 	.globl	_off_eof_size
 	.align 8
 _off_eof_size:

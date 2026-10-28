@@ -42,6 +42,8 @@ pub const FILE_EA_INFORMATION: u32 = 7;
 pub const FILE_ACCESS_INFORMATION: u32 = 8;
 /// `FileNameInformation`.
 pub const FILE_NAME_INFORMATION: u32 = 9;
+/// `FileRenameInformation` -- measured `0x0a` from the DDK, and the class a rename sends.
+pub const FILE_RENAME_INFORMATION: u32 = 10;
 /// `FileDispositionInformation`.
 pub const FILE_DISPOSITION_INFORMATION: u32 = 13;
 /// `FileDispositionInformationEx` -- the class a modern caller sends.

@@ -346,6 +346,77 @@ pub const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
 /// `DACL_SECURITY_INFORMATION`.
 pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 
+/// Renames a name within the volume, which is `FileRenameInformation`.
+///
+/// The **old** name is the handle's own -- `parent_ino` and `name` were captured when the handle was
+/// opened, because deleting and renaming both need the *name* rather than the inode.  The **new** one is
+/// the path the caller put in the structure, absolute from the volume root.
+///
+/// `replace_if_exists` is `FILE_RENAME_INFORMATION.ReplaceIfExists`: when it is clear, an existing target
+/// is `STATUS_OBJECT_NAME_COLLISION` rather than a silent overwrite.  The core's `Writer::rename` moves the
+/// dentry; the policy belongs here, where the caller's flag is known.
+///
+/// # Errors
+/// The mapped status of whatever refuses: a missing old or new parent, a target that exists and may not be
+/// replaced, a name that is too long, or an I/O failure.
+pub fn rename(
+    volume: &VolumeContext,
+    old_parent: u32,
+    old_name: &[u8],
+    new_path: &str,
+    replace_if_exists: bool,
+) -> core::result::Result<(), i32> {
+    // Serialised against every other request on this volume; released on return.
+    let _held = crate::gate::enter();
+    require_writable(volume)?;
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let (new_parent_path, new_name) = split(new_path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
+    let new_name = new_name.as_bytes();
+    if new_name.is_empty() {
+        return Err(status::STATUS_OBJECT_NAME_INVALID);
+    }
+    if new_name.len() > f2fs_core::layout::F2FS_NAME_LEN {
+        return Err(status::STATUS_NAME_TOO_LONG);
+    }
+    // The new parent, which must exist and must be a directory -- the same two checks `create` makes.
+    let new_parent = {
+        let fs = mount.open()?;
+        let parent = match fs.lookup_path(new_parent_path) {
+            Ok(inode) => inode,
+            Err(Error::NotFound) => return Err(status::STATUS_OBJECT_PATH_NOT_FOUND),
+            Err(error) => return Err(map_error(error)),
+        };
+        if !parent.is_dir() {
+            return Err(status::STATUS_NOT_A_DIRECTORY);
+        }
+        parent.ino
+    };
+    // **Replace is the caller's decision, not a default.**  `MoveFile` without `MOVEFILE_REPLACE_EXISTING`
+    // clears the flag, and overwriting anyway would destroy a file the caller never named.
+    let target_exists = {
+        let fs = mount.open()?;
+        fs.lookup_path(new_path).is_ok()
+    };
+    if target_exists && !replace_if_exists {
+        return Err(status::STATUS_OBJECT_NAME_COLLISION);
+    }
+    let mut writer = open_writer(mount.device()).map_err(map_error)?;
+    if target_exists {
+        // The core refuses to overwrite ("the new name is already in use") rather than guessing, so a
+        // replacing rename is an **unlink and a rename in one writer session**.  That pair is atomic from a
+        // reader's point of view because there is exactly one commit at the end: if the rename fails, this
+        // function returns before committing and the unlink is never published.
+        writer.unlink(new_parent, new_name).map_err(map_error)?;
+    }
+    writer
+        .rename(old_parent, old_name, new_parent, new_name)
+        .map_err(map_error)?;
+    writer.commit().map_err(map_error)?;
+    Ok(())
+}
+
 /// Applies a security descriptor to an inode.
 ///
 /// `information` is the request's `SECURITY_INFORMATION` mask, and **only the parts it names are written**:
@@ -2163,5 +2234,37 @@ mod tests {
             "a new directory still has `.` and `..`, so its first query succeeds"
         );
         assert!(sub.information > 0, "and returns them");
+    }
+
+    /// A rename moves the name, refuses a collision it was not asked to replace, and replaces on request.
+    ///
+    /// This is `FileRenameInformation`, which the driver used to refuse because a paragraph claimed the
+    /// structure was not declared.  It is (`ddk/ntifs.h:3125`), and the core's `rename` was already tested,
+    /// so the NT layer's job is the policy: `ReplaceIfExists` is the caller's decision and a clear flag must
+    /// not overwrite a file the caller never named.
+    #[test]
+    fn a_rename_moves_a_name_and_replaces_only_when_told_to() {
+        let state = state();
+        for name in ["/one.txt", "/two.txt"] {
+            let (action, step) = crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, name).expect("resolve").0)
+                .expect("a decision");
+            create(&state, name, action, step, 0).expect("create");
+        }
+        let before = resolve(&state, "/one.txt").expect("resolve").1;
+
+        // Move it, keeping the inode: a rename is not a copy.
+        rename(&state.volume, 3, b"one.txt", "/renamed.txt", false).expect("rename");
+        assert_eq!(resolve(&state, "/one.txt").expect("resolve").0, Presence::Missing, "the old name is gone");
+        assert_eq!(resolve(&state, "/renamed.txt").expect("resolve").1, before, "the same inode moved");
+
+        // A target that exists is a collision when the caller did not ask to replace it.
+        let collision = rename(&state.volume, 3, b"renamed.txt", "/two.txt", false);
+        assert_eq!(collision, Err(status::STATUS_OBJECT_NAME_COLLISION), "no silent overwrite");
+        assert_eq!(resolve(&state, "/two.txt").expect("resolve").1 != before, true, "and it is untouched");
+
+        // Asked to replace, it replaces.
+        rename(&state.volume, 3, b"renamed.txt", "/two.txt", true).expect("replace");
+        assert_eq!(resolve(&state, "/renamed.txt").expect("resolve").0, Presence::Missing);
+        assert_eq!(resolve(&state, "/two.txt").expect("resolve").1, before, "the moved inode took the name");
     }
 }

@@ -541,10 +541,16 @@ unsafe extern "system" fn flush_buffers(device: Pvoid, irp_ptr: Pvoid) -> NTSTAT
 /// * `FileDispositionInformationEx` -- a dword of flags, which is a different payload from the byte above
 ///   and is why they are separate arms.
 ///
-/// `FileRenameInformation` is **refused with a reason**: its structure, `FILE_RENAME_INFORMATION`, is
-/// not declared in the mingw DDK headers this project measures against, and every structure here is
-/// measured rather than recalled.  A rename lands when its layout can be measured from a header that
-/// declares it, which is the same standard `STATUS_WRONG_VOLUME`'s value and `i_blocks`'s rule meet.
+/// `FileRenameInformation` is **served**, and the paragraph that used to sit here said it was refused
+/// "because its structure, `FILE_RENAME_INFORMATION`, is not declared in the mingw DDK headers this project
+/// measures against".  That was **false**: `ddk/ntifs.h:3125` declares it, and `ntddk.h` -- the header this
+/// probe includes -- does not, which is where the claim came from.  The offsets are measured like every
+/// other structure here (0, 4/8, 8/16, 12/20), and the core has had a tested `rename` all along, so the
+/// class now moves a dentry instead of returning `STATUS_INVALID_INFO_CLASS`.
+///
+/// A non-null `RootDirectory` is refused by name: resolving the handle needs `ObReferenceObjectByHandle`,
+/// which this driver does not import, and guessing which directory it names is not something a filesystem
+/// should do.
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for a set-information request.
@@ -591,6 +597,60 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             // SAFETY: the I/O manager keeps the file object live for the duration of its request.
             unsafe { (*file_object).set_current_byte_offset(position) };
             Ok(())
+        }
+        // **Rename.**  `FILE_RENAME_INFORMATION` is `{ BOOLEAN ReplaceIfExists; HANDLE RootDirectory;
+        // ULONG FileNameLength; WCHAR FileName[1]; }`, at measured offsets (0, 4/8, 8/16, 12/20).  The
+        // structure *is* declared by the headers this project measures against -- `ddk/ntifs.h:3125` --
+        // which is why this arm exists: the driver used to refuse the class on the claim that it was not,
+        // and the core has had a tested `rename` all along.
+        //
+        // `RootDirectory` is a handle to the directory the new name is relative to.  Resolving a handle
+        // needs `ObReferenceObjectByHandle`, which this driver does not import, so a **non-null** one is
+        // refused by name rather than guessed at; every caller measured so far passes a full path.
+        classes::FILE_RENAME_INFORMATION => {
+            let name_at = crate::measured::RENAME_NAME;
+            if length < name_at + 2 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            let handle_at = crate::measured::RENAME_ROOT;
+            let root = usize::from_le_bytes(
+                buffer[handle_at..handle_at + core::mem::size_of::<usize>()]
+                    .try_into()
+                    .expect("a pointer-sized slice"),
+            );
+            if root != 0 {
+                return unsafe { fail(irp, ffi::STATUS_NOT_SUPPORTED) };
+            }
+            let length_at = crate::measured::RENAME_LENGTH;
+            let name_bytes = u32::from_le_bytes([
+                buffer[length_at],
+                buffer[length_at + 1],
+                buffer[length_at + 2],
+                buffer[length_at + 3],
+            ]) as usize;
+            if name_bytes == 0 || name_bytes % 2 != 0 || name_at + name_bytes > buffer.len() {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            let units: alloc::vec::Vec<u16> = (0..name_bytes / 2)
+                .map(|k| {
+                    u16::from_le_bytes([
+                        buffer[name_at + 2 * k],
+                        buffer[name_at + 2 * k + 1],
+                    ])
+                })
+                .collect();
+            let path = match crate::path::to_f2fs_path(&units) {
+                Ok(path) => path,
+                Err(status) => return unsafe { fail(irp, status) },
+            };
+            let Ok(text) = core::str::from_utf8(&path) else {
+                return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
+            };
+            let replace = buffer[crate::measured::RENAME_REPLACE] != 0;
+            crate::perform::rename(volume, context.parent_ino, &context.name, text, replace)
         }
         classes::FILE_DISPOSITION_INFORMATION => {
             if length < 1 {

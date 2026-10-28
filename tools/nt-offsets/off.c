@@ -1,4 +1,6 @@
 #include <ddk/ntddk.h>
+/* `FILE_RENAME_INFORMATION` lives in ntifs.h, not ntddk.h. */
+#include <ddk/ntifs.h>
 #define EMIT(name, expr) const unsigned long long off_##name = (unsigned long long)(expr);
 EMIT(iosl_size, sizeof(IO_STACK_LOCATION))
 EMIT(iosl_first4_end, offsetof(IO_STACK_LOCATION, Control) + 1)
@@ -71,6 +73,12 @@ EMIT(write_key, offsetof(IO_STACK_LOCATION, Parameters.Write.Key))
 EMIT(write_offset, offsetof(IO_STACK_LOCATION, Parameters.Write.ByteOffset))
 EMIT(setfile_length, offsetof(IO_STACK_LOCATION, Parameters.SetFile.Length))
 EMIT(setfile_class, offsetof(IO_STACK_LOCATION, Parameters.SetFile.FileInformationClass))
+/* `FILE_RENAME_INFORMATION` -- the structure the driver used to refuse a rename over, on the claim that
+   this header did not declare it.  It does (ddk/ntifs.h:3125). */
+EMIT(rename_replace, offsetof(FILE_RENAME_INFORMATION, ReplaceIfExists))
+EMIT(rename_root, offsetof(FILE_RENAME_INFORMATION, RootDirectory))
+EMIT(rename_length, offsetof(FILE_RENAME_INFORMATION, FileNameLength))
+EMIT(rename_name, offsetof(FILE_RENAME_INFORMATION, FileName))
 EMIT(eof_size, sizeof(FILE_END_OF_FILE_INFORMATION))
 EMIT(eof_offset, offsetof(FILE_END_OF_FILE_INFORMATION, EndOfFile))
 EMIT(disp_size, sizeof(FILE_DISPOSITION_INFORMATION))
