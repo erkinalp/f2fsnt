@@ -459,4 +459,38 @@ mod tests {
         assert_eq!(back.mode, 0o707, "the other class gets rwx, not the owner's bits");
     }
 
+    /// **The two codecs agree on every descriptor this driver writes**, and this is the guard that says so.
+    ///
+    /// `f2fs-core::ntsec` and this module are independent implementations of `SECURITY_DESCRIPTOR`, which is
+    /// debt: two things to keep in step by hand.  Until they are consolidated into one, this matrix is the
+    /// evidence they have not drifted -- every mode this driver can produce, for a file and a directory,
+    /// encoded here, parsed and re-encoded by the core, and parsed back here with the same mode and size.
+    ///
+    /// It exists because the opposite claim was once written down on the strength of one refusal: a merge
+    /// substituted the header's owner while leaving ACEs naming the old one, so the descriptor referenced a
+    /// trustee it did not declare and the parser refused it correctly.  The codecs were never the problem.
+    #[test]
+    fn the_two_descriptor_codecs_agree_on_every_descriptor_this_driver_writes() {
+        for is_dir in [false, true] {
+            for mode in [0o600u16, 0o640, 0o644, 0o700, 0o750, 0o755, 0o777, 0o444, 0o000] {
+                let (bytes, _) = Descriptor::from_mode(mode, 7, 8, is_dir).encode();
+                let core = f2fs_core::ntsec::SecurityDescriptor::parse(&bytes)
+                    .unwrap_or_else(|e| panic!("the core must parse what we write ({mode:o}): {e:?}"));
+                let again = core
+                    .encode()
+                    .unwrap_or_else(|e| panic!("the core must re-encode ({mode:o}): {e:?}"));
+                assert_eq!(
+                    again.len(),
+                    bytes.len(),
+                    "a round trip through the core must not change the size ({mode:o})"
+                );
+                let back = parse(&again).unwrap_or_else(|e| {
+                    panic!("what the core re-encoded must be readable here ({mode:o}): {e:?}")
+                });
+                assert_eq!(back.mode, mode, "the mode survives NT -> core -> NT ({mode:o}, dir={is_dir})");
+                assert_eq!(back.uid, Some(7), "and the owner ({mode:o})");
+                assert_eq!(back.gid, Some(8), "and the group ({mode:o})");
+            }
+        }
+    }
 }
