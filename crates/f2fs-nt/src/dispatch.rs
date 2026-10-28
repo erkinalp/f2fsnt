@@ -488,13 +488,23 @@ unsafe extern "system" fn shutdown(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some((irp, _stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+    let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    let Some(mount) = volume.mount.as_ref() else {
+    if state.volume.mount.is_none() {
         return unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) };
+    }
+    // **Publish write-back's dirty interval before the volume is stated clean.**  `clean_shutdown` opens its
+    // own writer and checkpoints; with a shared writer still holding uncommitted entries that would be
+    // two live writers, and the checkpoint it wrote would omit them -- the 2026-10-28 corruption.  On a
+    // clean shutdown the dirty interval is exactly what must not be lost.
+    if let Err(status) = crate::perform::commit_pending(state) {
+        return unsafe { fail(irp, status) };
+    }
+    let dev = {
+        let mount = state.volume.mount.as_ref().expect("checked above");
+        crate::perform::Mount::device_of(mount)
     };
-    let dev = crate::perform::Mount::device_of(mount);
     match crate::perform::clean_shutdown(dev) {
         Ok(()) => {
             // SAFETY: a NUL-terminated byte string with no format arguments.

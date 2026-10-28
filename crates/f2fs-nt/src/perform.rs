@@ -1335,7 +1335,7 @@ fn open_writer<'d>(device: &'d dyn BlockDevice) -> f2fs_core::Result<Writer<'d>>
 /// node's new address is buffered until commit.  Under write-back that refusal would be hit, so this path
 /// publishes the dirty interval first and then works exactly as it always has.  The cost is that ACL writes
 /// do not benefit from write-back -- rare, and correctness is not negotiable for the alternative.
-fn commit_pending(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
+pub(crate) fn commit_pending(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
     if let Some(mut writer) = state.writer.take() {
         writer.commit().map_err(map_error)?;
     }
@@ -2693,5 +2693,50 @@ mod tests {
             Err(status::STATUS_OBJECT_NAME_COLLISION),
             "linking onto an existing name does not replace it",
         );
+    }
+
+    /// **Phase 1 and 2 together**: one dirty interval spanning several different operations, then a flush,
+    /// then a remount as the judge.
+    ///
+    /// Before phase 1 this could not be attempted: each path opened its own writer, so a shared writer plus a
+    /// per-request one meant two live writers and a checkpoint that omitted the other's entries.  The
+    /// sequence is deliberately mixed -- write, read back through the live view, create, rename, remove --
+    /// because the per-path conversions are individually easy and the interaction is what was broken.
+    #[test]
+    fn a_write_back_interval_spans_several_operations_and_a_flush_publishes_all_of_it() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+
+        write(&mut state, ino, 0, b"pending").expect("write");
+
+        // Read back through the driver while the write is still in the log.
+        let mut seen = [0u8; 7];
+        let n = read(&state, ino, 0, &mut seen).expect("read");
+        assert_eq!(&seen[..n], b"pending", "the live view answers with the uncommitted write");
+
+        let (action, step) =
+            create::decide(FILE_OPEN_IF, 0, Presence::Missing).expect("a decision for a new file");
+        let made = create(&mut state, "/mk.txt", action, step, 0).expect("create");
+        rename(&mut state, 3, b"mk.txt", "/mk2.txt", false).expect("rename in the same interval");
+
+        let (action, step) =
+            create::decide(FILE_OPEN_IF, 0, Presence::Missing).expect("a decision for a doomed file");
+        let doomed = create(&mut state, "/doomed.txt", action, step, 0).expect("create");
+        remove(&mut state, 3, b"doomed.txt").expect("remove in the same interval");
+
+        flush(&mut state).expect("flush publishes the whole interval");
+
+        // The remount is the judge: everything above has to be there, and the removed file has to be gone.
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        let inode = fresh.inode(ino).expect("the written inode");
+        let mut buf = alloc::vec![0u8; 7];
+        let n = fresh.read(&inode, 0, &mut buf).expect("read after flush");
+        assert_eq!(&buf[..n], b"pending", "the write survived the flush");
+        assert!(fresh.lookup_path("/mk2.txt").is_ok(), "the rename survived");
+        assert!(fresh.lookup_path("/mk.txt").is_err(), "and the old name is gone");
+        assert!(fresh.lookup_path("/doomed.txt").is_err(), "the removal survived");
+        assert!(fresh.inode(made.ino).is_ok(), "the created inode exists");
+        assert!(fresh.inode(doomed.ino).is_err(), "and the removed one does not");
     }
 }
