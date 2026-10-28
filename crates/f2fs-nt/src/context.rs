@@ -122,6 +122,14 @@ pub struct FileContext {
     pub parent_ino: u32,
     /// The last component of the path this handle was opened by.
     pub name: alloc::vec::Vec<u8>,
+    /// Whether the handle was opened with `FILE_WRITE_THROUGH`, which promises that a write is durable
+    /// when it returns.
+    ///
+    /// The driver records it because write-back would otherwise break that promise silently: the mode
+    /// defers plain data writes, and a caller that asked for write-through -- which is how an application
+    /// says "I cannot lose this" -- would get the deferred behaviour anyway.  `FILE_WRITE_THROUGH` is the
+    /// per-handle version of the same contract, and honouring it costs one commit.
+    pub write_through: bool,
     /// Where the next directory enumeration on this handle resumes.
     ///
     /// NT has no per-request position for the ordinary directory classes -- a null file name means
@@ -208,6 +216,7 @@ mod tests {
             is_directory: false,
             parent_ino: 3,
             name: b"name".to_vec(),
+            write_through: false,
             directory_cursor: 0,
                     pattern: None,
         };

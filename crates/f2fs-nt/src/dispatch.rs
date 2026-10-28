@@ -288,6 +288,9 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         is_directory,
         parent_ino,
         name,
+        // `FILE_WRITE_THROUGH` is the per-handle promise that a write is durable when it returns, and it
+        // outranks the volume's mode: write-back defers only writes that nobody asked to be durable.
+        write_through: (options & crate::create::FILE_WRITE_THROUGH) != 0,
         // A fresh handle's directory scan starts at the beginning, with no filter.
         directory_cursor: 0,
         pattern: None,
@@ -793,7 +796,10 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    match crate::perform::write(state, context.ino, offset, buffer) {
+    // A paging write is the memory manager flushing a mapped page: it is already the durable layer of the
+    // stack, so it commits like a write-through handle even when the volume defers.
+    let paging = (irp.flags() & crate::measured::IRP_PAGING_IO != 0) || context.write_through;
+    match crate::perform::write(state, context.ino, offset, buffer, paging) {
         Ok(written) => {
             // The reference advances the position after a write too (`fastfat/write.c:1122-1126`).
             // SAFETY: as above.

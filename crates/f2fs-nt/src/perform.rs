@@ -815,6 +815,7 @@ pub fn write(
     ino: u32,
     offset: u64,
     buffer: &[u8],
+    write_through: bool,
 ) -> core::result::Result<usize, i32> {
     // Serialised against every other request on this volume, like the read path.
     let _held = crate::gate::enter();
@@ -842,7 +843,12 @@ pub fn write(
     // the commit, so a crash loses the data and leaves a consistent volume -- nothing the format cannot
     // recover is published early.  Everything else in this file asks for `Durability::Now`, because a dentry
     // is written in place and a crash between that and the commit is unreconciled here.
-    with_writer(state, Durability::Deferred, |writer| {
+    // **`FILE_WRITE_THROUGH` outranks the volume's mode.**  An application that opened the handle with it is
+    // saying "a write that returns cannot be lost", and answering with write-back's deferral would break that
+    // silently -- the write succeeds and the data is in a log.  Measured on a guest: a probe that opened with
+    // `NO_BUFFERING|WRITE_THROUGH` still ran at commit-per-write speed, which is what prompted this.
+    let durability = if write_through { Durability::Now } else { Durability::Deferred };
+    with_writer(state, durability, |writer| {
         writer.write_at(ino, offset, buffer).map_err(map_error)
     })
 }
@@ -1503,7 +1509,7 @@ mod tests {
         };
         state.volume.read_only = true;
 
-        let status = write(&mut state, 3, 0, b"x").expect_err("a read-only mount refuses writes");
+        let status = write(&mut state, 3, 0, b"x", false).expect_err("a read-only mount refuses writes");
         assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
         let status = set_end_of_file(&mut state, 3, 0).expect_err("truncate too");
         assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
@@ -1951,7 +1957,7 @@ mod tests {
     #[test]
     fn a_write_survives_a_flush_and_a_remount() {
         let (mut state, ino) = rw_volume_with_file();
-        write(&mut state, ino, 0, b"after a flush").expect("write");
+        write(&mut state, ino, 0, b"after a flush", false).expect("write");
         flush(&mut state).expect("flush");
 
         let mount = state.volume.mount.as_ref().expect("mounted");
@@ -1977,14 +1983,14 @@ mod tests {
     #[test]
     fn a_later_write_does_not_publish_a_checkpoint_that_omits_an_earlier_create() {
         let (mut state, ino) = rw_volume_with_file();
-        write(&mut state, ino, 0, b"A").expect("first write");
+        write(&mut state, ino, 0, b"A", false).expect("first write");
 
         let (action, step) =
             create::decide(FILE_OPEN_IF, 0, resolve(&state, "/later.txt").expect("resolve").0)
                 .expect("a decision");
         create(&mut state, "/later.txt", action, step, 0).expect("create");
 
-        write(&mut state, ino, 1, b"B").expect("second write");
+        write(&mut state, ino, 1, b"B", false).expect("second write");
 
         let mount = state.volume.mount.as_ref().expect("mounted");
         let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
@@ -2000,7 +2006,7 @@ mod tests {
     #[test]
     fn a_write_survives_a_clean_shutdown() {
         let (mut state, ino) = rw_volume_with_file();
-        write(&mut state, ino, 0, b"after cleanup").expect("write");
+        write(&mut state, ino, 0, b"after cleanup", false).expect("write");
         let mount = state.volume.mount.as_ref().expect("mounted");
         clean_shutdown(Mount::device_of(mount)).expect("clean shutdown");
         read_back(&state, ino, b"after cleanup", "clean shutdown");
@@ -2012,7 +2018,7 @@ mod tests {
     #[test]
     fn an_unflushed_write_leaves_the_volume_mountable() {
         let (mut state, ino) = rw_volume_with_file();
-        write(&mut state, ino, 0, b"never flushed").expect("write");
+        write(&mut state, ino, 0, b"never flushed", false).expect("write");
 
         let mount = state.volume.mount.as_ref().expect("mounted");
         let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount))
@@ -2334,10 +2340,10 @@ mod tests {
         let outcome = create(&mut state, "/w.bin", action, step, 0).expect("create");
 
         // A write into the empty file.
-        assert_eq!(write(&mut state, outcome.ino, 0, b"hello").expect("write"), 5);
+        assert_eq!(write(&mut state, outcome.ino, 0, b"hello", false).expect("write"), 5);
         // An extending write, past the end, which leaves a hole between.
         assert_eq!(
-            write(&mut state, outcome.ino, 5 + 4096, b"tail").expect("extend"),
+            write(&mut state, outcome.ino, 5 + 4096, b"tail", false).expect("extend"),
             4
         );
 
@@ -2360,13 +2366,13 @@ mod tests {
     fn writing_refuses_what_it_cannot_write() {
         let mut state = state();
         assert_eq!(
-            write(&mut state, 3, 0, b"x"),
+            write(&mut state, 3, 0, b"x", false),
             Err(status::STATUS_INVALID_DEVICE_REQUEST),
             "a directory is not a byte stream"
         );
         let mut bare = crate::context::DeviceState::default();
         assert_eq!(
-            write(&mut bare, 1, 0, b"x"),
+            write(&mut bare, 1, 0, b"x", false),
             Err(status::STATUS_NOT_IMPLEMENTED),
             "no mount, no write"
         );
@@ -2378,7 +2384,7 @@ mod tests {
         let mut state = state();
         let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
         let outcome = create(&mut state, "/eof.bin", action, step, 0).expect("create");
-        write(&mut state, outcome.ino, 0, b"hello world").expect("write 11 bytes");
+        write(&mut state, outcome.ino, 0, b"hello world", false).expect("write 11 bytes");
 
         // Shrink to five: the core's truncate is exactly this.
         set_end_of_file(&mut state, outcome.ino, 5).expect("shrink");
@@ -2460,7 +2466,7 @@ mod tests {
     fn a_write_back_write_survives_cleanup_and_a_remount() {
         let (mut state, ino) = rw_volume_with_file();
         state.volume.write_mode = crate::context::WriteMode::WriteBack;
-        write(&mut state, ino, 0, b"closed handle").expect("write");
+        write(&mut state, ino, 0, b"closed handle", false).expect("write");
         cleanup(&mut state).expect("cleanup commits");
 
         let mount = state.volume.mount.as_ref().expect("mounted");
@@ -2478,7 +2484,7 @@ mod tests {
     fn a_write_through_write_survives_without_a_flush() {
         let (mut state, ino) = rw_volume_with_file();
         assert_eq!(state.volume.write_mode, crate::context::WriteMode::WriteThrough, "the default");
-        write(&mut state, ino, 0, b"through").expect("write");
+        write(&mut state, ino, 0, b"through", false).expect("write");
         // Deliberately no flush.
         let mount = state.volume.mount.as_ref().expect("mounted");
         let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
@@ -2495,7 +2501,7 @@ mod tests {
     fn a_write_back_write_is_visible_before_it_is_durable() {
         let (mut state, ino) = rw_volume_with_file();
         state.volume.write_mode = crate::context::WriteMode::WriteBack;
-        write(&mut state, ino, 0, b"pending").expect("write");
+        write(&mut state, ino, 0, b"pending", false).expect("write");
 
         // Visible before any commit: this read goes through `Writer::view()`, because a fresh mount cannot
         // see an uncommitted write (measured: `an_uncommitted_write_is_NOT_replayed_by_the_next_mount`).
@@ -2517,7 +2523,7 @@ mod tests {
     fn an_unflushed_write_back_write_is_absent_but_the_volume_mounts() {
         let (mut state, ino) = rw_volume_with_file();
         state.volume.write_mode = crate::context::WriteMode::WriteBack;
-        write(&mut state, ino, 0, b"never flushed").expect("write");
+        write(&mut state, ino, 0, b"never flushed", false).expect("write");
 
         let mount = state.volume.mount.as_ref().expect("mounted");
         let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount))
@@ -2715,7 +2721,7 @@ mod tests {
         let (mut state, ino) = rw_volume_with_file();
         state.volume.write_mode = crate::context::WriteMode::WriteBack;
 
-        write(&mut state, ino, 0, b"pending").expect("write");
+        write(&mut state, ino, 0, b"pending", false).expect("write");
 
         // Read back through the driver while the write is still in the log.
         let mut seen = [0u8; 7];
@@ -2756,7 +2762,7 @@ mod tests {
     fn write_back_defers_data_but_publishes_metadata_immediately() {
         let (mut state, ino) = rw_volume_with_file();
         state.volume.write_mode = crate::context::WriteMode::WriteBack;
-        write(&mut state, ino, 0, b"deferred").expect("write");
+        write(&mut state, ino, 0, b"deferred", false).expect("write");
         {
             // The discriminating check comes **before** any metadata operation: a metadata commit publishes
             // the whole writer, deferred data included, because there is one writer and one checkpoint.  So
@@ -2794,5 +2800,24 @@ mod tests {
             let n = fresh.read(&inode, 0, &mut buf).expect("read");
             assert_eq!(&buf[..n], b"deferred", "the flush published it");
         }
+    }
+
+    /// **`FILE_WRITE_THROUGH` outranks the volume's mode.**  An application that opens a handle with it is
+    /// saying a write that returns cannot be lost; answering with write-back's deferral would break that
+    /// silently.  Found on a guest: a probe opened with `NO_BUFFERING|WRITE_THROUGH` and still ran at
+    /// commit-per-write speed, because nothing recorded the flag.
+    #[test]
+    fn a_write_through_handle_commits_even_under_write_back() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        write(&mut state, ino, 0, b"durable", true).expect("a write-through write");
+
+        // No flush and no cleanup: the write must already be in the checkpoint.
+        let mount = state.volume.mount.as_ref().expect("mounted");
+        let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+        let inode = fresh.inode(ino).expect("inode");
+        let mut buf = alloc::vec![0u8; 7];
+        let n = fresh.read(&inode, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"durable", "the handle's promise has to be kept");
     }
 }
