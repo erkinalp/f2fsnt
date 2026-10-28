@@ -77,6 +77,34 @@ What the first run says, on the unrepaired image:
 * our checkpoint says 99 live blocks, and our `Sit::load` agrees with it;
 * `fsck` computes 43 and calls the SIT bitmap wrong, then rewrites the checkpoint to 43.
 
+**The SIT geometry is right, and that is now checked rather than assumed.**  This driver's entry is
+`{u16 vblocks; u8 valid_map[64]; u64 mtime}` = 74 bytes, giving 55 entries per block -- and `recon/f2fs_fs.h:421`
+defines exactly that struct, `__le64 mtime` included, with `SIT_ENTRY_PER_BLOCK = F2FS_BLKSIZE / sizeof(...)` = 55.
+The `sit_addr` formula (`sit_blkaddr + index + copy ? sit_blocks : 0`) also matches `current_sit_addr`.  I had
+started to "fix" the entry size on the belief that the reference had no `mtime` field; the reference says
+otherwise, so the layout stays.
+
+**Where the drift actually is: one segment.**  Loading our SIT and the **repaired** image's SIT (which holds what
+`fsck` concluded) and comparing per segment, on the tiny round:
+
+```
+ours:   total 99, checkpoint 99, live segments: 2
+theirs: total 43, checkpoint 43, live segments: 2
+segment 0: ours 84, fsck 28
+```
+
+Every other segment agrees.  So 56 stale bits sit in **segment 0 alone**, which is a *current* segment
+(`cur_node_blkoff[0] = 93`, `cur_data_blkoff[0] = 22` in that round) -- i.e. the drift lives in the SIT entry of
+the segment the session was still filling, not spread over the volume.  That is a much stronger statement than
+"the counters disagree": it is one entry, in one place.
+
+The pieces of the write path were then measured individually in one long-lived session, and each is correct:
+directories alone (30 blocks for 15 nodes), plus 13 empty files (43), one 4 KiB conversion (32), six rewrites of one
+inode (32, unchanged), and a size sweep that tracks data blocks exactly (5, 6, 7, 21 for 0, 3489, 4097, 65536).
+So the over-count needs a combination the sweep does not yet contain -- the next experiment is the tiny round's
+**exact** dataset (13 files, 4004 bytes total) replayed in one session, comparing segment 0's entry against
+`fsck`'s, which is now a host-side loop measured in seconds rather than a guest round.
+
 Since both of our halves agree with each other and disagree with the reference, the next question is not about
 counters at all: **does this driver write the SIT to the blocks and copies the reference reads?**  `sit_addr` takes
 the checkpoint's per-block copy bit; a wrong bit, a wrong block index, or a wrong `SIT_ENTRY_PER_BLOCK` would make
