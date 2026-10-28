@@ -178,15 +178,19 @@ impl IrpBlockDevice {
 static WRITE_SAMPLES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static READ_SAMPLES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// **Separate budgets, and large enough to reach the payload.**  Sixteen was measured to be too few: the first
+/// sixteen writes were all metadata (dentries, SIT, NAT), so the data block the question is about never appeared.
+/// Two hundred covers a small copy's metadata and its file data, which is what a write/read pair has to be found in.
+///
 /// **Separate budgets, deliberately.**  One shared counter was measured to be useless: mounting reads a dozen
 /// blocks before the first write arrives, so every sample went to a read and the writes -- the half the question is
 /// about -- were never logged.
 fn claims_write_sample() -> bool {
-    WRITE_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
+    WRITE_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200
 }
 
 fn claims_read_sample() -> bool {
-    READ_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16
+    READ_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 200
 }
 
 /// Logs a block operation's address and its first two bytes.
