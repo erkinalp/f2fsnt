@@ -5506,9 +5506,16 @@ section for such a file -- `ntsection.c:1495-1500` returns `STATUS_INVALID_FILE_
 
 What that costs, measured in the loader rather than guessed:
 
-* **An executable on this volume cannot be loaded at all.**  `ldr` calls `NtCreateSection(..., SEC_IMAGE,
-  FileHandle)` and returns the status when it fails, with no read fallback (`dll/ntdll/ldr/ldremul.c:59-62`).
-  This is not "slower"; there is no path.
+* **An executable on this volume cannot be loaded by the loader this system has.**  `ldr` calls
+  `NtCreateSection(..., SEC_IMAGE, FileHandle)` and returns the status when it fails, with no read fallback
+  (`dll/ntdll/ldr/ldremul.c:59-62`).  A *user-mode* loader is the counterfactual and it is the slow path: it would
+  read the image and build the address space itself, losing demand paging (the whole image resident or paged by
+  hand), the sharing of one physical image between processes, the reclaiming of discardable sections, and the
+  kernel-established page protections -- while reimplementing relocation, imports, forwarders, TLS, SEH and CFG
+  registration, and leaving the loaded module invisible to `EnumProcessModules`/`GetModuleHandle`, which read the
+  loader's own module list.  Wine is the existence proof that it can be done and also the cost proof: it replaces
+  the NT layer wholesale and still has to model the module bookkeeping.  No NT system ships one to read files off a
+  section-less volume, so "the standard path is absent" is the honest statement, not "absent, full stop".
 * **A data file cannot be mapped**: `CreateFileMapping` fails.  An application that handles the failure falls
   back to `ReadFile` and is slower; one that does not (SQLite's mmap mode, many editors) fails.
 
