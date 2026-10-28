@@ -102,6 +102,19 @@ impl IoStackLocation {
         self.flags() & SL_RESTART_SCAN != 0
     }
 
+    /// `SL_OPEN_TARGET_DIRECTORY` (0x04): the caller wants the directory that **contains** the name.
+    ///
+    /// A rename or a link asks for its target this way: ReactOS's `IopOpenLinkOrRenameTarget` opens the
+    /// target's parent with it (`ntoskrnl/io/iomgr/iofunc.c:1038`), and fastfat answers by opening
+    /// `Fcb->ParentDcb` (`drivers/filesystems/fastfat/create.c:1328-1340`).  A create that ignores the
+    /// flag opens the named file instead, which was measured on the guest as the target's file object
+    /// carrying `d.bin`'s inode -- a file, so "not a directory" -- and as a target name that does not
+    /// exist yet failing to open at all.
+    #[must_use]
+    pub fn open_target_directory(&self) -> bool {
+        self.flags() & SL_OPEN_TARGET_DIRECTORY != 0
+    }
+
     /// The whole stack location, for reading a `Parameters` layout off a live request.
     ///
     /// `leading_bytes` is deliberately only the four leading fields; this is the rest, and it exists
@@ -712,6 +725,9 @@ pub const SL_RETURN_SINGLE_ENTRY: u8 = 0x02;
 
 /// `SL_RESTART_SCAN`: begin the enumeration again.  `iotypes.h:1835`, measured.
 pub const SL_RESTART_SCAN: u8 = 0x01;
+
+/// `SL_OPEN_TARGET_DIRECTORY`: open the directory that contains the name.  `iotypes.h:1854`, measured.
+pub const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
 
 /// `IRP_BUFFERED_IO`: the request's data is in `AssociatedIrp.SystemBuffer`.
 pub const IRP_BUFFERED_IO: u32 = 0x10;

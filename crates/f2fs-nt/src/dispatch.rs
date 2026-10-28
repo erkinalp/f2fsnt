@@ -253,6 +253,26 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Ok(text) = core::str::from_utf8(&path) else {
         return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
     };
+    // **`SL_OPEN_TARGET_DIRECTORY`: the caller wants the directory that *contains* this name.**
+    //
+    // A rename or a link asks for its target this way: ReactOS's `IopOpenLinkOrRenameTarget` opens the
+    // target's parent with the flag (`ntoskrnl/io/iomgr/iofunc.c:1038`) and fastfat answers by opening
+    // `Fcb->ParentDcb` (`drivers/filesystems/fastfat/create.c:1328-1340`).  Ignoring it opened the named
+    // file instead, which was measured on the guest two ways: a target that already existed came back with
+    // that *file's* inode, so the rename refused it as "not a directory", and a target that did not exist
+    // yet failed to open at all, so the rename never reached the driver.  Every `MoveFileExW` failed
+    // because of this one flag.
+    let text = if stack.open_target_directory() {
+        crate::perform::trace_num("create: target-directory", 1);
+        match crate::perform::split(text) {
+            // The parent of the name, which is what the caller asked to open.  `split` returns `None` for
+            // the volume root itself, and the root has no parent to open.
+            Some((parent, _)) => parent,
+            None => return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) },
+        }
+    } else {
+        text
+    };
     let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };

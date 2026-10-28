@@ -367,6 +367,11 @@ _off_write_key:
 _off_write_offset:
 	.long	12
 	.long	0
+	.globl	_off_iosl_flags
+	.align 8
+_off_iosl_flags:
+	.long	2
+	.long	0
 	.globl	_off_setfile_length
 	.align 8
 _off_setfile_length:

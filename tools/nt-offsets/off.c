@@ -79,6 +79,10 @@ EMIT(synchronization_event, SynchronizationEvent)
 EMIT(write_length, offsetof(IO_STACK_LOCATION, Parameters.Write.Length))
 EMIT(write_key, offsetof(IO_STACK_LOCATION, Parameters.Write.Key))
 EMIT(write_offset, offsetof(IO_STACK_LOCATION, Parameters.Write.ByteOffset))
+/* **`IO_STACK_LOCATION.Flags`**, the byte that says what kind of request this really is.  `SL_OPEN_TARGET_DIRECTORY`
+   is a bit in it (`xdk/iotypes.h:1854`): a rename or a link asks for the directory that *contains* the name.
+   fastfat answers it by opening `Fcb->ParentDcb` (`drivers/filesystems/fastfat/create.c:1328-1340`). */
+EMIT(iosl_flags, offsetof(IO_STACK_LOCATION, Flags))
 EMIT(setfile_length, offsetof(IO_STACK_LOCATION, Parameters.SetFile.Length))
 EMIT(setfile_class, offsetof(IO_STACK_LOCATION, Parameters.SetFile.FileInformationClass))
 /* **The target's parent directory, which the I/O manager opens for a rename or a link.**  ReactOS's

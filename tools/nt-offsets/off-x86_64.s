@@ -297,6 +297,10 @@ off_write_key:
 	.align 8
 off_write_offset:
 	.quad	24
+	.globl	off_iosl_flags
+	.align 8
+off_iosl_flags:
+	.quad	2
 	.globl	off_setfile_length
 	.align 8
 off_setfile_length:

@@ -181,6 +181,12 @@ pub enum Error {
     IsADirectory,
     /// A name was longer than [`F2FS_NAME_LEN`](crate::layout::F2FS_NAME_LEN).
     NameTooLong,
+    /// A directory still holds entries, so removing it would orphan them.
+    ///
+    /// `rmdir` is the operation that gives a directory's blocks back, and the only way it can do that
+    /// safely is when nothing is left in it.  NT reports this as `STATUS_DIRECTORY_NOT_EMPTY`, and a
+    /// caller that gets it is expected to empty the directory first rather than to retry.
+    NotEmpty,
     /// A byte range or block index was out of range for the volume.
     OutOfRange,
     /// A structurally valid but unsupported construct was encountered.
@@ -254,6 +260,7 @@ impl fmt::Display for Error {
             Self::NotADirectory => f.write_str("not a directory"),
             Self::IsADirectory => f.write_str("is a directory"),
             Self::NameTooLong => f.write_str("name too long"),
+            Self::NotEmpty => f.write_str("directory is not empty"),
             Self::OutOfRange => f.write_str("offset out of range"),
             Self::Unsupported { what } => write!(f, "unsupported: {what}"),
             Self::ReadOnly => f.write_str("filesystem is mounted read-only"),

@@ -964,6 +964,24 @@ pub fn remove(
     if state.volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     }
+    // **`RemoveDirectoryW` arrives here too, and this used to refuse it unconditionally.**  The core has
+    // had `Writer::rmdir` all along -- it checks emptiness, drops the parent's link and frees the
+    // directory's blocks -- but nothing in the driver ever called it, so every `RemoveDirectory` failed
+    // with `win32=1` (the core's "removing a directory needs rmdir", mapped as unsupported).  Measured by
+    // the read-write probe: `rmdir rw` failed while the file it held was still there, and again after.
+    //
+    // The entry's type decides, read through the session so a directory this session made counts.  A name
+    // that is absent is not a directory, so it takes the file path and reports `NotFound` as before.
+    let is_directory = with_view(state, |fs| {
+        let parent = fs.inode(parent_ino).map_err(map_error)?;
+        let child = fs.lookup_inode(&parent, name).map_err(map_error)?;
+        Ok(child.is_some_and(|inode| inode.is_dir()))
+    })?;
+    if is_directory {
+        return with_writer(state, Durability::Now, |writer| {
+            writer.rmdir(parent_ino, name).map_err(map_error)
+        });
+    }
     with_writer(state, Durability::Now, |writer| writer.unlink(parent_ino, name).map_err(map_error))
 }
 
@@ -2576,6 +2594,40 @@ mod tests {
             read(&state, outcome.ino, 0, &mut [0u8; 4]),
             Err(status::STATUS_OBJECT_NAME_NOT_FOUND),
             "the inode the name referred to is gone"
+        );
+    }
+
+    /// **`RemoveDirectoryW` reaches `rmdir`, and a full directory is told so.**
+    ///
+    /// The core has had `Writer::rmdir` all along -- emptiness, the parent's link, the directory's blocks --
+    /// and nothing in the driver called it: `remove` went straight to `unlink`, which refuses a directory,
+    /// so every `RemoveDirectory` failed with win32=1.  The read-write probe measured it twice (the directory
+    /// still held a file, then it did not).  The two statuses matter as much as the removal: an empty
+    /// directory goes, and a full one answers `STATUS_DIRECTORY_NOT_EMPTY`, which is what tells a caller to
+    /// empty it rather than to give up.
+    #[test]
+    fn removing_a_directory_empties_the_tree_or_says_why_it_cannot() {
+        let mut state = state();
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+        let dir = create(&mut state, "/sub", action, step, crate::create::FILE_DIRECTORY_FILE)
+            .expect("mkdir")
+            .ino;
+        let (action, step) = create::decide(FILE_OPEN_IF, 0, Presence::Missing).unwrap();
+        create(&mut state, "/sub/inside.txt", action, step, 0).expect("create inside");
+
+        assert_eq!(
+            remove(&mut state, 3, b"sub"),
+            Err(status::STATUS_DIRECTORY_NOT_EMPTY),
+            "a directory that still holds a name must not be removed"
+        );
+        assert_eq!(resolve(&state, "/sub").expect("resolve").0, Presence::Directory, "and it is untouched");
+
+        remove(&mut state, dir, b"inside.txt").expect("remove the file inside");
+        remove(&mut state, 3, b"sub").expect("remove the now-empty directory");
+        assert_eq!(
+            resolve(&state, "/sub").expect("resolve").0,
+            Presence::Missing,
+            "the directory is gone"
         );
     }
 

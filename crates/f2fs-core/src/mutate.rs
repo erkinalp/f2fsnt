@@ -1929,8 +1929,8 @@ impl<'d> Writer<'d> {
     ///
     /// # Errors
     /// [`Error::NotFound`] if the name is absent, [`Error::NotADirectory`] if it
-    /// names a file, [`Error::Unsupported`] if the directory is not empty or uses
-    /// inline dentries, plus I/O and corruption errors.
+    /// names a file, [`Error::NotEmpty`] if names remain inside it, [`Error::Unsupported`]
+    /// for an inline-dentry directory, plus I/O and corruption errors.
     pub fn rmdir(&mut self, parent_ino: u32, name: &[u8]) -> Result<()> {
         let mut found = self.find_dentry_any(parent_ino, name)?;
         if found.file_type != 2 {
@@ -1957,7 +1957,10 @@ impl<'d> Writer<'d> {
             })?;
         }
         if occupants != 0 {
-            return Err(Error::unsupported("the directory is not empty"));
+            // `NotEmpty`, not `Unsupported`: this is the one refusal a caller is expected to act on by
+            // emptying the directory, and NT has a status for exactly that (`STATUS_DIRECTORY_NOT_EMPTY`,
+            // which is what `RemoveDirectoryW` reports back to the caller).
+            return Err(Error::NotEmpty);
         }
         // The directory's own storage first, so that a failure leaves a reachable
         // directory rather than a leak with nothing referring to it.
@@ -4090,9 +4093,10 @@ mod tests {
         w.commit().unwrap();
 
         let mut w = Writer::open(&dev).unwrap();
-        assert!(
-            matches!(w.rmdir(3, b"sub"), Err(Error::Unsupported { .. })),
-            "a non-empty directory must be refused"
+        assert_eq!(
+            w.rmdir(3, b"sub"),
+            Err(Error::NotEmpty),
+            "a non-empty directory must be refused with the status NT has for it, not as unsupported"
         );
         // Refused means refused: the directory is untouched.
         let fs = F2fs::mount(&dev).unwrap();

@@ -98,6 +98,9 @@ pub fn ntstatus_for(error: &Error) -> i32 {
     match error {
         Error::NotFound => ffi::STATUS_OBJECT_NAME_NOT_FOUND,
         Error::NameTooLong => ffi::STATUS_NAME_TOO_LONG,
+        // A directory that still holds names.  `RemoveDirectoryW` expects exactly this status, and it is
+        // what lets an installer tell "empty it first" from "this volume cannot remove directories".
+        Error::NotEmpty => ffi::STATUS_DIRECTORY_NOT_EMPTY,
         Error::NoSpace => ffi::STATUS_DISK_FULL,
         Error::ReadOnly => ffi::STATUS_MEDIA_WRITE_PROTECTED,
         Error::OutOfRange => ffi::STATUS_INVALID_PARAMETER,
