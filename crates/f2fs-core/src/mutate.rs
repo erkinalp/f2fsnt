@@ -1181,7 +1181,15 @@ impl<'d> Writer<'d> {
         }
         self.write_node_block(addr, &body, nid, owner_ino)?;
         self.counters.valid_blocks += 1;
-        self.counters.valid_nodes += 1;
+        // **A moved node is not a new node.**  `write_dnode` runs again every time a file's direct node
+        // changes -- which is every write past the inode's own address array -- and counting each of those as
+        // a new node made the checkpoint's `valid_node_count` drift above what the tree holds (`fsck.f2fs`:
+        // `valid_node_count matching with CP [Fail]`, 361 against 343 on the full dataset).  The block is
+        // replaced below, so the block count stays balanced either way; the node count only moves when the
+        // node is fresh.
+        if is_empty(previous.block_addr) || previous.block_addr == addr {
+            self.counters.valid_nodes += 1;
+        }
         let segno = self.geo.segno_of(addr);
         self.mark_sit_live(segno, usize::from(blkoff))?;
         self.write_ssa_entry(segno, usize::from(blkoff), nid, 0, SUM_TYPE_NODE)?;
@@ -5694,3 +5702,41 @@ mod tests {
 }
 
 
+
+#[cfg(test)]
+mod nodes_tmp {
+    use super::*;
+    use alloc::vec;
+    use crate::blockdev::VecDevice;
+    use crate::format::{format, FormatOptions};
+
+    /// A file past the inode's direct addresses gets **one** direct node, however many times that node moves,
+    /// and deleting the file gives it back.  `write_dnode` used to count every move as a new node, which is how
+    /// the checkpoint's `valid_node_count` drifted 18 above the tree on the full dataset.
+    #[test]
+    fn a_direct_node_is_counted_once_and_released() {
+        let dev = VecDevice::zeroed(32768);
+        format(&dev, &FormatOptions::default()).expect("format");
+        let mut w = Writer::open(&dev).expect("open");
+        let base = w.counters().valid_nodes;
+        assert_eq!(base, 1, "the formatted root");
+        let ino = w.create_file(3, b"big.bin", &[]).expect("create");
+        // 4 MiB is 1024 blocks, past the ~923 the inode addresses itself, so a direct node is required.
+        let chunk = alloc::vec![0xA5u8; 65536];
+        for k in 0..64u64 {
+            w.write_at(ino, k * 65536, &chunk).expect("write");
+        }
+        w.end_of_file(ino, 4 * 1024 * 1024).expect("eof");
+        w.commit().expect("commit");
+        assert_eq!(
+            w.counters().valid_nodes, 3,
+            "root + inode + one direct node, whatever the number of writes"
+        );
+        assert_eq!(w.counters().valid_inodes, 2, "root + the file");
+
+        w.unlink(3, b"big.bin").expect("unlink");
+        w.commit().expect("commit");
+        assert_eq!(w.counters().valid_nodes, 1, "the direct node is released with the file");
+        assert_eq!(w.counters().valid_inodes, 1);
+    }
+}
