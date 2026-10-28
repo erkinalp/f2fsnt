@@ -14,6 +14,26 @@ volume someone can write to into one an operating system can *run from*.
 | item | why it blocks a boot | how it is measured |
 | --- | --- | --- |
 | `fsck.f2fs` reports `valid_block_count matching with CP [Fail] [0x75]` | a boot volume that a checker calls inconsistent is a volume whose repair path runs at every mount, or fails | `fsck.f2fs` on the extracted image, write-back **and** write-through, zero not-ok lines |
+
+**Measured on `wb-r51` (write-back), and it narrows the defect considerably.**  `fsck` prints the CP's value in
+brackets: 117.  Our own reader on the same image:
+
+```
+info  d-after-phase1.img   CP:   186 live blocks
+check d-after-phase1.img   tree: 186 live blocks   (41 inodes, 306006 bytes)
+info/check d-pristine      CP:     2, tree: 2      (consistent before our writer ran)
+```
+
+So the **tree and the checkpoint agree with each other** (186 = 186) and the **on-disk SIT says 117**.  The 69-block
+difference is blocks the tree references whose SIT bits are not set on disk -- so the defect is in what
+`commit` persists to the SIT area, not in the allocation bookkeeping that feeds the counter.  (Earlier I read 117
+from a *copy* of the image and briefly concluded the opposite; that copy had already been repaired by
+`fsck.f2fs -f`.  The copy is not evidence -- an editing tool's output never is.)
+
+Next step is a measurement, not a theory: reproduce it host-side with a short sequence (format, create, write,
+commit) and bisect by operation, checking after each commit that the SIT bits the tree references are set.  The
+reader already has both halves of that comparison; the missing piece is a per-inode walk that asserts the SIT bit
+for every block it names.
 | DOS attributes stored or refused | `COPY`/installers set them; silently dropping one is the class of defect that lands on the OS author | probe: `SetFileAttributes` → `GetFileAttributes` round trip |
 | the full dataset (326 files, ~10 MB) completes | a system volume holds far more than the 26-file subset | `scripts/torture/run.sh` without `--many`, `verify.py` pass |
 
