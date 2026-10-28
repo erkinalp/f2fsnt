@@ -40,10 +40,17 @@ and `ret`.
 
 ## Traps, in the order they cost time
 
-1. **`pkill -f qemu-system-i386` kills the job that launched QEMU**, because the job's own command line
-   contains the pattern -- and `pkill -x` does **not** solve it, because the process name is 17
-   characters and `pkill -x` matches at most 15.  Anchor the pattern instead:
-   `pkill -9 -f '^qemu-system-i386'`.  (This advice was wrong for a round before it was measured.)
+1. **Any pattern kill of qemu kills *every* QEMU on the box, including another round's VM.**  Two separate
+   problems, and the second one is the dangerous one:
+   * `pkill -f qemu-system-i386` also kills the job that launched QEMU, because the job's own command line
+     contains the pattern, and `pkill -x` does not solve it (the process name is 17 characters and `pkill -x`
+     matches at most 15);
+   * anchoring it -- `pkill -9 -f '^qemu-system-i386'` -- fixes that and **does not fix the other**: measured
+     2026-10-28, that exact command, run by a round doing its own cleanup, very likely killed a second
+     round's VM on another VNC display mid-boot.  The loss masquerades as a guest flake: it dies by signal,
+     the serial log stops normally, and there is no panic.
+   **Shut down through the QEMU monitor's `quit`, or `kill` the pid you recorded.**  This trap has now been
+   wrong twice, in two different ways, both times before anyone measured it.
 2. **Remastering the boot CD breaks FreeLoader.**  Replacing `/freeldr.ini` with `xorriso -boot_image any
    replay` produces an ISO that boots to "Error opening freeldr.ini/boot.ini" — its own reader cannot
    find the file in the rebuilt filesystem.  Boot the original CD and use the menu instead.
