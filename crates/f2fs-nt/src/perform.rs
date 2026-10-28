@@ -360,7 +360,7 @@ pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 /// The mapped status of whatever refuses: a missing old or new parent, a target that exists and may not be
 /// replaced, a name that is too long, or an I/O failure.
 pub fn rename(
-    volume: &VolumeContext,
+    state: &mut crate::context::DeviceState,
     old_parent: u32,
     old_name: &[u8],
     new_path: &str,
@@ -368,10 +368,8 @@ pub fn rename(
 ) -> core::result::Result<(), i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
-    require_writable(volume)?;
-    let Some(mount) = volume.mount.as_ref() else {
-        return Err(status::STATUS_NOT_IMPLEMENTED);
-    };
+    require_writable(&state.volume)?;
+    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
     let (new_parent_path, new_name) = split(new_path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
     let new_name = new_name.as_bytes();
     if new_name.is_empty() {
@@ -419,19 +417,18 @@ pub fn rename(
     if target_exists && !replace_if_exists {
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
     }
-    let mut writer = open_writer(mount.device()).map_err(map_error)?;
-    if target_exists {
-        // The core refuses to overwrite ("the new name is already in use") rather than guessing, so a
-        // replacing rename is an **unlink and a rename in one writer session**.  That pair is atomic from a
-        // reader's point of view because there is exactly one commit at the end: if the rename fails, this
-        // function returns before committing and the unlink is never published.
-        writer.unlink(new_parent, new_name).map_err(map_error)?;
-    }
-    writer
-        .rename(old_parent, old_name, new_parent, new_name)
-        .map_err(map_error)?;
-    writer.commit().map_err(map_error)?;
-    Ok(())
+    with_writer(state, |writer| {
+        if target_exists {
+            // The core refuses to overwrite ("the new name is already in use") rather than guessing, so a
+            // replacing rename is an **unlink and a rename in one writer session**.  That pair is atomic from
+            // a reader's point of view because there is exactly one commit at the end: if the rename fails,
+            // this returns before committing and the unlink is never published.
+            writer.unlink(new_parent, new_name).map_err(map_error)?;
+        }
+        writer
+            .rename(old_parent, old_name, new_parent, new_name)
+            .map_err(map_error)
+    })
 }
 
 /// Adds a second name for an existing inode, which is `FileLinkInformation`.
@@ -449,13 +446,15 @@ pub fn rename(
 /// # Errors
 /// The mapped status of whatever refuses: a missing or non-directory parent, a taken name, a directory
 /// target, or an I/O failure.
-pub fn link(volume: &VolumeContext, ino: u32, new_path: &str) -> core::result::Result<(), i32> {
+pub fn link(
+    state: &mut crate::context::DeviceState,
+    ino: u32,
+    new_path: &str,
+) -> core::result::Result<(), i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
-    require_writable(volume)?;
-    let Some(mount) = volume.mount.as_ref() else {
-        return Err(status::STATUS_NOT_IMPLEMENTED);
-    };
+    require_writable(&state.volume)?;
+    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
     let (new_parent_path, new_name) = split(new_path).ok_or(status::STATUS_OBJECT_NAME_INVALID)?;
     let new_name = new_name.as_bytes();
     if new_name.is_empty() {
@@ -487,10 +486,7 @@ pub fn link(volume: &VolumeContext, ino: u32, new_path: &str) -> core::result::R
     if exists {
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
     }
-    let mut writer = open_writer(mount.device()).map_err(map_error)?;
-    writer.link(ino, new_parent, new_name).map_err(map_error)?;
-    writer.commit().map_err(map_error)?;
-    Ok(())
+    with_writer(state, |writer| writer.link(ino, new_parent, new_name).map_err(map_error))
 }
 
 /// Applies a security descriptor to an inode.
@@ -821,10 +817,8 @@ pub fn write(
     // Serialised against every other request on this volume, like the read path.
     let _held = crate::gate::enter();
     // A read-only mount answers like a write-protected volume rather than pretending to write.
-    require_writable(volume)?;
-    let Some(mount) = volume.mount.as_ref() else {
-        return Err(status::STATUS_NOT_IMPLEMENTED);
-    };
+    require_writable(&state.volume)?;
+    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
     // A directory is refused here, as the read path refuses it, rather than left to the core's
     // "unsupported": both handlers should agree on what a directory is not.
     {
@@ -881,16 +875,14 @@ pub fn write(
 /// # Errors
 /// As [`read`] and [`write`].
 pub fn set_end_of_file(
-    volume: &VolumeContext,
+    state: &mut crate::context::DeviceState,
     ino: u32,
     size: u64,
 ) -> core::result::Result<(), i32> {
     let _held = crate::gate::enter();
     // A read-only mount answers like a write-protected volume rather than pretending to write.
-    require_writable(volume)?;
-    let Some(mount) = volume.mount.as_ref() else {
-        return Err(status::STATUS_NOT_IMPLEMENTED);
-    };
+    require_writable(&state.volume)?;
+    let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
     {
         let fs = mount.open()?;
         let inode = fs.inode(ino).map_err(map_error)?;
@@ -901,24 +893,21 @@ pub fn set_end_of_file(
         if size == current {
             return Ok(());
         }
-        if size < current {
-            drop(fs);
-            let mut writer = open_writer(mount.device()).map_err(map_error)?;
-            writer.truncate(ino, size).map_err(map_error)?;
-            writer.commit().map_err(map_error)?;
-            return Ok(());
-        }
         drop(fs);
-        // Extending: the bytes between the old end and the new one are zeros, written for real.
-        let mut writer = open_writer(mount.device()).map_err(map_error)?;
-        let zeros = alloc::vec![0u8; 64 * 1024];
-        let mut at = current;
-        while at < size {
-            let n = usize::try_from((size - at).min(zeros.len() as u64)).unwrap_or(0);
-            writer.write_at(ino, at, &zeros[..n]).map_err(map_error)?;
-            at += n as u64;
+        if size < current {
+            return with_writer(state, |writer| writer.truncate(ino, size).map_err(map_error));
         }
-        writer.commit().map_err(map_error)?;
+        // Extending: the bytes between the old end and the new one are zeros, written for real.
+        return with_writer(state, |writer| {
+            let zeros = alloc::vec![0u8; 64 * 1024];
+            let mut at = current;
+            while at < size {
+                let n = usize::try_from((size - at).min(zeros.len() as u64)).unwrap_or(0);
+                writer.write_at(ino, at, &zeros[..n]).map_err(map_error)?;
+                at += n as u64;
+            }
+            Ok(())
+        });
     }
     Ok(())
 }
@@ -932,18 +921,15 @@ pub fn set_end_of_file(
 /// # Errors
 /// As [`create`].
 pub fn remove(
-    volume: &VolumeContext,
+    state: &mut crate::context::DeviceState,
     parent_ino: u32,
     name: &[u8],
 ) -> core::result::Result<(), i32> {
     let _held = crate::gate::enter();
-    let Some(mount) = volume.mount.as_ref() else {
+    if state.volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
-    };
-    let mut writer = open_writer(mount.device()).map_err(map_error)?;
-    writer.unlink(parent_ino, name).map_err(map_error)?;
-    writer.commit().map_err(map_error)?;
-    Ok(())
+    }
+    with_writer(state, |writer| writer.unlink(parent_ino, name).map_err(map_error))
 }
 
 /// Flushes the volume's device.
@@ -1328,6 +1314,45 @@ fn open_writer<'d>(device: &'d dyn BlockDevice) -> f2fs_core::Result<Writer<'d>>
     Writer::open_repairing(device).map(|(writer, _report)| writer)
 }
 
+/// Runs `body` against a writer and makes the result durable according to the volume's write mode.
+///
+/// The single place the two modes differ, and only in two things: **which writer the request gets**, and
+/// **whether the checkpoint is written now**.
+///
+/// * [`WriteMode::WriteThrough`] -- a fresh writer, committed before returning.  Every production mount has
+///   always used this (it is the default), so routing the mutating paths through here cannot change what
+///   they do; that neutrality is what phase 1 of write-back is for.
+/// * [`WriteMode::WriteBack`] -- the mount's writer, **left dirty**; `flush`, the last handle closing and
+///   shutdown commit it.  Safe only once *every* mutating path shares it, because two live writers each
+///   publish a checkpoint that omits the other's log entries -- the corruption recorded in
+///   `docs/vm-evidence.md`, where the committing writer succeeded while dropping the other's inodes.
+fn with_writer<T>(
+    state: &mut crate::context::DeviceState,
+    body: impl FnOnce(&mut Writer<'static>) -> core::result::Result<T, i32>,
+) -> core::result::Result<T, i32> {
+    if state.volume.write_mode == crate::context::WriteMode::WriteThrough {
+        let device = {
+            let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+            // SAFETY: the writer is dropped before this function returns, and the mount owns the device.
+            unsafe { Mount::device_static(mount) }
+        };
+        let mut writer = open_writer(device).map_err(map_error)?;
+        let out = body(&mut writer)?;
+        writer.commit().map_err(map_error)?;
+        return Ok(out);
+    }
+    if state.writer.is_none() {
+        let device = {
+            let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+            // SAFETY: the writer is dropped with the device extension, which owns the mount.
+            unsafe { Mount::device_static(mount) }
+        };
+        state.writer = Some(open_writer(device).map_err(map_error)?);
+    }
+    let writer = state.writer.as_mut().expect("installed above");
+    body(writer)
+}
+
 /// Reconciles a volume left dirty by a crash, before it is mounted.
 ///
 /// This is the boot path's decision, kept out of `leak` so it is testable on the host: a crash leaves
@@ -1456,7 +1481,7 @@ mod tests {
 
         let status = write(&mut state, 3, 0, b"x").expect_err("a read-only mount refuses writes");
         assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
-        let status = set_end_of_file(&state, 3, 0).expect_err("truncate too");
+        let status = set_end_of_file(&mut state, 3, 0).expect_err("truncate too");
         assert_eq!(status, crate::status::STATUS_MEDIA_WRITE_PROTECTED);
         // Reading is what the volume is still for, so it must not be gated with the writes.
         let _ = read(&state, 3, 0, &mut [0u8; 1]);
@@ -1676,7 +1701,7 @@ mod tests {
             AclEntry, PosixAcl, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER, ACL_READ, ACL_UNDEFINED_ID, ACL_USER,
             ACL_USER_OBJ, ACL_WRITE,
         };
-        let state = state();
+        let mut state = state();
         let acl = PosixAcl {
             entries: alloc::vec![
                 AclEntry::named(ACL_USER_OBJ, ACL_READ | ACL_WRITE, ACL_UNDEFINED_ID),
@@ -1776,7 +1801,7 @@ mod tests {
     /// correct records.
     #[test]
     fn a_single_entry_query_gets_one_record_and_a_terminated_chain() {
-        let state = state();
+        let mut state = state();
         let at = |i: usize, r: &[u8]| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
 
         // The whole directory first, so the comparison below is against a real listing.
@@ -1813,7 +1838,7 @@ mod tests {
     /// `dir`-style `FindFirstFile`/`FindNextFile` loop is the case that would have shown it.)
     #[test]
     fn a_continuation_returns_the_next_entries_rather_than_matching_the_marker() {
-        let state = state();
+        let mut state = state();
         let mut first = alloc::vec![0u8; 16384];
         let one = read_directory(&state, 3, 0, None, &mut first, true).expect("the first entry");
         assert!(one.information > 0);
@@ -2329,13 +2354,13 @@ mod tests {
         write(&mut state, outcome.ino, 0, b"hello world").expect("write 11 bytes");
 
         // Shrink to five: the core's truncate is exactly this.
-        set_end_of_file(&state, outcome.ino, 5).expect("shrink");
+        set_end_of_file(&mut state, outcome.ino, 5).expect("shrink");
         let mut buf = [0u8; 16];
         assert_eq!(read(&state, outcome.ino, 0, &mut buf).expect("read"), 5);
         assert_eq!(&buf[..5], b"hello");
 
         // Extend: the bytes between are zeros, written for real.
-        set_end_of_file(&state, outcome.ino, 5000).expect("extend");
+        set_end_of_file(&mut state, outcome.ino, 5000).expect("extend");
         let mut tail = [0xFFu8; 16];
         let n = read(&state, outcome.ino, 4990, &mut tail).expect("read tail");
         assert_eq!(n, 10);
@@ -2345,7 +2370,7 @@ mod tests {
 
         // And a directory cannot have its end set.
         assert_eq!(
-            set_end_of_file(&state, 3, 0),
+            set_end_of_file(&mut state, 3, 0),
             Err(status::STATUS_INVALID_DEVICE_REQUEST)
         );
     }
@@ -2358,7 +2383,7 @@ mod tests {
         let outcome = create(&state, "/gone.bin", action, step, 0).expect("create");
         assert_eq!(resolve(&state, "/gone.bin").expect("resolve").0, Presence::File);
 
-        remove(&state, 3, b"gone.bin").expect("remove");
+        remove(&mut state, 3, b"gone.bin").expect("remove");
         assert_eq!(
             resolve(&state, "/gone.bin").expect("resolve").0,
             Presence::Missing,
@@ -2497,7 +2522,7 @@ mod tests {
     /// filtered sequence, which is the sequence the caller is being shown.
     #[test]
     fn a_filtered_enumeration_walks_only_the_matches_and_the_cursor_counts_them() {
-        let state = state();
+        let mut state = state();
         // Three more names, two of which the pattern below matches.
         for name in ["alpha.log", "beta.log", "gamma.dat"] {
             let (action, step) =
@@ -2550,7 +2575,7 @@ mod tests {
     /// query that returns no entry is `STATUS_NO_SUCH_FILE`, a later one is `STATUS_NO_MORE_FILES`.
     #[test]
     fn an_empty_first_query_is_not_the_same_answer_as_the_end_of_the_enumeration() {
-        let state = state();
+        let mut state = state();
         let mut buffer = alloc::vec![0u8; 16384];
 
         // A pattern that cannot match anything, asked for the first time.
@@ -2598,7 +2623,7 @@ mod tests {
     /// not overwrite a file the caller never named.
     #[test]
     fn a_rename_moves_a_name_and_replaces_only_when_told_to() {
-        let state = state();
+        let mut state = state();
         for name in ["/one.txt", "/two.txt"] {
             let (action, step) = crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, name).expect("resolve").0)
                 .expect("a decision");
@@ -2607,23 +2632,23 @@ mod tests {
         let before = resolve(&state, "/one.txt").expect("resolve").1;
 
         // Move it, keeping the inode: a rename is not a copy.
-        rename(&state.volume, 3, b"one.txt", "/renamed.txt", false).expect("rename");
+        rename(&mut state, 3, b"one.txt", "/renamed.txt", false).expect("rename");
         assert_eq!(resolve(&state, "/one.txt").expect("resolve").0, Presence::Missing, "the old name is gone");
         assert_eq!(resolve(&state, "/renamed.txt").expect("resolve").1, before, "the same inode moved");
 
         // A target that exists is a collision when the caller did not ask to replace it.
-        let collision = rename(&state.volume, 3, b"renamed.txt", "/two.txt", false);
+        let collision = rename(&mut state, 3, b"renamed.txt", "/two.txt", false);
         assert_eq!(collision, Err(status::STATUS_OBJECT_NAME_COLLISION), "no silent overwrite");
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").1 != before, true, "and it is untouched");
 
         // Renaming a name onto itself is a no-op, not a collision and not a deletion -- with the replace
         // logic above it, an unguarded implementation would unlink the very entry it then renames.
-        rename(&state.volume, 3, b"two.txt", "/two.txt", false).expect("self-rename with no replace");
-        rename(&state.volume, 3, b"two.txt", "/two.txt", true).expect("self-rename with replace");
+        rename(&mut state, 3, b"two.txt", "/two.txt", false).expect("self-rename with no replace");
+        rename(&mut state, 3, b"two.txt", "/two.txt", true).expect("self-rename with replace");
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").0, Presence::File, "it is still there");
 
         // Asked to replace, it replaces.
-        rename(&state.volume, 3, b"renamed.txt", "/two.txt", true).expect("replace");
+        rename(&mut state, 3, b"renamed.txt", "/two.txt", true).expect("replace");
         assert_eq!(resolve(&state, "/renamed.txt").expect("resolve").0, Presence::Missing);
         assert_eq!(resolve(&state, "/two.txt").expect("resolve").1, before, "the moved inode took the name");
     }
@@ -2631,13 +2656,13 @@ mod tests {
     /// A hard link through the NT layer: a second name, one inode, and a directory refused.
     #[test]
     fn a_link_gives_a_file_a_second_name() {
-        let state = state();
+        let mut state = state();
         let (action, step) = crate::create::decide(FILE_OPEN_IF, 0, resolve(&state, "/a.txt").expect("resolve").0)
             .expect("a decision");
         create(&state, "/a.txt", action, step, 0).expect("create");
         let ino = resolve(&state, "/a.txt").expect("resolve").1;
 
-        link(&state.volume, ino, "/b.txt").expect("link");
+        link(&mut state, ino, "/b.txt").expect("link");
         assert_eq!(resolve(&state, "/b.txt").expect("resolve").1, ino, "the same inode, a second name");
         assert!(resolve(&state, "/a.txt").expect("resolve").0 != Presence::Missing, "the first survives");
 
@@ -2645,7 +2670,7 @@ mod tests {
         // either status, which is why a guest found the driver answering `STATUS_NOT_IMPLEMENTED` to an
         // ordinary link onto an existing name and nothing here objected.
         assert_eq!(
-            link(&state.volume, ino, "/a.txt"),
+            link(&mut state, ino, "/a.txt"),
             Err(status::STATUS_OBJECT_NAME_COLLISION),
             "linking onto an existing name does not replace it",
         );

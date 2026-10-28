@@ -613,7 +613,10 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
     let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+    // **The mutable state, not the read-only volume.**  Every arm of this request mutates the volume, and
+    // under write-back they must all share the mount's writer instead of opening their own -- so the handler
+    // carries the state and the mutating paths take it.
+    let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     let outcome = match class {
@@ -625,7 +628,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
             };
             let size = u64::from_le_bytes(buffer[..8].try_into().expect("eight bytes"));
-            crate::perform::set_end_of_file(volume, context.ino, size)
+            crate::perform::set_end_of_file(state, context.ino, size)
         }
         // **Setting the position**, which is `SetFilePointer`'s class and the other half of the position
         // contract: reads and writes advance `FileObject->CurrentByteOffset` (see `advance_position`), so a
@@ -678,7 +681,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             let Ok(text) = core::str::from_utf8(&path) else {
                 return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
             };
-            crate::perform::rename(volume, context.parent_ino, &context.name, text, replace)
+            crate::perform::rename(state, context.parent_ino, &context.name, text, replace)
         }
         // **Hard link.**  The same structure, and the same refusal for a non-null `RootDirectory`.
         classes::FILE_LINK_INFORMATION => {
@@ -699,7 +702,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             let Ok(text) = core::str::from_utf8(&path) else {
                 return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
             };
-            crate::perform::link(volume, context.ino, text)
+            crate::perform::link(state, context.ino, text)
         }
         classes::FILE_DISPOSITION_INFORMATION => {
             if length < 1 {
@@ -712,7 +715,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 // Clearing the flag is a no-op: nothing was marked.
                 Ok(())
             } else {
-                crate::perform::remove(volume, context.parent_ino, &context.name)
+                crate::perform::remove(state, context.parent_ino, &context.name)
             }
         }
         // The class a *modern* caller sends; the two carry different payloads -- a byte against a dword
@@ -730,7 +733,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             };
             let flags = u32::from_le_bytes(buffer[..4].try_into().expect("four bytes"));
             match classes::disposition_ex(flags) {
-                Ok(true) => crate::perform::remove(volume, context.parent_ino, &context.name),
+                Ok(true) => crate::perform::remove(state, context.parent_ino, &context.name),
                 Ok(false) => Ok(()),
                 Err(status) => return unsafe { fail(irp, status) },
             }
