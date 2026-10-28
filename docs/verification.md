@@ -478,6 +478,13 @@ from a failure message:
   run was the variable;
 * **`-j 2`**, because the linker has segfaulted on this box under memory pressure with the
   default job count;
+* **a build directory written while the filesystem was full can hold corrupt artifacts, and the
+  failure looks like a code error.**  `cargo build --target i686-pc-windows-gnu` failed to link with
+  undefined references to symbols whose names were visibly damaged -- `dyiNg_next`, and a v0-mangled
+  `_RNvMs_NtCs(nDpwxwt2XF_...` with a `(` where a crate disambiguator belongs.  Neither is a name rustc
+  can emit.  A rebuild in a **fresh** `CARGO_TARGET_DIR` linked and produced the expected DLL.  The tell
+  is a mangled symbol containing a character outside `[A-Za-z0-9_]`; the remedy is a clean target
+  directory, not a code change.
 * **a full disk makes the differential harness look like a driver bug.**  When `/` filled on
   2026-10-28 the gate failed with `truncate - CORRUPT-FAILED` and `clean CHANGED  repairing a clean
   volume broke or unsettled it`, because `cp` of the base image had failed with `No space left on
