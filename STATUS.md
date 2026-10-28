@@ -163,8 +163,12 @@ it is a claim.
   * a first query with `FileName = NULL`, which NT defines as "no filter", was read as an empty pattern and
     returned nothing -- a zero-length pattern matches no name.  Fixed in `27fd6e8`: a zeroed slot means no
     filter, which is the same test in both layouts (an embedded non-empty name has a non-zero `Length`, an
-    indirect one a non-zero pointer).  **Awaiting its boot**; not reachable from `dir` or `FindFirstFile`,
-    which is why it survived this long.
+    indirect one a non-zero pointer).  **Confirmed on the guest**: a literal-null first query returns
+    `STATUS_SUCCESS`, `Information = 752` and **seven records in one call**, where it returned nothing
+    before, and the second call terminates.  It is measurably *not* the empty-string case -- ReactOS stores
+    the null pointer verbatim (`iofunc.c:2014/2034/2235`) and the two behave differently in the same boot.
+    Not reachable from `dir` or `FindFirstFile`, which is why it survived this long; on the documented
+    embedded layout an empty embedded name would now mean "no filter" too, which is unmeasured on Windows.
 * **A directory query could panic the driver.**  `UnicodeString::as_units` built a slice from `Buffer`, and
   `from_raw_parts` panics on a null or unaligned pointer -- one query took the guest down that way after a
   plausibility check on the *length* had passed.  The check now includes the pointer, `units_checked`

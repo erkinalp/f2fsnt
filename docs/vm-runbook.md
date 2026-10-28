@@ -103,7 +103,13 @@ to the boot-time set.  That is the next step, and it needs the installer, which 
    entry point WaitOnAddress could not be located in api-ms-win-core-synch-l1-2-0.dll"* — ReactOS does
    not implement that Windows-8 synchronisation primitive.  The driver under test is `no_std` and
    unaffected, but every harness has to be **C**, or `no_std` Rust.
-11. **A raw-disk `ReadFile` needs a sector-aligned *buffer*, not just an aligned offset.**  Reading 8
+11. **Copy images with `dd`, never `cp`, on this host.**  With the root filesystem full, GNU `cp` on its
+    f2fs root **reproducibly drops two bytes** from a 255 MB image (`0x10` at offsets 206,290,016 and
+    206,293,152 becomes `0x00`, with or without `--sparse=always`); `dd` and a Python copy are faithful.
+    A `cp` copy can therefore differ from its source, which shows up as a changing hash on an unchanged
+    file, or as a checker complaining about a volume the driver never touched.  Also: `f2fsnt check` is
+    read-only, and `fsck.f2fs -f` **rewrites its input**, so run it on a throwaway copy.
+12. **A raw-disk `ReadFile` needs a sector-aligned *buffer*, not just an aligned offset.**  Reading 8
    bytes at 1024 out of a stack array failed with `ERROR_INVALID_PARAMETER`; the same read into a
    `__attribute__((aligned(4096)))` buffer returns the F2FS magic `10 20 f5 f2`.  `\\.\PhysicalDrive0`
    opens fine on ReactOS, which is how that was found.
