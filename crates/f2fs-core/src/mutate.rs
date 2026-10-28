@@ -5153,4 +5153,28 @@ mod tests {
         let first = buf[..n].iter().zip(payload.iter()).position(|(a, b)| a != b);
         assert_eq!((n, first), (4096, None), "the session must read its own bytes");
     }
+
+    /// **The assertion this project should have written first**: the block the inode names must hold the payload.
+    ///
+    /// Every other test here checks a *read*, which goes through the same mapping that writes do, so a mapping that
+    /// is wrong in the same way on both sides passes. The guest's volume showed the mapping is wrong in one way only:
+    /// `size-4096.bin`'s payload was found at block 5639 while `f2fsnt stat` reported `addr: [5640]`, and block 5640
+    /// held zeros. This test asks the device directly, at the address the inode published.
+    #[test]
+    fn the_inode_names_the_block_that_holds_the_payload() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).expect("open");
+        let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        // A fresh file is created inline and empty, which is the shape the guest's copy produces.
+        let ino = w.create_file(3, b"payload.bin", &[]).expect("create");
+        w.write_at(ino, 0, &payload).expect("write");
+
+        let inode = w.read_inode(ino).expect("inode");
+        assert_eq!(inode.size(), 4096, "the size the writer recorded");
+        let addr = w.data_at(&inode, 0).expect("the address the inode names");
+        assert_ne!(addr, 0, "a 4 KiB payload cannot live inline");
+        let block = w.read_block(addr).expect("read the named block");
+        let first = block.iter().zip(payload.iter()).position(|(a, b)| a != b);
+        assert_eq!(first, None, "block {addr} must hold the payload, not zeros or a neighbour's data");
+    }
 }

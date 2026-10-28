@@ -938,3 +938,21 @@ So the assignment that names the block is not the one that is wrong, which leave
 The next step distinguishes them cheaply and on the host: a regression test that writes 4096 bytes to a freshly
 created file (inline, empty), then asserts `i_addr[0]` holds the payload's bytes via a direct device read.  That
 needs no guest, and it is the assertion this goal should have written twenty rounds ago.
+
+### The last test passes, which reverses the hypothesis
+
+`the_inode_names_the_block_that_holds_the_payload` writes 4096 bytes to a freshly created (inline, empty) file, then
+reads the block `i_addr[0]` names **directly from the device** and requires the payload there. It passes.
+
+So on this tree's volume the writer's mapping is right, and `alloc_data_block`, `main_block` and the `i_addr`
+assignment are all confirmed correct by an assertion rather than by reading. But the guest's volume had the payload at
+5639 and `f2fsnt stat` reporting 5640 -- a one-block disagreement between where the data is and where the *tool says*
+the inode points.
+
+That disagreement now has one shape that fits every observation: **the reader's mapping is the one that is off**, and
+it is shared by `f2fsnt stat`, `f2fsnt cat` and the driver's read path. Writes land correctly; every read asks for the
+next block and gets zeros. It explains the copy-out failures, the in-phase readback failures and the host digest
+mismatches at once -- and it means the payloads may have been on the volume all along.
+
+The next step is therefore not in the writer at all: compare `data_at` against the block a *released* volume's inode
+names, using the image that produced this evidence, and check `cat`'s mapping against `stat`'s.
