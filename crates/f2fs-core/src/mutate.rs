@@ -5127,4 +5127,30 @@ mod tests {
             }
         }
     }
+
+    /// **The driver's in-phase path, which no test mirrored**: create (which commits, as `Durability::Now`
+    /// does), write (deferred), then read back **through the same session's view** -- in write-back a file must
+    /// read back its own bytes before anything is committed.
+    ///
+    /// Every earlier host test either committed before reading or read through a fresh mount. The driver does
+    /// neither: its reads go through `Writer::view()` while the session is still dirty, which is the path the
+    /// guest measured as broken (`stage=content` on 25 of 26 files, in-phase).
+    #[test]
+    fn a_write_back_session_reads_its_own_bytes_across_a_create() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).expect("open");
+        let payload: alloc::vec::Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let ino = w.create_file(3, b"phase.bin", &[]).expect("create");
+        // `create` is a metadata operation: the driver publishes it immediately.
+        w.commit().expect("the create's commit");
+        // The deferred write, after that commit, on the same session.
+        w.write_at(ino, 0, &payload).expect("write");
+        let view = w.view().expect("the session's view");
+        let inode = view.inode(ino).expect("inode through the view");
+        assert_eq!(inode.size(), 4096, "the deferred write has to be visible through the view");
+        let mut buf = alloc::vec![0u8; 4096];
+        let n = view.read(&inode, 0, &mut buf).expect("read through the view");
+        let first = buf[..n].iter().zip(payload.iter()).position(|(a, b)| a != b);
+        assert_eq!((n, first), (4096, None), "the session must read its own bytes");
+    }
 }

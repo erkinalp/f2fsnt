@@ -428,9 +428,24 @@ So the defect is downstream of `perform::write`'s entry -- inside the session's 
 received.  That is the narrowest the search has been, and it is narrow because the instrument said so rather than
 because the reasoning was elegant.
 
-The next step is inside the writer rather than around it: `write_at` reports success, `rewrite_inode` runs, and a
-read through the same session still disagrees -- so the question is now which of those two facts is not what it
-appears, and the answer is one host test away using a session that outlives several commits.
+Host evidence narrows it further.  `a_write_back_session_reads_its_own_bytes_across_a_create` mirrors the driver's
+exact in-phase path -- create, commit (as `Durability::Now` does), then a deferred write, then a read through
+`view()` on the same session -- and **it passes**: `(4096, None)`, the session reads its own bytes with no
+commit in between.
+
+So the core's session is not wrong in that shape, and the difference has to be something the host test does not
+model.  Two facts about the guest volume that the host fixture does not share:
+
+* it is made by **`mkfs.f2fs`**, not by this tree's `format()` -- different geometry, different SIT, different
+  free-segment layout;
+* it is **255 MB**, not the 64 MiB a `VecDevice::zeroed(16384)` gives.
+
+The host fixture that closes that gap exists and has not been used yet: `f2fs_host::FileDevice` opens a real image
+file, so a test can `mkfs.f2fs` a 255 MB image, drive the driver's sequence through it, and see whether the
+defect appears.  That is the next step, and it is the last unmodelled variable in the reproduction.
+
+(The guest volume is **not** pre-populated -- `build-media.sh`'s own header says `mkfs.f2fs` and empty -- so
+"overwriting existing data" is not the difference either.)
 
 Two facts that make this a real refactor rather than a rename:
 
