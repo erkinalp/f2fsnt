@@ -478,6 +478,12 @@ from a failure message:
   run was the variable;
 * **`-j 2`**, because the linker has segfaulted on this box under memory pressure with the
   default job count;
+* **a full disk makes the differential harness look like a driver bug.**  When `/` filled on
+  2026-10-28 the gate failed with `truncate - CORRUPT-FAILED` and `clean CHANGED  repairing a clean
+  volume broke or unsettled it`, because `cp` of the base image had failed with `No space left on
+  device` and the harness then corrupted and checked a partial file.  Nothing was wrong with the
+  code: freeing 36 GB and re-running gave `8 case(s): 0 disagreement(s)`.  The tell is `cp:` in the
+  harness's own output -- read it before believing a red gate.
 * **one observed flake, recorded rather than buried.**  On 2026-10-28 the gate failed once on
   `f2fs-install`'s `a_payload_larger_than_the_direct_nodes_survives_the_install`, at the final
   `assert_eq!(got, big, "the payload must survive the round trip byte for byte")` -- the *count* that
