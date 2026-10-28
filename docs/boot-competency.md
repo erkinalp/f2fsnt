@@ -150,8 +150,31 @@ blocks.
 * the guest's `LockFileEx`/`UnlockFileEx` check (`scripts/torture/guest/torture.c`, stage `lock`) is the measurement,
   and today it is the only failure in the ordinary-program suite (32 of 33).
 
-What is still needed before code: the `Parameters.LockControl` offsets (length, key, byte offset, flags) from
-`tools/nt-offsets/off.c`, because this driver reads stack-location fields by measured offset and refuses to guess.
+**The `Parameters.LockControl` layout, read from the reference (`sdk/include/ddk/fltkernel.h:327-334`):**
+
+```c
+struct {
+    PLARGE_INTEGER Length;      /* a POINTER, not a value */
+    ULONG POINTER_ALIGNMENT Key;
+    LARGE_INTEGER ByteOffset;
+    PEPROCESS ProcessId;        /* the caller's process is IN the parameters */
+    BOOLEAN FailImmediately;
+    BOOLEAN ExclusiveLock;
+} LockControl;
+```
+
+Two corrections to the plan this replaces:
+
+* `Length` is a **pointer** to a `LARGE_INTEGER`, so the handler dereferences it rather than reading eight bytes
+  in place -- reading it as a value would take the pointer's low half as the length, which is the kind of defect
+  that locks the wrong range and looks like the application's bug;
+* the **process is in the parameters** (`ProcessId`), so `IoGetCurrentProcess()` is not needed for the check and
+  the `FsRtlFastCheckLockFor*` call takes that field.  (For a *filter* driver the field is the originating process;
+  for an FSD it is the requester, which is what the per-process exclusion needs.)
+
+Still needed before code: those offsets as measured numbers from `tools/nt-offsets/off.c` -- `Key` is
+`POINTER_ALIGNMENT`, so its offset is not 8 on both targets, and this driver reads stack-location fields by
+measured offset and does not guess.
 
 
 | item | why it blocks a boot | how it is measured |
