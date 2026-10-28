@@ -35,8 +35,14 @@ pub const STATUS_WRONG_VOLUME: NTSTATUS = 0xC000_0012u32 as NTSTATUS;
 
 /// `STATUS_INVALID_INFO_CLASS`: the answer for a query class this driver does not serve.
 pub const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xC000_0003u32 as NTSTATUS;
-/// `STATUS_NO_MORE_FILES`.
+/// `STATUS_NO_MORE_FILES`: the enumeration has ended.
 pub const STATUS_NO_MORE_FILES: NTSTATUS = 0x8000_0006u32 as NTSTATUS;
+/// `STATUS_NO_SUCH_FILE`: an **initial** directory query found nothing to return.
+///
+/// Distinct from [`STATUS_NO_MORE_FILES`], and the reference depends on the difference: ReactOS's fastfat
+/// answers `STATUS_NO_SUCH_FILE` when the first query of an enumeration returns no entry and
+/// `STATUS_NO_MORE_FILES` when a later one does (`dirctrl.c:797-815`).  Measured `0xC000_000F`.
+pub const STATUS_NO_SUCH_FILE: NTSTATUS = 0xC000_000Fu32 as NTSTATUS;
 
 /// `STATUS_BUFFER_OVERFLOW`.
 ///

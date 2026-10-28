@@ -312,12 +312,23 @@ pub fn read_directory(
     let placed = crate::dirquery::place(&records, buffer);
     trace("rd: placed");
     Ok(Listing {
-        // **An empty candidate list is the end of the enumeration, not an overflow.**  `status_of` sees
-        // only how many records were written, so it cannot tell "the buffer is too small" from "there is
-        // nothing left" -- but this function can, because it holds the candidates.  Answering success with
-        // a zero byte count leaves the caller asking forever, which is exactly what `dir D:\` did.
+        // **An empty candidate list is a status, not an overflow.**  `status_of` sees only how many records
+        // were written, so it cannot tell "the buffer is too small" from "there is nothing left" -- but this
+        // function can, because it holds the candidates.  Answering success with a zero byte count leaves
+        // the caller asking forever, which is exactly what `dir D:\` did.
+        //
+        // The two empty cases are different answers, and the reference splits them on whether this is the
+        // *initial* query (`fastfat/dirctrl.c:797-815`): nothing to return on the first call is
+        // `STATUS_NO_SUCH_FILE` ("no such file"), and nothing after it is `STATUS_NO_MORE_FILES` ("the
+        // enumeration ended").  One status collapsed into the other made `FindFirstFile("D:\*.nomatch")`
+        // report `ERROR_NO_MORE_FILES` where Win32 wants `ERROR_FILE_NOT_FOUND` -- measured on the guest,
+        // where the user-visible `dir` line was right and the error code was not.
         status: if records.is_empty() {
-            status::STATUS_NO_MORE_FILES
+            if from == 0 {
+                status::STATUS_NO_SUCH_FILE
+            } else {
+                status::STATUS_NO_MORE_FILES
+            }
         } else {
             crate::dirquery::status_of(&placed)
         },
@@ -2105,5 +2116,52 @@ mod tests {
             offset += next;
         }
         assert!(count >= 5, "the unfiltered listing has the whole root, got {count}");
+    }
+
+    /// Nothing to return on the *first* query is a different status from nothing left on a later one.
+    ///
+    /// Measured on ReactOS: `FindFirstFile("D:\\*.nomatch")` reported `ERROR_NO_MORE_FILES` where Win32
+    /// wants `ERROR_FILE_NOT_FOUND`.  The reference splits these (`fastfat/dirctrl.c:797-815`): an initial
+    /// query that returns no entry is `STATUS_NO_SUCH_FILE`, a later one is `STATUS_NO_MORE_FILES`.
+    #[test]
+    fn an_empty_first_query_is_not_the_same_answer_as_the_end_of_the_enumeration() {
+        let state = state();
+        let mut buffer = alloc::vec![0u8; 16384];
+
+        // A pattern that cannot match anything, asked for the first time.
+        let first = read_directory(&state, 3, 0, Some("*.no-such-extension"), &mut buffer, false)
+            .expect("an empty first query is a status, not an error");
+        assert_eq!(first.information, 0);
+        assert_eq!(
+            first.status,
+            status::STATUS_NO_SUCH_FILE,
+            "the first query of an enumeration that matches nothing: ERROR_FILE_NOT_FOUND, not the end"
+        );
+
+        // The same pattern, but as a continuation.
+        let later = read_directory(&state, 3, 1, Some("*.no-such-extension"), &mut buffer, false)
+            .expect("still a status");
+        assert_eq!(later.information, 0);
+        assert_eq!(
+            later.status,
+            status::STATUS_NO_MORE_FILES,
+            "after the first query, nothing left is the end of the enumeration"
+        );
+
+        // A directory is never truly empty: `.` and `..` are entries, which is why the case above has to
+        // use a *filter* rather than an empty directory.  An earlier version of this test created one and
+        // asserted a zero information -- and got 200 bytes, two records, correctly.
+        let (action, step) =
+            crate::create::decide(FILE_OPEN_IF, crate::create::FILE_DIRECTORY_FILE, resolve(&state, "/sub").expect("resolve").0)
+                .expect("a decision");
+        create(&state, "/sub", action, step, crate::create::FILE_DIRECTORY_FILE).expect("mkdir");
+        let sub_ino = resolve(&state, "/sub").expect("resolve").1;
+        let sub = read_directory(&state, sub_ino, 0, None, &mut buffer, false).expect("a new directory");
+        assert_eq!(
+            sub.status,
+            status::STATUS_SUCCESS,
+            "a new directory still has `.` and `..`, so its first query succeeds"
+        );
+        assert!(sub.information > 0, "and returns them");
     }
 }
