@@ -5533,6 +5533,24 @@ And the constraint it implies on the write path, which is the part worth recordi
   repoints `i_addr`.  Under a live mapping that is exactly the divergence above: the view keeps writing the old
   pages, the inode names a new block, and neither side knows.
 
+**The seductive fourth option is to dodge coherence with exclusion**, and it is the worst of them.  "Support
+read-only mappings, and take an exclusive lock on the file while a view exists" sounds like it removes the
+staleness problem without a cache -- and it converts a *legal* NT pattern into a failure.  A read-only view plus a
+write handle is normal: log viewers, checksum and signature validators, backup and anti-virus readers, and
+SQLite's `mmap` mode all map read-only while something else writes.  NT's contract there is **coherence, not
+mutual exclusion**; exclusion is the property of *image* sections of files that must not change
+(`MmFlushImageSection` is the filesystem asking whether it may modify an image), not of data sections.
+
+The failure mode is what makes it unacceptable: the application sees a writable volume and opened the file with
+write access, and the write fails later, mid-operation, with a sharing or access status it has no way to
+anticipate -- or, if the exclusion is only enforced on some path, it succeeds on one path and is silently dropped
+on another.  That is "asymmetric" in the way that produces crashes and lost writes, and it is not detectable up
+front because nothing about the handle looks different.  Nor is it cheaper: enforcing it means implementing
+mandatory locking *and* its read/write-path checks, which is the very work it was meant to avoid.
+
+So the options are exactly two -- no sections, or coherent sections -- and if this driver ever grows a
+sections implementation, a read-only-only variant that excludes writers should be refused in review.
+
 So sections are **all or nothing**, and supporting them is an I/O-model decision, not a repair: the driver would
 have to adopt the cache manager (`CcInitializeCacheMap`, `CcCopyRead`/`CcCopyWrite` or the MDL forms, a
 `SectionObjectPointer` per file object, and `MmFlushImageSection`/`CcPurgeCacheSection` before anything that
