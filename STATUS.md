@@ -192,15 +192,19 @@ it is a claim.
   works because the IRP arrives in the calling thread's context; a bad pointer bugchecks.  `ProbeForRead`
   alone would not help -- it raises, and an unhandled raise is the same bugcheck -- so the fix is a
   `__try`/`__except` frame, which is a shim and a decision rather than a line.
-* **`GetFileAttributes` page-faults the kernel -- as last measured, on `18564fc`.**  A two-line probe
+* **`GetFileAttributes` used to page-fault the kernel, and no longer does** (confirmed on a guest,
+  2026-10-28).  The fault was real, and was measured on `18564fc`.  A two-line probe
   (`GetFileAttributesA("D:\\hello.txt")`) took ReactOS into KDB with a page fault inside `IopParseDevice`'s
   `RtlCopyMemory(OpenPacket->BasicInformation, FileBasicInfo, ReturnLength)` on the `QueryOnly` open path
   (`reactos file.c:1274`), reproduced from a clean boot and *before* the directory assertion, so it was not
   taint.  **The mechanism is not established**, and the measurement predates every fix of 2026-10-28 --
   including the completion one, and a request that is never completed is exactly the kind of thing that
-  leaves an open packet half-built.  Every round since has *avoided* this call on the strength of the old
-  warning, which means **it has never been re-tested on the current driver and may already be gone**.  The
-  next round should call it rather than route around it.
+  leaves an open packet half-built.  Every round since *avoided* the call on the strength of that warning -- which is
+  why it is worth saying plainly that **it has since been re-tested and returns**: `GetFileAttributesA`
+  gives `0x20` for a file and `0x10` for a directory, `NtQueryAttributesFile` writes a full
+  `FILE_BASIC_INFORMATION` over a poisoned buffer, and `GetFileAttributesExA` gives the size too.  The
+  mechanism of the old fault is still **not** established; the suspect (a garbage IRP `Information`
+  making `ReturnLength` huge) is a shape, not a finding, and is not asserted.
 
   The bullet that used to be here said the console never returns after a write probe; that was the
   completion defect, and it is fixed and confirmed -- the probe exits and is absent from a shutdown list

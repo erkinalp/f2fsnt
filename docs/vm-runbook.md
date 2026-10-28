@@ -58,9 +58,15 @@ and `ret`.
    perfectly healthy.  Run it last, and from a window you can afford to lose.
 6. **`X:` is the read-only live CD**, so a driver cannot be copied there; it loads from the data CD
    (`D:`) by path.  `sc` and `reg` both exist in ReactOS 0.4.16 and `sc` works when typed.
-7. **`GetFileAttributes` page-faults in a clean boot** -- a kernel fault in `IopParseDevice`
-   (`reactos file.c:1274`), reproduced from a fresh boot, so it is not taint from an earlier crash.  Do
-   not call it from a probe; `FindFirstFile` is the safe way to ask the same question.  **Still open.**
+7. **A trap that was real and is now gone: `GetFileAttributes` used to page-fault in a clean boot** -- a
+   kernel fault in `IopParseDevice` (`reactos file.c:1274`) on `18564fc`, reproduced from a fresh boot so
+   it was not taint.  It **returns on the current driver** (ninth round, `docs/vm-evidence.md`): `0x20`
+   for a file, `0x10` for a directory, `NtQueryAttributesFile` giving a fully-written
+   `FILE_BASIC_INFORMATION`, and `GetFileAttributesExA` giving the size as well.  Call it.
+   The trap is kept because of what it cost: for five rounds every probe **routed around** the call on
+   the strength of this line, so a fixed crash stayed on the books as a live one.  The mechanism of the
+   old fault was never established, and the suspect -- a garbage IRP `Information` making
+   `ReturnLength` huge -- is a shape, not a finding.
 8. **The drive letters differ between the live CD and an installed system.**  Live: `X:` is the CD,
    `D:` the data CD.  Installed: `C:` the system, `D:` the F2FS disk, **`E:` the data CD** -- so
    `copy D:\f2fs.sys ...` fails with "volume does not contain a recognized file system", which is the
