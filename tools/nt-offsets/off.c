@@ -22,6 +22,13 @@ EMIT(dio_type3, offsetof(IO_STACK_LOCATION, Parameters.DeviceIoControl.Type3Inpu
 EMIT(irp_size, sizeof(IRP))
 EMIT(irp_flags, offsetof(IRP, Flags))
 EMIT(irp_mdl, offsetof(IRP, MdlAddress))
+/* The MDL, for the `MmGetSystemAddressForMdl` shape: ReactOS exports `MmMapLockedPages` but not
+ * `MmGetSystemAddressForMdlSafe` (ntoskrnl.spec:877-879), so a driver has to do the macro's work itself and
+ * needs the two fields and the two flags to do it. */
+EMIT(mdl_flags, offsetof(MDL, MdlFlags))
+EMIT(mdl_mapped_va, offsetof(MDL, MappedSystemVa))
+EMIT(mdl_mapped_to_system_va, MDL_MAPPED_TO_SYSTEM_VA)
+EMIT(mdl_source_is_nonpaged_pool, MDL_SOURCE_IS_NONPAGED_POOL)
 EMIT(irp_usrbuf, offsetof(IRP, UserBuffer))
 EMIT(irp_sysbuf, offsetof(IRP, AssociatedIrp.SystemBuffer))
 EMIT(irp_iostatus, offsetof(IRP, IoStatus))

@@ -129,6 +129,19 @@ pub const IRP_USRBUF: usize = 112;
 /// memory it does not own.
 pub const IRP_MDL: usize = 8;
 
+/// `MDL::MdlFlags`, measured at 10.
+pub const MDL_FLAGS: usize = 10;
+
+/// `MDL::MappedSystemVa`, measured at 24 -- the address when the MDL is already mapped.
+pub const MDL_MAPPED_VA: usize = 24;
+
+/// `MDL_MAPPED_TO_SYSTEM_VA`, from the header: the mapping already exists.
+pub const MDL_MAPPED_TO_SYSTEM_VA: u16 = 1;
+
+/// `MDL_SOURCE_IS_NONPAGED_POOL`, from the header: nothing needs mapping.
+pub const MDL_SOURCE_IS_NONPAGED_POOL: u16 = 4;
+
+
 /// Measured: `kevent_size`.
 pub const KEVENT_SIZE: usize = 24;
 

@@ -101,6 +101,26 @@ _off_irp_flags:
 _off_irp_mdl:
 	.long	4
 	.long	0
+	.globl	_off_mdl_flags
+	.align 8
+_off_mdl_flags:
+	.long	6
+	.long	0
+	.globl	_off_mdl_mapped_va
+	.align 8
+_off_mdl_mapped_va:
+	.long	12
+	.long	0
+	.globl	_off_mdl_mapped_to_system_va
+	.align 8
+_off_mdl_mapped_to_system_va:
+	.long	1
+	.long	0
+	.globl	_off_mdl_source_is_nonpaged_pool
+	.align 8
+_off_mdl_source_is_nonpaged_pool:
+	.long	4
+	.long	0
 	.globl	_off_irp_usrbuf
 	.align 8
 _off_irp_usrbuf:

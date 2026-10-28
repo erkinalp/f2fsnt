@@ -16,6 +16,7 @@ EXPORTS
     KeInitializeEvent
     KeSetEvent
     KeWaitForSingleObject
+    MmMapLockedPages
     SeAccessCheck
     SeCaptureSubjectContext
     SeReleaseSubjectContext

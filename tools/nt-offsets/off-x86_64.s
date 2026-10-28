@@ -81,6 +81,22 @@ off_irp_flags:
 	.align 8
 off_irp_mdl:
 	.quad	8
+	.globl	off_mdl_flags
+	.align 8
+off_mdl_flags:
+	.quad	10
+	.globl	off_mdl_mapped_va
+	.align 8
+off_mdl_mapped_va:
+	.quad	24
+	.globl	off_mdl_mapped_to_system_va
+	.align 8
+off_mdl_mapped_to_system_va:
+	.quad	1
+	.globl	off_mdl_source_is_nonpaged_pool
+	.align 8
+off_mdl_source_is_nonpaged_pool:
+	.quad	4
 	.globl	off_irp_usrbuf
 	.align 8
 off_irp_usrbuf:

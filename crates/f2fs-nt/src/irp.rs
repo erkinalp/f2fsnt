@@ -766,13 +766,35 @@ pub unsafe fn buffer_of<'a>(irp: &Irp, length: usize) -> Option<&'a mut [u8]> {
     )?;
     let raw = match source {
         BufferSource::System(raw) | BufferSource::User(raw) => raw,
-        // **The MDL is the correct description and this is still the old behaviour, deliberately.**  Mapping it
-        // needs `MmGetSystemAddressForMdlSafe`, and a driver built with that import **failed to load on ReactOS**:
-        // measured 2026-10-28, `sc start f2fs` left the volume unmounted (`D:` reported `fs=""`, every file failing
-        // win32=1005) and no `f2fs.sys:` line appeared at all, so DriverEntry never ran.  Until the export question
-        // is settled on the target, reading `UserBuffer` keeps the behaviour that at least mounts -- it is wrong
-        // for direct I/O and that is written down, but a driver that cannot load fixes nothing.
-        BufferSource::Mdl(_) => irp.user_buffer(),
+        // **The MDL, through the export ReactOS actually has.**  `MmGetSystemAddressForMdlSafe` is not in its
+        // `ntoskrnl.spec` and a driver built with it failed to load, so the documented macro shape is done here:
+        // ask the flags whether the pages are already mapped (return `MappedSystemVa`), and call
+        // `MmMapLockedPages` only when they say they are not.  `AccessMode` is `KernelMode` (0).
+        BufferSource::Mdl(mdl) => {
+            // SAFETY: `mdl` came from this IRP and points at a live MDL; both offsets were measured by
+            // `tools/nt-offsets` rather than remembered, and `MdlFlags` is read unaligned because the structure
+            // packs it two bytes into a pointer-sized header.
+            let (flags, mapped) = unsafe {
+                let base = mdl.cast::<u8>();
+                (
+                    core::ptr::read_unaligned(base.add(crate::measured::MDL_FLAGS).cast::<u16>()),
+                    core::ptr::read_unaligned(base.add(crate::measured::MDL_MAPPED_VA).cast::<*mut c_void>()),
+                )
+            };
+            if let Some(address) = mdl_already_mapped(flags, mapped) {
+                address
+            } else {
+                #[cfg(windows)]
+                {
+                    // SAFETY: `mdl` came from this IRP and is still owned by it.
+                    unsafe { crate::ffi::MmMapLockedPages(mdl, 0) }
+                }
+                #[cfg(not(windows))]
+                {
+                    core::ptr::null_mut()
+                }
+            }
+        }
     };
     if raw.is_null() {
         return None;
@@ -795,6 +817,21 @@ pub enum BufferSource {
 
 /// `NormalPagePriority`, from `wdm.h:1696` (`NormalPagePriority = 16`).  Read from the header, not remembered.
 pub const NORMAL_PAGE_PRIORITY: u32 = 16;
+
+/// `MmGetSystemAddressForMdl`'s decision, as a function: `Some(address)` when the MDL is already mapped,
+/// `None` when the caller must map it.
+///
+/// The macro is `flags & (MAPPED_TO_SYSTEM_VA | SOURCE_IS_NONPAGED_POOL) ? MappedSystemVa : MmMapLockedPages`.
+/// It is a function here for the same reason `buffer_source` is: the shape was wrong once already, silently.
+#[must_use]
+pub fn mdl_already_mapped(flags: u16, mapped: *mut c_void) -> Option<*mut c_void> {
+    let mapped_flag = crate::measured::MDL_MAPPED_TO_SYSTEM_VA | crate::measured::MDL_SOURCE_IS_NONPAGED_POOL;
+    if flags & mapped_flag != 0 && !mapped.is_null() {
+        Some(mapped)
+    } else {
+        None
+    }
+}
 
 /// Chooses which of an IRP's three buffer descriptions applies.
 ///
@@ -1127,6 +1164,28 @@ mod tests {
         // The MDL sits between the header shorts and `Flags`; `SystemBuffer` follows `Flags`.
         assert!(crate::measured::IRP_MDL < crate::measured::IRP_SYSBUF);
         assert!(crate::measured::IRP_MDL < crate::measured::IRP_USRBUF);
+    }
+
+    /// The macro's decision: already mapped means "use `MappedSystemVa`", anything else means "map it".
+    #[test]
+    fn an_mld_that_is_already_mapped_is_not_mapped_again() {
+        let va = 0x4000 as *mut c_void;
+        assert_eq!(mdl_already_mapped(0, va), None, "no flags: the caller must map");
+        assert_eq!(
+            mdl_already_mapped(crate::measured::MDL_MAPPED_TO_SYSTEM_VA, va),
+            Some(va),
+            "already mapped to system VA"
+        );
+        assert_eq!(
+            mdl_already_mapped(crate::measured::MDL_SOURCE_IS_NONPAGED_POOL, va),
+            Some(va),
+            "nonpaged source needs no mapping"
+        );
+        assert_eq!(
+            mdl_already_mapped(crate::measured::MDL_MAPPED_TO_SYSTEM_VA, core::ptr::null_mut()),
+            None,
+            "a flag without an address is not a mapping"
+        );
     }
 }
 

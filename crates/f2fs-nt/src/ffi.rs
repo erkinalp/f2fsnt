@@ -145,6 +145,15 @@ unsafe extern "system" {
     ) -> NTSTATUS;
     /// Closes a handle opened by `ZwOpenKey`.
     pub fn ZwClose(Handle: PVOID) -> NTSTATUS;
+    /// Maps an MDL's pages into system virtual address space.
+    ///
+    /// **This is the export ReactOS has.**  `MmGetSystemAddressForMdlSafe` is *not* in its `ntoskrnl.spec`
+    /// (measured 2026-10-28: `:877-879` list `MmMapLockedPages`, `MmMapLockedPagesSpecifyCache` and
+    /// `MmMapLockedPagesWithReservedMapping`), and a driver built with the Safe variant failed to load at all --
+    /// `sc start f2fs` left `D:` unmounted and no `f2fs.sys:` line appeared.  So the documented
+    /// `MmGetSystemAddressForMdl` shape is done here: the flags first, this call only when they say nothing is
+    /// mapped yet.
+    pub fn MmMapLockedPages(MemoryDescriptorList: PVOID, AccessMode: ULONG) -> PVOID;
     pub fn IoRegisterFileSystem(DeviceObject: PVOID);
     /// Allocates from a pool.
     pub fn ExAllocatePoolWithTag(PoolType: POOL_TYPE, NumberOfBytes: usize, Tag: ULONG) -> PVOID;
