@@ -6,3 +6,7 @@
 # Recon scratch: fetched reference sources and the format probe
 /recon/
 /oracle/xattr-src/
+
+# Python bytecode from the torture tools
+__pycache__/
+*.pyc
