@@ -115,6 +115,7 @@ unsafe fn read_dword(key: &[u16], name: &[u16]) -> Option<u32> {
         ObjectName: &mut key_name,
         Attributes: OBJ_CASE_INSENSITIVE,
         SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
     };
     let mut handle: ffi::PVOID = core::ptr::null_mut();
     // SAFETY: every pointer above outlives the call.

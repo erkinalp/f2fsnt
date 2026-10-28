@@ -90,7 +90,23 @@ pub struct ObjectAttributes {
     pub Attributes: ULONG,
     /// Optional owner descriptor; not needed for a read.
     pub SecurityDescriptor: PVOID,
+    /// Optional quality of service; not needed for a read, **but not optional in the structure**.
+    ///
+    /// Omitting it was a measured defect: without this field the structure is 20 bytes on i386 where the
+    /// reference (`recon/mingw_winternl.h:141`) is 24, so `Length` disagreed with what the kernel validates and
+    /// the registry read never returned a value -- a write-back volume silently stayed write-through.  The
+    /// diagnostic driver the measurement round built was named `objattr24`, which is this size.
+    pub SecurityQualityOfService: PVOID,
 }
+
+// The two sizes the kernel checks are the two this must have.  On i386 every member is four bytes and the
+// reference is 24; on x64 the two pointers are eight and the padding after `Length` and `Attributes` makes it
+// 48.  A `repr(C)` mismatch here is a silent ABI failure, so it is asserted at compile time rather than
+// discovered on a guest.
+const _: () = {
+    let expected = if cfg!(target_pointer_width = "64") { 48 } else { 24 };
+    assert!(core::mem::size_of::<ObjectAttributes>() == expected);
+};
 
 /// A `KEY_VALUE_PARTIAL_INFORMATION`'s header, followed by the value's bytes.
 ///
