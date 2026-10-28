@@ -417,7 +417,7 @@ pub fn rename(
     if target_exists && !replace_if_exists {
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
     }
-    with_writer(state, |writer| {
+    with_writer(state, Durability::Now, |writer| {
         if target_exists {
             // The core refuses to overwrite ("the new name is already in use") rather than guessing, so a
             // replacing rename is an **unlink and a rename in one writer session**.  That pair is atomic from
@@ -486,7 +486,7 @@ pub fn link(
     if exists {
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
     }
-    with_writer(state, |writer| writer.link(ino, new_parent, new_name).map_err(map_error))
+    with_writer(state, Durability::Now, |writer| writer.link(ino, new_parent, new_name).map_err(map_error))
 }
 
 /// Applies a security descriptor to an inode.
@@ -839,32 +839,13 @@ pub fn write(
     // checkpoint dropped the inodes the create path had just made, and a second session took the root inode
     // with it so the volume would not open.  `docs/vm-evidence.md` has the trace; the rule is one writer
     // at a time, which a per-request writer gives for free.
-    if state.volume.write_mode == crate::context::WriteMode::WriteThrough {
-        let device = {
-            let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
-            // SAFETY: the writer is dropped before this call returns, and the mount is the device's state.
-            unsafe { Mount::device_static(mount) }
-        };
-        let mut writer = open_writer(device).map_err(map_error)?;
-        let written = writer.write_at(ino, offset, buffer).map_err(map_error)?;
-        writer.commit().map_err(map_error)?;
-        return Ok(written);
-    }
-    // **Write-back: one writer for the mount's lifetime**, because here a request's entries are still
-    // uncommitted when the next request arrives, and a second writer would checkpoint a state that omits
-    // them -- `flush` commits this one, which is the NT contract.  That is also exactly why write-back
-    // cannot be selected yet: it is safe only while *every* mutating path shares this writer, and the
-    // create path still opens its own.  See `context::WriteMode`.
-    if state.writer.is_none() {
-        let device = {
-            let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
-            // SAFETY: the writer is dropped with the extension, and the mount is the device's own state.
-            unsafe { Mount::device_static(mount) }
-        };
-        state.writer = Some(open_writer(device).map_err(map_error)?);
-    }
-    let writer = state.writer.as_mut().expect("installed above");
-    writer.write_at(ino, offset, buffer).map_err(map_error)
+    // **The one place write-back defers.**  A plain data write's addresses and NAT entries are buffered until
+    // the commit, so a crash loses the data and leaves a consistent volume -- nothing the format cannot
+    // recover is published early.  Everything else in this file asks for `Durability::Now`, because a dentry
+    // is written in place and a crash between that and the commit is unreconciled here.
+    with_writer(state, Durability::Deferred, |writer| {
+        writer.write_at(ino, offset, buffer).map_err(map_error)
+    })
 }
 
 /// Sets a file's end of file, extending it with zeros or shrinking it.
@@ -898,10 +879,10 @@ pub fn set_end_of_file(
         }
         drop(fs);
         if size < current {
-            return with_writer(state, |writer| writer.truncate(ino, size).map_err(map_error));
+            return with_writer(state, Durability::Now, |writer| writer.truncate(ino, size).map_err(map_error));
         }
         // Extending: the bytes between the old end and the new one are zeros, written for real.
-        return with_writer(state, |writer| {
+        return with_writer(state, Durability::Now, |writer| {
             let zeros = alloc::vec![0u8; 64 * 1024];
             let mut at = current;
             while at < size {
@@ -932,7 +913,7 @@ pub fn remove(
     if state.volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     }
-    with_writer(state, |writer| writer.unlink(parent_ino, name).map_err(map_error))
+    with_writer(state, Durability::Now, |writer| writer.unlink(parent_ino, name).map_err(map_error))
 }
 
 /// Flushes the volume's device.
@@ -1100,7 +1081,7 @@ pub fn create(
         return Ok(Outcome { ino, action });
     }
 
-    with_writer(state, |writer| {
+    with_writer(state, Durability::Now, |writer| {
     let ino = match step {
         // True because `Step::Open` returned above -- but a kernel driver returns an error rather than
         // panicking on an invariant it would like to hold.  `unreachable!` here was a bugcheck waiting
@@ -1342,8 +1323,30 @@ pub(crate) fn commit_pending(state: &mut crate::context::DeviceState) -> core::r
     Ok(())
 }
 
+/// Whether an operation's effect has to reach a checkpoint before the request returns.
+///
+/// This is the write-back design decision, made explicit per call site rather than left to the mode:
+///
+/// * [`Durability::Now`] -- **every dentry-changing operation.**  F2FS writes a dentry *in place*, so a
+///   crash between that write and the next commit leaves an entry naming a node id the surviving checkpoint
+///   does not map, and roll-forward recovery -- which exists for exactly that -- is not implemented here.
+///   Committing these keeps the crash window exactly as wide as it is today, so enabling write-back cannot
+///   make a metadatacrash worse than it already is.
+/// * [`Durability::Deferred`] -- **plain data writes only.**  Their inode addresses and NAT entries are
+///   buffered until the commit, so a crash loses the data and leaves a consistent volume; nothing that the
+///   format cannot recover is published early.  This is where write-back's benefit lives, and it is the
+///   case a bulk copy spends its time in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Durability {
+    /// Commit before the request returns.
+    Now,
+    /// Leave it in the log; `flush`, the last close and shutdown publish it.
+    Deferred,
+}
+
 fn with_writer<T>(
     state: &mut crate::context::DeviceState,
+    durability: Durability,
     body: impl FnOnce(&mut Writer<'static>) -> core::result::Result<T, i32>,
 ) -> core::result::Result<T, i32> {
     if state.volume.write_mode == crate::context::WriteMode::WriteThrough {
@@ -1366,7 +1369,13 @@ fn with_writer<T>(
         state.writer = Some(open_writer(device).map_err(map_error)?);
     }
     let writer = state.writer.as_mut().expect("installed above");
-    body(writer)
+    let out = body(writer)?;
+    if durability == Durability::Now {
+        // The same writer, published immediately: one writer at a time, which is the invariant.
+        let writer = state.writer.as_mut().expect("installed above");
+        writer.commit().map_err(map_error)?;
+    }
+    Ok(out)
 }
 
 /// Reconciles a volume left dirty by a crash, before it is mounted.
@@ -2738,5 +2747,53 @@ mod tests {
         assert!(fresh.lookup_path("/doomed.txt").is_err(), "the removal survived");
         assert!(fresh.inode(made.ino).is_ok(), "the created inode exists");
         assert!(fresh.inode(doomed.ino).is_err(), "and the removed one does not");
+    }
+
+    /// **The crash-window decision, asserted**: under write-back, a data write is deferred and a metadata
+    /// change is published immediately, because F2FS writes dentries in place and roll-forward recovery is not
+    /// implemented.  Keeping the metadata commit means enabling write-back cannot widen the window that
+    /// already exists; the benefit is confined to data, which is where a bulk copy spends its time.
+    #[test]
+    fn write_back_defers_data_but_publishes_metadata_immediately() {
+        let (mut state, ino) = rw_volume_with_file();
+        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        write(&mut state, ino, 0, b"deferred").expect("write");
+        {
+            // The discriminating check comes **before** any metadata operation: a metadata commit publishes
+            // the whole writer, deferred data included, because there is one writer and one checkpoint.  So
+            // "deferred" means "until the next metadata operation or flush", not "until flush alone".
+            let mount = state.volume.mount.as_ref().expect("mounted");
+            let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+            let inode = fresh.inode(ino).expect("inode");
+            let mut buf = alloc::vec![0u8; 8];
+            let n = fresh.read(&inode, 0, &mut buf).expect("read");
+            assert_ne!(
+                &buf[..n],
+                b"deferred",
+                "a data write alone is still only in the log"
+            );
+        }
+
+        let (action, step) =
+            create::decide(FILE_OPEN_IF, 0, Presence::Missing).expect("a decision");
+        create(&mut state, "/meta.txt", action, step, 0).expect("create");
+        {
+            let mount = state.volume.mount.as_ref().expect("mounted");
+            let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
+            assert!(
+                fresh.lookup_path("/meta.txt").is_ok(),
+                "and a create is durable as soon as it returns"
+            );
+        }
+
+        flush(&mut state).expect("flush publishes the deferred data");
+        {
+            let mount = state.volume.mount.as_ref().expect("mounted");
+            let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount after flush");
+            let inode = fresh.inode(ino).expect("inode");
+            let mut buf = alloc::vec![0u8; 8];
+            let n = fresh.read(&inode, 0, &mut buf).expect("read");
+            assert_eq!(&buf[..n], b"deferred", "the flush published it");
+        }
     }
 }
