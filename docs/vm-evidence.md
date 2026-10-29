@@ -6553,3 +6553,24 @@ the same locale trap this project already recorded for mtools and which is what 
 `reactos-live.iso` unbootable.  With that recipe the modified ISO (carrying `f2fs.sys`, `uf2fs.dll`, a
 re-patched `i386/txtsetup.sif` and a rebuilt `i386/reactos.cab`) boots to the live GUI
 (`livee/v100.png`) and reaches the partition manager with a disk (`livee/t5_partition_page.png`).
+
+### Phase E: the GUI install runs up to the Installation Summary, and the partition it creates is FAT-only
+
+Driving the modified medium (`ros-cd7.iso`, which carries `f2fs.sys` and `uf2fs.dll`) with a blank 1.5 GiB disk
+reaches, in order: LiveCD language page -> choices -> **Install ReactOS** -> setup language -> Installation Type
+-> Basic devices -> **"Setup the installation partition and system folder"** (the partition manager) ->
+`sendkey alt-c` -> **"Create and Format Partition"** -> OK -> the partition appears as
+`Partition (C:) New (Unformatted) 1.49 GB` -> Next -> **"Installation Summary"**, which reports
+`Destination volume: C: -- Harddisk 0, Partition 1` and `Destination directory: \ReactOS`, with the mandatory
+"I confirm that all the installation settings are correct" checkbox and an **Install** button
+(`livee/j0_summary.png`, `livee/i4_copying2.png`, `livee/j6.png`).
+
+Two measured details that matter for the next attempt:
+
+* the format step of "Create and Format Partition" does not always follow the OK -- after one run the partition
+  is listed `New (Unformatted)` and its boot sector is all zeros (`dd` of sector 2048 is zeroes), so the flow
+  needs the explicit **Format** button (now enabled) before Next; and
+* the file-system choice is **FAT / FAT32 only** (measured earlier, `livee/v1_combo_open.png`, and by design in
+  `base/setup/lib/bootsup.c:1899`), so a GUI-installed system lands on FAT.  The F2FS root is therefore reached
+  by the two-step flow: install with the GUI, then convert that installed tree onto an F2FS volume (the Phase D
+  chain boots such a volume to a user session), unless setup itself is patched.
