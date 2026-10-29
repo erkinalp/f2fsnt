@@ -246,13 +246,14 @@ the four callbacks taking the paging resource and setting `FSRTL_CACHE_TOP_LEVEL
 `CcFlushCache` then `CcUninitializeCacheMap` in cleanup, and `CcSetFileSizes` on growth.  Four contracts were
 measured getting there -- ReactOS asserts `FastIoRead`/`FastIoWrite` exist once a handle is cached, the fast
 path owns `CurrentByteOffset`, `CcCopyRead` does not clamp to end-of-file, and `CcInitializeCacheMap` holds a
-file-object reference so the map must be dropped in **cleanup** (close is not delivered until then).  What is
-**not** done: no I/O is served from the cache yet (the entries return FALSE).  Serving reads through
-`CcCopyRead` was tried and measured to break on two kernel facts: one `IRP_MJ_CLOSE` per inode never arrives
-(the cache manager's file-object reference), so the per-inode object count cannot decide block reuse, and a
-reused block hands the new file the previous file's `DataSectionObject` -- five rows came back as the same
-dentry bytes.  The next step is a block identity (fingerprint) and a teardown protocol that guarantees the
-close; `FILE_WRITE_THROUGH` as a range flush and the per-inode stream registry remain.
+file-object reference so the map must be dropped in **cleanup** (close is not delivered until then).  **Cached reads are live.**  With three measured pieces in place -- an inode **fingerprint** deciding block
+reuse (the inode number and the per-inode object count are both unreliable on 0.4.16), a **purge before
+`CcUninitializeCacheMap`** in cleanup (the section holds the file object's reference; without the purge one
+`IRP_MJ_CLOSE` per inode never arrived), and the FSD doing the **end-of-file clamp and file-position
+advance** that `CcCopyRead` does not -- reads of cached files go through the cache manager and the round is
+44/44 (`2026-10-29T080011Z`).  Writes still take the raw path and purge the whole file, so the cache cannot
+serve a page older than the volume.  What remains: writes through `CcCopyWrite` (which would remove the
+whole-file purge), `FILE_WRITE_THROUGH` as a range flush, and the per-inode stream registry.
 
 Honest limits are in `STATUS.md`: a mapped inode's block is leaked rather than freed because `DataSectionObject`
 can still be live at the last close.

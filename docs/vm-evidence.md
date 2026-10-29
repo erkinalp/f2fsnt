@@ -5985,7 +5985,32 @@ With serving gated off, the same round is 44/44 again (`RW-SUMMARY ok=44 failed=
 bytes.
 
 
-**The fingerprint, and what it did not fix.**  A block now stores `(size, LastWriteTime, allocation)` for
+**Cached reads, closed.**  The last three rounds found the three pieces that make `CcCopyRead` serve the
+right bytes, and the round with all three is 44/44 (run `2026-10-29T080011Z`, 17/17 files in and out,
+`verify.py` six times, `fsck.f2fs` state 105 with every check `[Ok]`).  In order of discovery:
+
+1. **A block is identified by its file's fingerprint**, not by the inode number and not by the per-inode
+   object count.  Both of the latter are unreliable here: the core reuses inode numbers, and one
+   `IRP_MJ_CLOSE` per inode was missing, so a leaked count said "a handle is open" for a block whose file
+   was gone.  A block is now reused only when `(size, LastWriteTime, allocation)` still matches the inode
+   the create resolved, refreshed on every size change.  Without it, every failing row returned the same
+   four bytes, `0x34933559`, which Cc had copied into the driver's buffer -- the cache, not the copy-back.
+2. **Cleanup purges the section before `CcUninitializeCacheMap`**, as fastfat does (`cleanup.c:1006-1028`).
+   The section holds an object reference on the file object, so without the purge one `IRP_MJ_CLOSE` per
+   inode was never delivered -- measured as 35 creates and cleanups against 31 closes.  With the purge,
+   every inode's creates, cleanups and closes balance, which also restored the byte-range lock release at
+   the last object (`lock-close-releases`).
+3. **`CcCopyRead` enforces neither end-of-file nor the file position.**  It returned TRUE with
+   `Information = Length` for a read 973 MB past a small file, and a cached read that completed without
+   `advance_position` re-read offset 0 forever.  The handler clamps to the file size, answers
+   `STATUS_END_OF_FILE` at or past the end, and advances the position itself.
+
+Writes still take the raw path and purge the **whole file** afterwards (`CcPurgeCacheSection` cannot purge a
+partial range on 0.4.16 -- see below), so the cache never serves a page older than the volume.  The fast-io
+read/write entries exist because the kernel asserts them, but still return FALSE; the IRP path is what
+serves the cache.
+
+**The fingerprint, before the purge fix.**  A block now stores `(size, LastWriteTime, allocation)` for
 the file it describes and is reused only when a create resolves an inode with the same fingerprint (or when
 a live file object still names it); the values are refreshed on every size change.  That removes the
 inode-number-reuse hazard in principle -- but enabling serving again still produced the same three rows

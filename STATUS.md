@@ -70,7 +70,20 @@ Honest limits:
 * **A mapped inode's block is leaked on 0.4.16.**  `DataSectionObject` can still be non-null at the last
   close (measured `section: live-at-close=1`), so the block -- section pointers, FCB header, resource -- is
   kept rather than freed under the memory manager; the trace says `section: leaked-block`.
-* **The cache manager is attached, and does not serve I/O yet.**  `CcInitializeCacheMap` is called on
+* **The cache manager serves reads now.**  Reads of a cached file go through `CcCopyRead` (the IRP path;
+  the fast-io entries exist for the kernel's assert but still return FALSE), writes take the raw path and
+  purge the whole file, so the cache cannot serve a page older than the volume.  Three measured contracts
+  make that work, and each was a guest failure first: **the inode's fingerprint decides block reuse** (not
+  the inode number and not the per-inode object count -- a reused block gave the new file the old file's
+  section, every failing row returning `0x34933559`); **cleanup purges the section before
+  `CcUninitializeCacheMap`** (the section holds the file object's reference, so without the purge one
+  `IRP_MJ_CLOSE` per inode was never delivered: 35 creates and cleanups against 31 closes, and the lock
+  release at the last object never ran); and **`CcCopyRead` enforces neither end-of-file nor the file
+  position** (measured: 973 MB past a small file returned TRUE with `Information = Length`, and a cached
+  read that returned early without `advance_position` re-read offset 0 forever).  Round: 44/44 rows,
+  17/17 files in and out, `fsck.f2fs` state 105 all `[Ok]`, run `2026-10-29T080011Z`.
+* **Still missing from the cache manager**: writes through `CcCopyWrite` (they would remove the whole-file
+  purge), `FILE_WRITE_THROUGH` as a range flush, and the per-inode stream registry.  `CcInitializeCacheMap` is called on
   every handle of a file that has content (a zero-length file is skipped: ReactOS's section code refuses
   a zero-size file with `STATUS_MAPPED_FILE_SIZE_ZERO` and the cache manager has no status return -- it
   raises), with the four `CACHE_MANAGER_CALLBACKS` taking the header's **paging** resource shared and

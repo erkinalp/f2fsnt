@@ -385,30 +385,26 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // paging read reaching this driver**.
         let block = {
             let _held = crate::gate::enter();
-            // **A block left over from an earlier file that used this inode number is never reused.**
-            // The core reuses inode numbers after a delete, and the block can still be named by the
-            // memory manager (`DataSectionObject` lingers -- `section: live-at-close`), so its
-            // `SharedCacheMap` and FCB sizes describe the *previous* file.  Reusing such a block gave
-            // the guest a directory's cached pages when a new file took that inode number: five
-            // read-after-write rows returned the same four bytes (a dentry) for every file.  A leftover
-            // block is reallocated around, not freed (its section may still be mapped) and not reused.
-            match state.inodes.pointer(outcome.ino) {
-                // A block with a live file object on it is this file's, by definition.
-                Some(pointer) if state.inodes.objects(outcome.ino) > 0 => Some((pointer, false)),
-                // A leftover block (its object count leaked, or its file still holds a section) is reused
-                // **only if it still describes this same file**; otherwise a fresh block is allocated
-                // around it, so the new file cannot inherit the old file's section and cached pages.
-                Some(pointer)
-                    if unsafe {
-                        crate::inode::fingerprint(core::slice::from_raw_parts(
-                            pointer as *const u8,
-                            crate::inode::BLOCK_SIZE,
-                        ))
-                    } == fingerprint =>
-                {
-                    Some((pointer, false))
-                }
-                _ => {
+            // **The fingerprint is the identity, not the inode number and not the object count.**  The
+            // core reuses inode numbers after a delete, a block can outlive its file (the memory
+            // manager's `DataSectionObject` lingers), and the per-inode object count cannot be trusted
+            // (one `IRP_MJ_CLOSE` per inode was missing until the cache purge was added to cleanup).
+            // Reusing a block that describes a *different* file handed the guest the old file's cached
+            // pages: every failing row returned the same four bytes, `0x34933559`.  A create whose
+            // fingerprint differs allocates a fresh block and leaks the old one (the memory manager may
+            // still name it).
+            let same_file = state.inodes.pointer(outcome.ino).filter(|pointer| {
+                // SAFETY: the block is this driver's non-paged inode block.
+                (unsafe {
+                    crate::inode::fingerprint(core::slice::from_raw_parts(
+                        *pointer as *const u8,
+                        crate::inode::BLOCK_SIZE,
+                    ))
+                }) == fingerprint
+            });
+            match same_file {
+                Some(pointer) => Some((pointer, false)),
+                None => {
                     // SAFETY: allocating from non-paged pool at PASSIVE_LEVEL is always legal; the size is
                     // the block's and the tag is this driver's own.
                     let allocated = unsafe {
@@ -968,15 +964,15 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // partial-range `CcPurgeCacheSection` has to be replaced by a whole-file purge because 0.4.16's
     // VACB loop never matches a range that starts inside a VACB (`cc/fs.c:230-244`).  Until then the raw
     // path serves reads and the cache manager is attached but not consulted.
-    // **Still off, and the fingerprint did not fix it.**  With a per-inode fingerprint and a whole-file
-    // purge in place, three rows still came back as the same four bytes as before (`59 35 93 34`, a
-    // directory entry) -- rename-replace, move and CopyFile -- while the raw path returns the correct
-    // bytes for the same files in the same round, so the volume is right and the cache is serving pages
-    // that do not belong to the file.  The next experiment has to identify *which* section
-    // `MmMakeDataSectionResident` is filling: `CcRosEnsureVacbResident` calls it with
-    // `SharedCacheMap->FileObject->SectionObjectPointer` (`cc/view.c:953-967`), so a map created on a
-    // stale or foreign file object would explain exactly this.
-    const SERVE_IRP_FROM_CACHE: bool = false;
+    // **On, and it took three measured fixes to get here.**  The branch was first broken by stale
+    // inode blocks (a reused block gave the new file the old file's section: every failing row returned
+    // the same four bytes, `0x34933559`), which a per-inode **fingerprint** fixed; then by a missing
+    // `IRP_MJ_CLOSE` per inode, which the **purge before uninit** in cleanup fixed (the section holds the
+    // file object's reference); and by the knowledge that `CcCopyRead` enforces neither end-of-file nor
+    // the file position, both of which this handler now does.  Reads of cached files go through the cache
+    // manager; writes still take the raw path and purge the whole file afterwards, so the cache cannot
+    // serve a page older than the volume.
+    const SERVE_IRP_FROM_CACHE: bool = true;
     if SERVE_IRP_FROM_CACHE && !paging && unsafe { cache_map_present(&state, context.ino) } {
         let file = stack.file_object();
         if !file.is_null() {
@@ -1166,6 +1162,17 @@ unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                         core::ptr::null_mut(),
                         0,
                         core::ptr::null_mut(),
+                    );
+                    // **Purge before uninitialising, as fastfat does** (`cleanup.c:1006-1028`).  The purge
+                    // drops the cache's pages and lets the memory manager release the section, and the
+                    // section is what holds an object reference on this file object: without it one
+                    // `IRP_MJ_CLOSE` per inode was never delivered (35 creates and cleanups against 31
+                    // closes), and the lock release at the last object never ran.
+                    ffi::CcPurgeCacheSection(
+                        (*file).section_object_pointer(),
+                        core::ptr::null_mut(),
+                        0,
+                        0,
                     );
                     ffi::CcUninitializeCacheMap(
                         file.cast(),
