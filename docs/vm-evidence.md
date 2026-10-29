@@ -6643,3 +6643,31 @@ pointer events** (`-usb -device usb-tablet` plus `input-send-event` with `abs` a
 down/up events and a delay); sending position and both button edges in one `input-send-event` batch moves the
 cursor but does not press the control (`livee/n1_after_abs.png` shows the click working once events are sent
 separately).
+
+### Registering F2FS in the installer: the exact edit points, and what blocks building them
+
+The setup that runs from the CD is this repository's fork at an **earlier revision**: the dialog strings match
+(`IDS_DRIVETITLE "Setup the installation partition and system folder"`,
+`base/setup/libernt/lang/*.rc`), but the current tree calls itself "LiberNT Setup" where the CD says
+"ReactOS Setup".  So the code that would have to learn F2FS is `base/setup/libernt/` plus `base/setup/lib/`, and
+there are exactly three places:
+
+1. **The choice.**
+   `base/setup/libernt/diskpage.c:855` -- `PlanVolumeFormat(PartEntry->Volume, L"FAT32", L"System")` (and `:698`
+   for an EFI system partition): the system partition's file system is a constant, so the "Create and Format
+   Partition" dialog has nothing to offer but FAT/FAT32.
+2. **The execution.**  The plan is a `VOL_CREATE_INFO` (`diskpage.c:97-114`: `FileSystemName`, `MediaFlag`,
+   `QuickFormat`, `ClusterSize`) executed later through fmifs (`base/setup/libernt/libernt.c:171-229`), so
+   `FileSystemName = L"F2FS"` reaches `fmifs.dll` -- which loads providers from `system32`, where this project
+   already puts `uf2fs.dll` on the media.
+3. **The boot code.**  `base/setup/lib/bootsup.c:1899` ("FAT or FAT32 partition") and `:1959` write a VBR only
+   for FAT/FAT32.  A single-partition F2FS install would need a boot path that is not an F2FS VBR (no room for an
+   F2FS reader in 512 bytes); the design that is already proven is a small FAT boot partition carrying FreeLoader
+   with `SystemPath` naming the F2FS system root (Phase D does exactly this by hand).
+
+**What blocks building it here:** the configured tree at `/home/erkinalp/libernt-build` has **no `libernt`
+target** (`ninja: error: unknown target 'base/setup/libernt'`; `ninja -t targets` lists only host tools and the
+freeldr targets it was configured for), so producing a patched setup binary means reconfiguring a full ReactOS
+build tree and building `base/setup` -- a separate, larger piece of work than the driver work this repository is
+about.  Until that exists, the install path is the measured two-step flow (GUI install to FAT, then the installed
+tree on an F2FS volume), not a GUI installer that writes F2FS itself.
