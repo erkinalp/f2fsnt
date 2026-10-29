@@ -112,13 +112,21 @@ Honest limits:
 * **The one remaining cache-manager item is an optimisation, not a capability**: the fast-io read/write
   entries are published (the kernel asserts they exist for a cached handle) but return FALSE, so the IRP
   path serves the cache.  Only that path is measured.
-* **Roadmap after D (stated, not started): Phase E -- a live image.**  The target is a ReactOS **Live CD** /
-  LiberNT **Live DVD** that boots from an ISO image, runs the GUI, lets its partition manager create a
-  partition, and installs through the GUI installer into an **F2FS root** partition.  It depends on three
-  things this repository owns or must own: the boot chain (Phase D), **format** support during setup (the
-  fmifs/uF2FS provider already exported for `Chkdsk`/`Format`, which is what a GUI installer calls), and a
-  live-media build (ReactOS produces the ISO; the F2FS driver has to be in its boot-driver set).  Each of
-  those is a measurable step, and none of them is claimed yet.
+* **Phase E (in progress, measured): the F2FS-capable live medium.**  A ReactOS **Live CD** / LiberNT
+  **Live DVD** that boots from ISO, runs the GUI, creates a partition in its partition manager, and installs
+  into an **F2FS root**.  Measured so far: the 0.4.16 BootCD boots to the ReactOS LiveCD window; with a disk
+  attached its partition manager lists the disk and offers Create/Format; its "Create and Format Partition"
+  dialog offers **only Not Formatted / FAT / FAT32** (`base/setup/lib/bootsup.c:1899`), so F2FS has to be
+  registered in the setup code; a medium that carries `f2fs.sys` + `uf2fs.dll` and the matching
+  `txtsetup.sif` entries boots and is built by `docs/phase-e-medium.md`'s recipe; and the wizard's own binary
+  (`i386/reactos.exe`) has been identified, rebuilt from this tree with F2FS as the planned system file
+  system, and driven headless through QMP input.  Two measured blockers remain for a GUI install that writes
+  F2FS: the rebuilt wizard's disk list renders no rows in this revision (the disk APIs themselves answer:
+  one disk, `Partition0` opens, geometry/SCSI/MBR reads succeed), and the **live session cannot load a
+  driver** (`OpenSCManager` -> `ERROR_PATH_NOT_FOUND`, `NtLoadDriver` -> `0x61` for every image path), so a
+  volume formatted as F2FS cannot be mounted to receive the installation -- it needs a live-hive boot entry
+  or an offline writer.  What is already proven for the boot half is Phase D: a GUI-installed ReactOS tree,
+  copied onto an F2FS volume, boots to a user session.
 * **Next frontier: Phase D, the boot.**  The loader side is already green -- `contrib/freeldr-f2fs/` reads
   F2FS and the harness's Phase-2 journeys 09, 10, 11, 12, 13, 14, 15 and 17 all pass (10 passed, 0 pending
   when rebuilt from the PR branch).  With sections in place the reason a system root could not live on F2FS
