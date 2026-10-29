@@ -6112,3 +6112,44 @@ installed `ntoskrnl.exe`, and make the kernel's early failure visible (force `BO
 image's superblock claims more blocks than the file has (`f2fsnt ls` answers "bad superblock: device is
 smaller than the main area") and the loader reads zeros.  The journey needs its partition at least as large
 as the installer's volume, or a `mkfs.f2fs` + `sload.f2fs` build.
+
+### The kernel bugchecks before `KdInit`, and the exception trace that says where
+
+The black screen is a **bugcheck with no display**: `EIP=0x8049b942` is not a spin in someone's init code, it
+is the `jmp $` at the end of `KeBugCheck2` (its message strings are at `0x5dc0c6`: `*** STOP: 0x%08lX ...`),
+and the VGA text buffer at physical `0xB8000` is `0xff`-filled because ReactOS's `bootvid.dll` renders into
+the graphics framebuffer, not into text mode -- which is why the screen is black rather than showing STOP.
+
+`-d int` gives the sequence (QEMU i386, TCG):
+
+| # | event | where | detail |
+| --- | --- | --- | --- |
+| 22 | page fault | `IP=0x805a3453` | `CR2=0xf000ff55`; the faulting instruction is `movzwl 0x2(%esi),%eax`, so `%esi = 0xf000ff53` |
+| 23 | double fault | `IP=0x8056b67f` | inside the exception handler (`testb $0x2,0x71(%ebx)`) |
+| 24, 25 | page fault | `IP=0x8049a82c` | `CR2=0xff53f000` -- the bugcheck path |
+| 30, 31 | breakpoint | `IP=0x805af742` | the bugcheck's `int 3` |
+
+`0xf000ff53` is not a random number: it is the HAL's **x86Bios shadow address** of the video BIOS entry
+point, the value the working guest prints as `(hal/halx86/generic/x86bios.c:145) *x86BiosMemoryMapping:
+F000FF53, F000E2C3`.  The code at `0x805a3453` reads a 20-byte structure through that pointer (`+0,+2..+0xc`,
+then a 12-byte copy), and the address is **not mapped** in our boot.
+
+**The comparison that makes it a difference rather than a defect of the kernel**: the same `-d int` capture
+from a normal boot of the installed image (FAT32 system root, QEMU `-snapshot`) shows hundreds of page faults
+-- all of them demand paging in the paged pool (`CR2=0xe1000000`, `0xe1001000`, ... with error code
+`0x0002`) -- and **none** at `0xf000ff55`.  So the BIOS shadow is mapped before that code runs in the normal
+boot, and not in ours.
+
+Next measurements, in order:
+
+1. Symbolicate `0x805a3453` (RVA `0x1a3453`, inside `.text`; the kernel embeds a `.rossym` section whose
+   entries are `{Address, FunctionOffset, FileOffset, SourceLine}` with the string offsets pointing into the
+   strings table -- the parse in this round mis-read the address field and needs its layout checked against
+   `sdk/lib/rossym/find.c`).
+2. Compare `LoaderBlock` fields between the two boots -- in particular `ConfigurationRoot` (the BIOS config
+   tree the loader builds) and `ArcBootDeviceName`.  The loader records the boot file system's service name
+   (`BootFileSystem = FsGetServiceName(FileId)`, `ntldr/wlregistry.c`), and the kernel uses it to mount the
+   system volume for the registry; a name the kernel cannot resolve would fail exactly at hive load.
+3. Check whether the HAL's `x86BiosInitializeBios` runs at all in our boot (its own trace line
+   `*x86BiosMemoryMapping:` should appear on COM1 once KdInit is up, which it is not -- so read the HAL's
+   init order against the loader block's config tree instead).
