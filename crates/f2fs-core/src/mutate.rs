@@ -1652,17 +1652,47 @@ impl<'d> Writer<'d> {
         if size < current {
             return self.truncate(ino, size);
         }
-        // Extending: the bytes between the old end and the new one are zeros, written for real, because
-        // this filesystem has no reservation concept and "make the file this long" means "allocate it".
-        // Only the extension is written -- the payload below `current` is never touched.
-        let zeros = alloc::vec![0u8; BLK_SIZE];
-        let mut at = current;
-        while at < size {
-            let n = usize::try_from((size - at).min(BLK_SIZE as u64)).unwrap_or(0);
-            self.write_at(ino, at, &zeros[..n])?;
-            at += n as u64;
+        // **Extending is sparse.**  Bytes past the old end become a hole -- a `NULL_ADDR` in the inode's
+        // tree -- and the reader answers zeros for a hole, so NT's promise that `SetEndOfFile` leaves
+        // zeros holds without writing a single block.  Writing them for real cost the guest its boot: the
+        // paging file is extended to 0x13800000 in one request, and 327 MiB written 4 KiB at a time (each
+        // with its own block request, and each inside one commit) never finished -- two TCG boots, 200 s
+        // and 600 s, both ended inside the extension.
+        //
+        // An **inline-data** inode holds its content in the node block, so it cannot simply grow: past its
+        // capacity it must become a block-backed inode, and that conversion happens in the write path.
+        // `cap` is the first offset the inline area cannot hold, so a one-byte write there converts the
+        // inode while leaving the content the conversion moves aside intact.
+        if inode.i.has_inline_data() {
+            let cap = inode.layout.max_inline_data() as u64;
+            if size <= cap {
+                // Still inline: the bytes between the old end and the new one live in the node block and
+                // this is the write that zeroes them.
+                let zeros = alloc::vec![0u8; usize::try_from(size - current).unwrap_or(0)];
+                self.write_at(ino, current, &zeros)?;
+                return Ok(());
+            }
+            self.write_at(ino, cap, &[0u8])?;
+            let mut grown = self.read_inode(ino)?;
+            if grown.size() != size {
+                grown.i.i_size = size;
+                self.rewrite_inode(ino, &grown.i)?;
+            }
+            return Ok(());
         }
-        Ok(())
+        // The block the old end sits inside already exists; zero its tail so nothing past the old end
+        // exposes the bytes that were there before.
+        let tail = usize::try_from(current % BLK_SIZE as u64).unwrap_or(0);
+        if tail != 0 {
+            let room = BLK_SIZE - tail;
+            let n = room.min(usize::try_from(size - current).unwrap_or(usize::MAX));
+            if n > 0 {
+                self.write_at(ino, current, &alloc::vec![0u8; n])?;
+            }
+        }
+        let mut inode = self.read_inode(ino)?;
+        inode.i.i_size = size;
+        self.rewrite_inode(ino, &inode.i)
     }
 
     /// How many blocks the inode accounts for: its own node block, the data blocks its addresses
@@ -5765,6 +5795,40 @@ mod tests {
     /// that decides the length from a fresh mount fails here rather than on a volume: a fresh mount reports
     /// 0 bytes, that reads as an *extension*, and writing zeros for the extension replaces the payload with
     /// zeros at a new address -- which is what happened to 25 of the guest's 26 files.
+    /// An **inline-data** file extended past its inline capacity becomes block-backed with one block,
+    /// and the rest of the extension stays a hole.
+    ///
+    /// This is the paging-file shape: `NtCreatePagingFile` creates `pagefile.sys` empty (inline, because
+    /// F2FS keeps small files in the node block) and then sets its end to 0x13800000.  Without this the
+    /// extension went through the write path one 4 KiB block at a time and never finished.
+    #[test]
+    fn an_inline_file_extended_past_its_capacity_converts_and_stays_sparse() {
+        let dev = fresh_volume();
+        let ino = {
+            let mut w = Writer::open(&dev).expect("open");
+            let ino = w.create_file(3, b"inline-grow.bin", &[]).expect("create");
+            w.commit().expect("commit");
+            let inode = w.read_inode(ino).expect("inode");
+            assert!(inode.i.has_inline_data(), "a fresh empty file is inline");
+            w.end_of_file(ino, 1 << 22).expect("extend to 4 MiB");
+            w.commit().expect("commit");
+            ino
+        };
+        let fs = crate::F2fs::mount(&dev).expect("mount");
+        let inode = fs.inode(ino).expect("inode");
+        assert_eq!(inode.size(), 1 << 22, "the length is recorded");
+        assert!(!inode.i.has_inline_data(), "and the file is block-backed now");
+        // One converted block plus the inode's own node block: the 4 MiB extension is a hole.
+        assert_eq!(inode.i.i_blocks, 2, "the extension is a hole, not 1024 written blocks");
+        let mut buf = alloc::vec![0u8; 4096];
+        let n = fs.read(&inode, 0, &mut buf).expect("read the first block");
+        assert_eq!(n, 4096);
+        assert!(buf.iter().all(|b| *b == 0), "and it reads as zeros");
+        let n = fs.read(&inode, (1 << 22) - 4096, &mut buf).expect("read the last block");
+        assert_eq!(n, 4096, "the last block of the hole is readable");
+        assert!(buf.iter().all(|b| *b == 0), "and is zeros");
+    }
+
     #[test]
     fn an_end_of_file_at_the_current_length_keeps_a_deferred_payload() {
         let dev = fresh_volume();
@@ -5821,6 +5885,9 @@ mod tests {
         let fs = crate::F2fs::mount(&dev).expect("mount");
         let inode = fs.inode(ino).expect("inode");
         assert_eq!(inode.size(), 8192, "the extension is recorded");
+        // One data block (the payload) and one node block: the extension added no block.  If the extension
+        // had written its zeros for real, this would be three.
+        assert_eq!(inode.i.i_blocks, 2, "the extension is a hole, not two written blocks");
         let mut buf = alloc::vec![0u8; 8192];
         let n = fs.read(&inode, 0, &mut buf).expect("read back");
         assert_eq!(n, 8192, "the whole file reads back");

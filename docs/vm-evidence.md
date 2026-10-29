@@ -6462,3 +6462,36 @@ range and write zero blocks in large requests) instead of one 4 KiB block per re
 A second leak of the same family was fixed at the same time and is worth naming: `irp::buffer_of` mapped an
 unmapped MDL with `MmMapLockedPages` and never unmapped it.  The read and write handlers now hold an
 `irp::Buffer` guard that releases exactly the mapping it made, on every return path.
+
+### A user session: csrss, winlogon and lsass run from the F2FS root
+
+With the paging file created and the block layer's MDL leak fixed, one defect stood between the boot and a
+session, and it was **speed**: `NtCreatePagingFile` extends `pagefile.sys` to `0x13800000` in one request, and
+this writer filled the extension with zeros, 4 KiB per block, each write inside a commit.  Two TCG boots
+(200 s and 600 s) both ended inside that extension.
+
+The old comment justified it with a false premise -- "this filesystem has no reservation concept".  F2FS
+supports sparse files exactly as ext4 does: a `NULL_ADDR` data-block address is a hole, `f2fs_map_blocks`
+leaves it out of the mapping and the read path answers zeros, and growing a file only writes `i_size`
+(`fs/f2fs/data.c:1628` and the `f2fs_i_size_write` calls in `fs/f2fs/file.c`; this crate's own
+`allocated_blocks`, which counts the tree rather than the size, exists for the same reason).  So extension is
+now **sparse**: bytes past the old end become a hole, and NT's promise that `SetEndOfFile` leaves zeros holds
+without a block write.  An inline-data file is the one case that cannot simply grow, so it is converted out of
+inline data with a single byte written at the inline capacity, then extended sparsely.  The tests assert both
+halves: the bytes read back as zeros, and `i_blocks == 2` for a 4 MiB extension (one converted block plus the
+node), not 1024 written blocks.
+
+Measured twice, from a clean tree (`serial71.log`, 240 s, 73,415 serial lines, **zero assertions and zero fatal
+errors**):
+
+```
+(ntoskrnl/mm/ARM3/session.c:795) Session 0 is ready to go: 0xBF7F0000 0xAF1D8000, 1ed8 0xB1CD76E8
+f2fs.sys: create resolved text='/ReactOS/system32/csrss.exe' disposition=1
+f2fs.sys: create resolved text='/ReactOS/bin/winlogon.exe' disposition=1
+f2fs.sys: create resolved text='/ReactOS/System32/winlogon.exe' disposition=1
+f2fs.sys: create resolved text='/ReactOS/System32/lsass.exe' disposition=1
+```
+
+The log ends in ordinary file activity, not in a bugcheck or the debugger: **a ReactOS system root on an F2FS
+volume boots to a user session**, with the volume mounted read-write and `smss.exe`, `csrss.exe`,
+`winlogon.exe` and `lsass.exe` all executing from it.
