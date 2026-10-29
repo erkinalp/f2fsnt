@@ -6766,3 +6766,32 @@ The registry contract for the provider list is also now written down: fmifs read
 is the file-system name and its **data** is the provider DLL (`FAT` -> `ufat.dll`).  Registering F2FS is a
 `RegSetValueExW(..., L"F2FS", REG_SZ, L"uf2fs.dll", ...)` away; the wizard build in `libernt.c` now does that at
 startup (`RegisterF2fsProvider`).
+
+### Phase E: the Rust provider cannot load on this image either -- `WaitOnAddress`
+
+After the fmifs finding, the next measurement was to bypass fmifs and call the provider directly:
+`LoadLibraryW(L"uf2fs.dll")` + `GetProcAddress(..., "Format")` from the rebuilt wizard
+(`ProbeF2fsFormat` in `base/setup/libernt/libernt.c`).  The same loader error appears, now naming the process'
+own dependency:
+
+```
+reactos.exe - Entry Point Not Found
+The procedure entry point WaitOnAddress could not be located in the dynamic link library
+    api-ms-win-core-synch-l1-2-0.dll.
+```
+
+`uf2fs.dll` is a Rust DLL, and Rust's standard library implements its synchronisation primitives
+(`Once`, `Condvar`, the `std::sync` machinery) with `WaitOnAddress`/`WakeByAddressSingle` on Windows.  The
+ReactOS 0.4.16 image ships an `api-ms-win-core-synch-l1-2-0.dll` that does not export them, so **the provider
+does not load**, and with it neither the fmifs route nor the direct route can format an F2FS volume in the live
+session.
+
+That closes the loop on every format attempt in this phase: the Format dialog appears, OK closes it, nothing is
+written, on the stock medium and on this project's rebuilds alike -- first because `fmifs.dll` cannot load, and
+then because the provider it would call cannot load.
+
+The bounded next step is a shim: ship an `api-ms-win-core-synch-l1-2-0.dll` (or a forwarder-compatible provider
+DLL) that exports `WaitOnAddress`, `WakeByAddressSingle` and `WakeByAddressAll` with a correct-enough
+implementation (a table of waiters keyed by address, woken by the corresponding wake calls), so that
+`uf2fs.dll` -- and any other Rust component on the medium -- can load.  Alternatively the DLL can be built
+without Rust's synchronisation paths, which means revisiting its use of `std`.
