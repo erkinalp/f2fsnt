@@ -6671,3 +6671,20 @@ freeldr targets it was configured for), so producing a patched setup binary mean
 build tree and building `base/setup` -- a separate, larger piece of work than the driver work this repository is
 about.  Until that exists, the install path is the measured two-step flow (GUI install to FAT, then the installed
 tree on an F2FS volume), not a GUI installer that writes F2FS itself.
+
+### The setup does build here -- once a pre-existing compile error in the tree is fixed
+
+`ninja base/setup/libernt/libernt.exe` in `/home/erkinalp/libernt-build` **is** a valid target (the earlier
+"unknown target" was the directory path, not the executable's path), and it starts compiling the setup sources.
+It stops before linking, in a library the setup pulls in:
+
+```
+/home/erkinalp/libernt-src/sdk/lib/fslib/volresize/volresize.c:1142:11: error:
+    request for member 'ShrinkRequestType' in something not a structure or union
+/home/erkinalp/libernt-src/sdk/lib/fslib/volresize/volresize.c:1143:11: error:
+    request for member 'NewNumberOfSectors' in something not a structure or union
+```
+
+so the path to a patched installer is: fix that (a header/API mismatch in this revision of the fork), then apply
+the three F2FS edits above, rebuild `libernt.exe`, and put it into the live image on the media.  That is
+setup-source work, measured to be buildable, not an unknown.
