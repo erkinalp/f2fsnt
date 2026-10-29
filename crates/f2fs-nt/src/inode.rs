@@ -65,8 +65,18 @@ pub const CALLBACKS_OFFSET: usize =
 /// Where the inode number is kept, so a block can be identified from a debugger dump.
 pub const INO_OFFSET: usize = (CALLBACKS_OFFSET + crate::measured::CC_CALLBACKS_SIZE + 7) & !7;
 
+/// Where the inode's fingerprint is kept: three `u64`s that identify *which file* this block describes.
+///
+/// **An inode number alone is not an identity.**  The core reuses inode numbers after a delete, and a block
+/// can outlive its file (the memory manager's `DataSectionObject` lingers, and the cache manager may still
+/// hold a reference), so a new file that inherits the number would inherit the old block's section and, with
+/// it, the old file's cached pages.  Measured: five read-after-write rows returned the same four bytes (a
+/// directory entry) for every file.  A block is reused only when this fingerprint still matches the inode
+/// the create resolved.
+pub const FINGERPRINT_OFFSET: usize = INO_OFFSET + 8;
+
 /// The whole block, rounded up so a pointer access at the end stays inside it.
-pub const BLOCK_SIZE: usize = (INO_OFFSET + 4 + 7) & !7;
+pub const BLOCK_SIZE: usize = (FINGERPRINT_OFFSET + 24 + 7) & !7;
 
 /// The pool tag for an inode block.  Four ASCII bytes, little-endian like every NT tag.
 pub const TAG: u32 = u32::from_le_bytes(*b"F2IN");
@@ -142,6 +152,37 @@ pub fn set_sizes(bytes: &mut [u8], sizes: Sizes) {
     put_u64(bytes, FCB_OFFSET + crate::measured::FCB_ALLOCATION, sizes.allocation);
     put_u64(bytes, FCB_OFFSET + crate::measured::FCB_FILESIZE, file_size);
     put_u64(bytes, FCB_OFFSET + crate::measured::FCB_VDL, valid);
+}
+
+/// What identifies the file a block describes: its size, its last write time and its allocation.
+///
+/// Three independently moving values, so a reused inode number matches only if the new file happens to
+/// have exactly the same size, timestamp and allocation as the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Fingerprint {
+    /// The file's end of file, in bytes.
+    pub size: u64,
+    /// `LastWriteTime`, the NT timestamp in 100-ns units.
+    pub last_write: u64,
+    /// The allocation, in bytes.
+    pub allocation: u64,
+}
+
+/// Stores a fingerprint in a block.
+pub fn set_fingerprint(bytes: &mut [u8], fingerprint: Fingerprint) {
+    put_u64(bytes, FINGERPRINT_OFFSET, fingerprint.size);
+    put_u64(bytes, FINGERPRINT_OFFSET + 8, fingerprint.last_write);
+    put_u64(bytes, FINGERPRINT_OFFSET + 16, fingerprint.allocation);
+}
+
+/// Reads the fingerprint a block carries.
+#[must_use]
+pub fn fingerprint(bytes: &[u8]) -> Fingerprint {
+    Fingerprint {
+        size: get_u64(bytes, FINGERPRINT_OFFSET),
+        last_write: get_u64(bytes, FINGERPRINT_OFFSET + 8),
+        allocation: get_u64(bytes, FINGERPRINT_OFFSET + 16),
+    }
 }
 
 /// The inode number a block was made for.
@@ -316,6 +357,21 @@ mod tests {
         let mut bytes = [0u8; BLOCK_SIZE];
         set_sizes(&mut bytes, Sizes { allocation: 0, file_size: 100, valid_data_length: 4096 });
         assert_eq!(sizes(&bytes).valid_data_length, 100);
+    }
+
+    /// A fingerprint round trips, and the three values are independent.
+    #[test]
+    fn a_fingerprint_round_trips() {
+        let mut bytes = [0u8; BLOCK_SIZE];
+        set_fingerprint(
+            &mut bytes,
+            Fingerprint { size: 400, last_write: 0x1234_5678_9abc_def0, allocation: 4096 },
+        );
+        assert_eq!(
+            fingerprint(&bytes),
+            Fingerprint { size: 400, last_write: 0x1234_5678_9abc_def0, allocation: 4096 }
+        );
+        assert!(FINGERPRINT_OFFSET + 24 <= BLOCK_SIZE);
     }
 
     /// One block per inode, kept until the last file object closes.

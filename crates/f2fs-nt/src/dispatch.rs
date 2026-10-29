@@ -341,6 +341,14 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // Copied before `facts` moves into the handle's context: the FCB header needs the same numbers,
     // and a stale header is what makes a mapped read of fresh data return zeros.
     let (fcb_allocation, fcb_size) = (facts.standard.allocation_size, facts.standard.end_of_file);
+    // **Which file is this?**  The inode number is not an identity: the core reuses numbers after a delete,
+    // and a block can outlive its file.  The fingerprint decides whether a leftover block still describes
+    // the file this create resolved.
+    let fingerprint = crate::inode::Fingerprint {
+        size: fcb_size.max(0) as u64,
+        last_write: facts.basic.last_write_time.max(0) as u64,
+        allocation: fcb_allocation.max(0) as u64,
+    };
     let context = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(FileContext {
         ino: outcome.ino,
         facts,
@@ -385,7 +393,21 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             // read-after-write rows returned the same four bytes (a dentry) for every file.  A leftover
             // block is reallocated around, not freed (its section may still be mapped) and not reused.
             match state.inodes.pointer(outcome.ino) {
+                // A block with a live file object on it is this file's, by definition.
                 Some(pointer) if state.inodes.objects(outcome.ino) > 0 => Some((pointer, false)),
+                // A leftover block (its object count leaked, or its file still holds a section) is reused
+                // **only if it still describes this same file**; otherwise a fresh block is allocated
+                // around it, so the new file cannot inherit the old file's section and cached pages.
+                Some(pointer)
+                    if unsafe {
+                        crate::inode::fingerprint(core::slice::from_raw_parts(
+                            pointer as *const u8,
+                            crate::inode::BLOCK_SIZE,
+                        ))
+                    } == fingerprint =>
+                {
+                    Some((pointer, false))
+                }
                 _ => {
                     // SAFETY: allocating from non-paged pool at PASSIVE_LEVEL is always legal; the size is
                     // the block's and the tag is this driver's own.
@@ -460,6 +482,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             if fresh {
                 crate::inode::init_block(bytes, outcome.ino);
             }
+            crate::inode::set_fingerprint(bytes, fingerprint);
             let size = fcb_size.max(0) as u64;
             crate::inode::set_sizes(
                 bytes,
@@ -701,6 +724,16 @@ unsafe fn refresh_fcb_sizes(state: &crate::context::DeviceState, ino: u32, file:
         valid_data_length: size,
     };
     crate::inode::set_sizes(bytes, sizes);
+    // The fingerprint moves with the file: a size or timestamp change must be visible to the next
+    // create's reuse decision, or the same file would look like a different one (and vice versa).
+    crate::inode::set_fingerprint(
+        bytes,
+        crate::inode::Fingerprint {
+            size: sizes.file_size,
+            last_write: facts.basic.last_write_time.max(0) as u64,
+            allocation: sizes.allocation,
+        },
+    );
     // The cache manager keeps its own copy of the three sizes; a write that grows a cached file must
     // republish them or the next cached read is clamped to the old end of file.  Only when this inode
     // has a shared cache map: `CcSetFileSizes` requires the handle's private cache map, which only
@@ -935,6 +968,14 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // partial-range `CcPurgeCacheSection` has to be replaced by a whole-file purge because 0.4.16's
     // VACB loop never matches a range that starts inside a VACB (`cc/fs.c:230-244`).  Until then the raw
     // path serves reads and the cache manager is attached but not consulted.
+    // **Still off, and the fingerprint did not fix it.**  With a per-inode fingerprint and a whole-file
+    // purge in place, three rows still came back as the same four bytes as before (`59 35 93 34`, a
+    // directory entry) -- rename-replace, move and CopyFile -- while the raw path returns the correct
+    // bytes for the same files in the same round, so the volume is right and the cache is serving pages
+    // that do not belong to the file.  The next experiment has to identify *which* section
+    // `MmMakeDataSectionResident` is filling: `CcRosEnsureVacbResident` calls it with
+    // `SharedCacheMap->FileObject->SectionObjectPointer` (`cc/view.c:953-967`), so a map created on a
+    // stale or foreign file object would explain exactly this.
     const SERVE_IRP_FROM_CACHE: bool = false;
     if SERVE_IRP_FROM_CACHE && !paging && unsafe { cache_map_present(&state, context.ino) } {
         let file = stack.file_object();

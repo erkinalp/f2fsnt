@@ -88,7 +88,10 @@ Honest limits:
   file's `DataSectionObject`, whose cached pages then come back as its contents (five rows returned the same
   four bytes, `59 35 93 34`, a dentry, for every file).  Also, partial-range `CcPurgeCacheSection` is a
   no-op on 0.4.16 -- its VACB loop breaks before any range that starts inside a VACB (`cc/fs.c:230-244`) --
-  so a raw write needs a whole-file purge, which the driver now does.
+  so a raw write needs a whole-file purge, which the driver now does.  An inode block is now reused only
+  when a **fingerprint** of the file it describes (size, last-write time, allocation, kept current on every
+  size change) still matches the inode the create resolved, so a reused inode number cannot inherit an old
+  block; that closed the reuse hazard but not the serving bug, which remains open.
 * **Page-size independence is by construction**: the paging path is a byte range over 4 KiB F2FS blocks, so a
   host with 16 KiB pages splits a paging request into four block requests (documented in `io.rs`); only the
   mapping-size arithmetic in the probe is 4 KiB-specific, and it asks the file's size instead.

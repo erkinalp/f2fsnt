@@ -5983,3 +5983,16 @@ guessed.  The probe rows it broke are useful evidence, so they are kept as a reg
 With serving gated off, the same round is 44/44 again (`RW-SUMMARY ok=44 failed=0`, run
 `2026-10-29T073842Z`): the cache manager is attached, flushed and torn down, and the raw path moves the
 bytes.
+
+
+**The fingerprint, and what it did not fix.**  A block now stores `(size, LastWriteTime, allocation)` for
+the file it describes and is reused only when a create resolves an inode with the same fingerprint (or when
+a live file object still names it); the values are refreshed on every size change.  That removes the
+inode-number-reuse hazard in principle -- but enabling serving again still produced the same three rows
+(rename-replace, move, CopyFile) returning `59 35 93 34`, the same four bytes as before, while the **raw**
+path returned the correct bytes for the same files **in the same round**.  So the volume is right and the
+cache is filling its pages from somewhere else.  `CcRosEnsureVacbResident` calls
+`MmMakeDataSectionResident(SharedCacheMap->FileObject->SectionObjectPointer, ...)` (`cc/view.c:953-967`):
+the section it pages in belongs to the **file object that created the map**, and a map created on a stale
+or foreign file object would explain exactly this.  That is the next experiment, not a conclusion.  Serving
+stays off (`SERVE_IRP_FROM_CACHE = false`) and the round is 44/44 (`run-2026-10-29T074511Z`).
