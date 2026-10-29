@@ -6200,3 +6200,39 @@ marks the low 16 MB as used (or whose descriptor list the HAL cannot use) fails 
 this status.  The next measurement is the descriptor list itself -- dump it from the loader block (or from
 `HalpLowStubPhysicalAddress` in the HAL) and compare it with the installed loader's list on the same QEMU
 machine.
+
+### The ACPI 0xA5, measured to the argument: the loader's configuration tree has no E820 multi-node
+
+With the NT 5.2 loader the kernel boots from F2FS and stops at `0xA5` (`ACPI_BIOS_ERROR`) with
+`STATUS_INSUFFICIENT_RESOURCES`.  gdb on the QEMU gdbstub (`qemu-system-i386 -s -S`; the i386 emulator
+reports an i386 target, the x86_64 one reports x86-64 and gdb refuses the `g` packet) took it apart:
+
+* breakpoint at `HalpSetupAcpiPhase0` (`0x809a6644`, HAL base `0x80924000` as the loaded-module list reports
+  it) hits; `HalpAcpiTableCacheInit` (`0x8092b723`) is entered and returns `0xC000009A`;
+* inside it, `HalpAcpiFindRsdtPhase0` (`0x8092b555`) is the function that fails;
+* the call site is file RVA `0x76d0` of `hal.dll` (image base `0x10000`), and the arguments on the stack are
+  `(LoaderBlock=0x80201000, MaxAddress=0x01000000, PageCount=0x00000000, Aligned=<garbage>)`;
+* `PageCount` is `(PFN_COUNT)BYTES_TO_PAGES(NodeLength)` for the **ACPI_BIOS_MULTI_NODE** the HAL reads from
+  `LoaderBlock->ConfigurationRoot` -- it is **zero**, so `HalpMapPhysicalMemory64(..., 0)` returns NULL and
+  the table cache reports `INSUFFICIENT_RESOURCES`;
+* `HalpUsedAllocDescriptors` (`0x8099d5a0`) is `0` at that moment, so this is not the 64-descriptor limit, and
+  the free memory in the loader's list (page `0x108`, `0xf8` pages) is irrelevant: the HAL is not asking for
+  pages, it is asking with a zero count.
+
+The conclusion is measured, not inferred: **the fork's FreeLoader and the 0.4.16 HAL disagree about the
+configuration tree.**  The HAL expects the ACPI BIOS component (with its E820 multi-node in
+`ConfigurationData`); this loader's tree does not give it one that 0.4.16 can read, so the node is empty.
+That is a second, deeper loader/kernel contract than the loader-block layout -- the layout is fixed, the
+tree is not.
+
+Two ways forward, both stated with their costs:
+
+1. **Build the kernel and HAL from the same fork tree** (`REACTOS_TARGET_NT=0x502`, so the loader block still
+   matches): the fork's HAL reads the tree the fork's loader writes.  The first attempt stopped in
+   `sdk/lib/uuid/npi_moduleid.c` on `ws2def.h:370: unknown type name 'u_short'` under NT 5.2 headers -- a
+   forced-include typedef is the obvious workaround, and the rest of the build is untested.  The system
+   userland would stay 0.4.16; whether master-kernel/0.4.16-userland is a compatible pair is a separate
+   measurement.
+2. **Teach the fork's FreeLoader to emit the 0.4.16 configuration tree** (the ACPI BIOS component with its
+   E820 entries): keeps the 0.4.16 kernel, HAL and userland, at the cost of understanding both trees' node
+   construction.
