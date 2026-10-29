@@ -96,9 +96,14 @@ Honest limits:
   be **absolute addresses**, not block-relative offsets -- the sections path never dereferenced them, and
   `CcFlushCache` does (`FsRtlAcquireFileForCcFlushEx` -> `ExIsResourceAcquiredSharedLite`), which page-faulted
   the guest at address 0x34.
-* **Still missing from the cache manager**: a per-inode stream registry (so the volume flush at shutdown can
-  enumerate live streams), and the fast-io read/write entries are published but still return FALSE (the IRP
-  path serves the cache).  `CcInitializeCacheMap` is called on
+* **The shutdown flush walks the live-stream registry.**  `IRP_MJ_SHUTDOWN` iterates the inode table, and for
+  every inode with a live file object and a cache map it issues a whole-file `CcFlushCache` before the commit
+  that marks the volume clean -- so dirty pages cannot be discarded by a clean shutdown.  Measured count in
+  the probe's round: `shutdown: flushed streams=0`, because every handle was closed first and cleanup had
+  already flushed its section; the zero is the evidence that the cleanup chain did its job, and the code
+  covers the case where it has not.
+* **Still missing from the cache manager**: the fast-io read/write entries are published but still return
+  FALSE (the IRP path serves the cache); the two paths would agree, but only the IRP one is measured.  `CcInitializeCacheMap` is called on
   every handle of a file that has content (a zero-length file is skipped: ReactOS's section code refuses
   a zero-size file with `STATUS_MAPPED_FILE_SIZE_ZERO` and the cache manager has no status return -- it
   raises), with the four `CACHE_MANAGER_CALLBACKS` taking the header's **paging** resource shared and

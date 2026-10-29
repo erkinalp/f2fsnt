@@ -6045,3 +6045,20 @@ Three rules the guest measured on the way:
   survived until `CcFlushCache` reached `FsRtlAcquireFileForCcFlushEx`, which calls
   `ExIsResourceAcquiredSharedLite(FcbHeader->Resource)` (`fsrtl/fastio.c:1736-1740`) -- and the guest
   page-faulted reading address 0x34.  `init_block` now takes the block's address.
+
+
+## The shutdown flush, and a phase-out flake to keep honest
+
+`IRP_MJ_SHUTDOWN` now enumerates the live streams -- inodes with a file object still naming them and a cache
+map published -- and issues a whole-file `CcFlushCache` for each before the commit that marks the volume clean.
+The probe's round reports `shutdown: flushed streams=0` in both phases (run `2026-10-29T084438Z`, 45/45 rows,
+17/17 files, verify.py six times, fsck 105/0, both phases `result=ok`): every handle is closed before the
+shutdown, and cleanup has already flushed and purged each section, so there is nothing left to flush.  The
+zero is the measurement; the enumeration is the safety net for a stream that is still open.
+
+**A flake, recorded rather than hidden.**  The first round with the shutdown flush had phase **in** pass 45/45
+and phase **out** hang before the probe wrote anything (the driver saw only the root directory open, then
+nothing for 420 s; the serial shows the powerdown arriving with every system process still running).  The same
+driver, unchanged, passed the next round completely.  Nothing in the change executes before shutdown, so the
+hang is attributed to the TCG guest or the harness, not to the driver -- but it is written down, because a
+single passing rerun is not proof of absence.

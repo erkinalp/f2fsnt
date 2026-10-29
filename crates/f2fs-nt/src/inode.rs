@@ -236,6 +236,11 @@ impl InodeTable {
         self.objects.get(&ino).copied().unwrap_or(0)
     }
 
+    /// Every inode number that has a block, in order.  The shutdown flush walks this.
+    pub fn inos(&self) -> impl Iterator<Item = u32> + '_ {
+        self.blocks.keys().copied()
+    }
+
     /// The block for `ino`, if its first create has allocated one.
     #[must_use]
     pub fn pointer(&self, ino: u32) -> Option<usize> {
@@ -393,6 +398,18 @@ mod tests {
         assert!(table.object_closed(3));
         assert!(table.free(3, |pointer| assert_eq!(pointer, 0x1000)));
         assert_eq!(table.pointer(3), None);
+    }
+
+    /// The enumeration the shutdown flush uses sees every recorded inode, once.
+    #[test]
+    fn the_inode_numbers_enumerate_once_each() {
+        let mut table = InodeTable::new();
+        table.record(9, 0x9000);
+        table.record(4, 0x4000);
+        table.record(9, 0x9001);
+        let mut seen: alloc::vec::Vec<u32> = table.inos().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, alloc::vec![4, 9]);
     }
 
     /// Recording twice returns the old block so the caller can free it.

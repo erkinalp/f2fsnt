@@ -255,8 +255,10 @@ advance** that `CcCopyRead` does not -- reads of cached files go through the cac
 serve a page older than the volume.  **Cached writes are live as well**: a non-paging write goes through `CcCopyWrite` (extending writes extend
 the file and republish the sizes first), a write-through handle or volume flushes its range through
 `CcFlushCache`, and the probe's `cached-write-mapping` row proves a write is visible through an existing
-mapping (`ok=45`, `2026-10-29T083226Z`).  What remains: the per-inode stream registry (for the shutdown
-flush) and enabling the fast-io entries (the IRP path serves the cache today).
+mapping (`ok=45`, `2026-10-29T083226Z`).  The shutdown flush enumerates the live-stream registry (inodes with a file object and a cache
+map) and flushes each section before the clean-shutdown commit (`shutdown: flushed streams=0` measured, because
+cleanup had already flushed everything).  What remains: enabling the fast-io entries (the IRP path serves the
+cache today).
 
 Honest limits are in `STATUS.md`: a mapped inode's block is leaked rather than freed because `DataSectionObject`
 can still be live at the last close.

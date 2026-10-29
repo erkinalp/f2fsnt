@@ -1224,6 +1224,34 @@ unsafe extern "system" fn shutdown(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     if state.volume.mount.is_none() {
         return unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) };
     }
+    // **Flush every live stream before the volume is stated clean.**  Dirty pages live in the cache
+    // manager, not in this driver's writer, so a shutdown that only committed would mark the volume clean
+    // over pages nobody wrote.  The registry is the inode table: a stream is live when a file object on it
+    // still exists, and its pages are flushed through the section the cache manager published.  In practice
+    // every handle is closed before shutdown and cleanup has already flushed, so the count is usually zero --
+    // which is itself the measurement that the cleanup chain did its job.
+    {
+        let mut flushed = 0u32;
+        for ino in state.inodes.inos() {
+            if state.inodes.objects(ino) == 0 {
+                continue;
+            }
+            let Some(block) = state.inodes.pointer(ino) else {
+                continue;
+            };
+            // SAFETY: the block is this driver's non-paged inode block.
+            if unsafe { cache_map_of(block) }.is_null() {
+                continue;
+            }
+            // SAFETY: the section pointer is the block the cache manager joined; a whole-file flush passes
+            // a null offset and zero length, and the paging writes it issues are what this driver commits.
+            unsafe {
+                ffi::CcFlushCache(block as Pvoid, core::ptr::null_mut(), 0, core::ptr::null_mut());
+            }
+            flushed += 1;
+        }
+        crate::perform::trace_num("shutdown: flushed streams", flushed);
+    }
     // **Publish write-back's dirty interval before the volume is stated clean.**  `clean_shutdown` opens its
     // own writer and checkpoints; with a shared writer still holding uncommitted entries that would be
     // two live writers, and the checkpoint it wrote would omit them -- the 2026-10-28 corruption.  On a
