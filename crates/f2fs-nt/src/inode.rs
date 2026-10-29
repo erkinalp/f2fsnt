@@ -113,12 +113,18 @@ pub struct Sizes {
     pub valid_data_length: u64,
 }
 
-/// Initialises the header fields of a zeroed block: node type and size, the resource pointer, and
-/// the inode number.
+/// Initialises the header fields of a zeroed block: node type and size, the two resource pointers,
+/// and the inode number.
 ///
-/// The `ERESOURCE` itself is **not** initialised here: that is `ExInitializeResourceLite`, a kernel
-/// call, and it lives in `dispatch.rs` next to the allocation.
-pub fn init_block(bytes: &mut [u8], ino: u32) {
+/// `base` is the block's own address, and it is needed because the header stores **absolute
+/// pointers** to the resources inside the block.  Storing the block-relative offset instead looked
+/// right -- nothing in the sections path dereferenced them -- until `CcFlushCache` reached
+/// `FsRtlAcquireFileForCcFlushEx`, which calls `ExIsResourceAcquiredSharedLite(FcbHeader->Resource)`
+/// on it (`fsrtl/fastio.c:1736-1740`): the guest page-faulted reading address 0x34, the offset itself.
+///
+/// The `ERESOURCE`s are **not** initialised here: that is `ExInitializeResourceLite`, a kernel call,
+/// and it lives in `dispatch.rs` next to the allocation.
+pub fn init_block(bytes: &mut [u8], base: usize, ino: u32) {
     // **Every FCB field is relative to `FCB_OFFSET`, not to the block.**  Applying the header's own
     // offsets to the block base writes the node type and the sizes into the section pointers -- the
     // memory manager then reads a `CSHORT` node type as `DataSectionObject`, and a close that trusts
@@ -129,8 +135,8 @@ pub fn init_block(bytes: &mut [u8], ino: u32) {
         .copy_from_slice(&NODE_TYPE.to_le_bytes());
     bytes[at(crate::measured::FCB_NODESIZE)..at(crate::measured::FCB_NODESIZE) + 2]
         .copy_from_slice(&(crate::measured::FCB_SIZE as u16).to_le_bytes());
-    put_usize(bytes, at(crate::measured::FCB_RESOURCE), RESOURCE_OFFSET);
-    put_usize(bytes, at(crate::measured::FCB_PAGING_RESOURCE), PAGING_RESOURCE_OFFSET);
+    put_usize(bytes, at(crate::measured::FCB_RESOURCE), base + RESOURCE_OFFSET);
+    put_usize(bytes, at(crate::measured::FCB_PAGING_RESOURCE), base + PAGING_RESOURCE_OFFSET);
     bytes[INO_OFFSET..INO_OFFSET + 4].copy_from_slice(&ino.to_le_bytes());
 }
 
@@ -303,7 +309,7 @@ mod tests {
     #[test]
     fn fcb_writes_leave_the_section_pointers_alone() {
         let mut bytes = [0u8; BLOCK_SIZE];
-        init_block(&mut bytes, 9);
+        init_block(&mut bytes, 0x2000, 9);
         set_sizes(&mut bytes, Sizes { allocation: 1, file_size: 2, valid_data_length: 2 });
         for word in 0..(SECTION_SIZE / core::mem::size_of::<usize>()) {
             let at = word * core::mem::size_of::<usize>();
@@ -323,7 +329,7 @@ mod tests {
     #[test]
     fn a_block_round_trips_its_fields() {
         let mut bytes = [0u8; BLOCK_SIZE];
-        init_block(&mut bytes, 42);
+        init_block(&mut bytes, 0x1000, 42);
         assert_eq!(ino(&bytes), 42);
         assert_eq!(sizes(&bytes), Sizes::default());
         let resource_at = FCB_OFFSET + crate::measured::FCB_RESOURCE;
@@ -332,14 +338,14 @@ mod tests {
                 .try_into()
                 .expect("a pointer-sized slice"),
         );
-        assert_eq!(resource, RESOURCE_OFFSET, "the header points at the block's own ERESOURCE");
+        assert_eq!(resource, 0x1000 + RESOURCE_OFFSET, "the header points at the block's own ERESOURCE");
         let paging_at = FCB_OFFSET + crate::measured::FCB_PAGING_RESOURCE;
         let paging = usize::from_le_bytes(
             bytes[paging_at..paging_at + core::mem::size_of::<usize>()]
                 .try_into()
                 .expect("a pointer-sized slice"),
         );
-        assert_eq!(paging, PAGING_RESOURCE_OFFSET, "and at its own paging resource");
+        assert_eq!(paging, 0x1000 + PAGING_RESOURCE_OFFSET, "and at its own paging resource");
 
         set_sizes(
             &mut bytes,

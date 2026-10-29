@@ -6021,3 +6021,27 @@ cache is filling its pages from somewhere else.  `CcRosEnsureVacbResident` calls
 the section it pages in belongs to the **file object that created the map**, and a map created on a stale
 or foreign file object would explain exactly this.  That is the next experiment, not a conclusion.  Serving
 stays off (`SERVE_IRP_FROM_CACHE = false`) and the round is 44/44 (`run-2026-10-29T074511Z`).
+
+
+## Cached writes, and a write that a mapping can see
+
+`CcCopyWrite` now serves non-paging writes on a cached file, and the probe grew a row that fails without it:
+`cached-write-mapping` maps a 16 KiB file read-only, faults page 0 in, writes one byte at offset 100 through
+a **write handle**, and then requires the view to show the new byte.  The mapping and the cache manager use
+the file's one section, so the write is visible; on the raw path the already-faulted page keeps the old byte.
+Result: `RW-SUMMARY ok=45 failed=0`, 45 rows, 17/17 files in and out, `verify.py` six times, `fsck.f2fs`
+state 105 with every check `[Ok]`, both phases `result=ok` (run `2026-10-29T083226Z`).
+
+Three rules the guest measured on the way:
+
+* **A paging write never extends the file.**  The cache manager flushes whole pages, so the tail of the last
+  page lies past end-of-file; writing it made a 100-byte file 4096 bytes (`size mismatch read=4096 want=100`
+  on two rows).  The paging path now clamps the request to the file's size and drops the tail.
+* **A cached write has to enforce the READONLY mode itself.**  It does not pass through `perform::write`,
+  which is where the raw path refuses; the first round accepted a write to a read-only file.
+  `perform::refuse_write_to_readonly` is the same check, reached from the cache path.
+* **The FCB header's resource pointers must be absolute addresses.**  `init_block` stored the block-relative
+  offset (52 on i386) where the header expects a pointer; nothing in the sections path dereferenced it, so it
+  survived until `CcFlushCache` reached `FsRtlAcquireFileForCcFlushEx`, which calls
+  `ExIsResourceAcquiredSharedLite(FcbHeader->Resource)` (`fsrtl/fastio.c:1736-1740`) -- and the guest
+  page-faulted reading address 0x34.  `init_block` now takes the block's address.

@@ -476,7 +476,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             // `FAST_FAIL_CORRUPT_LIST_ENTRY`.  That is exactly what the guest did on the second handle
             // of one file, before this check existed.
             if fresh {
-                crate::inode::init_block(bytes, outcome.ino);
+                crate::inode::init_block(bytes, pointer, outcome.ino);
             }
             crate::inode::set_fingerprint(bytes, fingerprint);
             let size = fcb_size.max(0) as u64;
@@ -704,7 +704,12 @@ unsafe fn initialize_cache(file: *mut crate::irp::FileObject, block: usize) {
 ///
 /// # Safety
 /// `state` must be this volume's state; `file` the live file object whose size changed.
-unsafe fn refresh_fcb_sizes(state: &crate::context::DeviceState, ino: u32, file: *mut crate::irp::FileObject) {
+unsafe fn refresh_fcb_sizes(
+    state: &crate::context::DeviceState,
+    ino: u32,
+    file: *mut crate::irp::FileObject,
+    min_allocation: u64,
+) {
     let Some(pointer) = state.inodes.pointer(ino) else {
         return;
     };
@@ -715,7 +720,7 @@ unsafe fn refresh_fcb_sizes(state: &crate::context::DeviceState, ino: u32, file:
     // SAFETY: the block is `BLOCK_SIZE` bytes of this driver's non-paged pool.
     let bytes = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, crate::inode::BLOCK_SIZE) };
     let sizes = crate::inode::Sizes {
-        allocation: facts.standard.allocation_size.max(0) as u64,
+        allocation: (facts.standard.allocation_size.max(0) as u64).max(min_allocation),
         file_size: size,
         valid_data_length: size,
     };
@@ -1520,7 +1525,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             // manager reads the latter from the FCB header; republish it before completing.
             if class == classes::FILE_END_OF_FILE_INFORMATION {
                 // SAFETY: `state` is this volume's state and the inode block, if any, is this driver's.
-                unsafe { refresh_fcb_sizes(&*state, context.ino, stack.file_object()) };
+                unsafe { refresh_fcb_sizes(&*state, context.ino, stack.file_object(), 0) };
             }
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
@@ -1569,30 +1574,83 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    // **Log what the write path actually receives.**  The guest's in-phase check says a file does not read back
-    // its own bytes; that leaves two candidates -- the buffer this request holds, or the writer's storage of it --
-    // and one line of the first four bytes separates them.  The serial line is captured, so this costs a boot and
-    // no guesswork.  Bounded to the first writes so a copy does not flood the log.
-    if claims_write_sample() {
-        let mut line = crate::allocator::PanicBuffer::new();
-        let a = buffer.first().copied().unwrap_or(0);
-        let b = buffer.get(1).copied().unwrap_or(0);
-        let c = buffer.get(2).copied().unwrap_or(0);
-        let d = buffer.get(3).copied().unwrap_or(0);
-        let _ = core::fmt::Write::write_fmt(
-            &mut line,
-            format_args!("f2fs.sys: write sample ino={} len={} first={:02x}{:02x}{:02x}{:02x}\n",
-                         context.ino, buffer.len(), a, b, c, d),
-        );
-        // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
-    }
     // A paging write is the memory manager flushing a mapped page: it is already the durable layer of the
     // stack, so it commits like a write-through handle even when the volume defers.
     // The cache manager's own writeback, as opposed to a request that merely wants durability: a
     // write-through handle takes the commit path but is still a caller's write, so its range must be
     // purged from the cache like any other raw write.
     let from_cache = irp.flags() & crate::measured::IRP_PAGING_IO != 0;
+    // **A paging write never extends the file.**  The cache manager flushes whole pages, and the tail of the
+    // last page lies past end-of-file: that tail must be dropped, not written, or a 100-byte file grows to a
+    // page (measured after the first cached write: `size mismatch read=4096 want=100`).  Bytes past the end
+    // are meaningless to the file and their block belongs to nobody.
+    let (length, buffer) = if from_cache {
+        let sizes = unsafe { block_sizes(&state, context.ino) }.unwrap_or_default();
+        if offset as u64 >= sizes.file_size {
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            return ffi::STATUS_SUCCESS;
+        }
+        let allowed = (sizes.file_size - offset as u64) as usize;
+        let clamped = length.min(allowed);
+        (clamped, &mut buffer[..clamped])
+    } else {
+        (length, buffer)
+    };
+    let file = stack.file_object();
+    // **A cached file's write goes into the cache manager.**  That is what makes a write visible through an
+    // existing mapping of the same file -- both use the file's one section -- and it removes the whole-file
+    // purge the raw path needs to stay coherent.  An extending write extends the file in the core first,
+    // republishes the sizes so the cache's section grows (`CcSetFileSizes` calls `MmExtendSection`), and only
+    // then copies; a write-through handle flushes its range before it completes, and the flush's paging
+    // writes are what this driver commits.
+    if !from_cache && !file.is_null() && unsafe { cache_map_present(&state, context.ino) } {
+        // **A cached write must enforce the same permission the raw path does**, or a READONLY file
+        // accepts one (measured: `a READONLY file accepted a write`).
+        if let Err(status) = crate::perform::refuse_write_to_readonly(&state, context.ino) {
+            return unsafe { fail(irp, status) };
+        }
+        let sizes = unsafe { block_sizes(&state, context.ino) }.unwrap_or_default();
+        let end = offset.saturating_add(length as u64);
+        if end > sizes.file_size {
+            if let Err(status) = crate::perform::set_end_of_file(state, context.ino, end) {
+                return unsafe { fail(irp, status) };
+            }
+            // The allocation passed is at least the new end, so `MmExtendSection` has room for the copy.
+            // SAFETY: `state` is this volume's state and the file object is live.
+            unsafe { refresh_fcb_sizes(&*state, context.ino, file, end) };
+        }
+        let mut at = ffi::LargeInteger { QuadPart: offset as i64 };
+        // SAFETY: the file object is live with a private cache map, `buffer` is `length` bytes, and the
+        // write now ends inside the file (extended above if it did not).
+        let copied = unsafe {
+            ffi::CcCopyWrite(
+                file.cast(),
+                &mut at,
+                u32::try_from(length).unwrap_or(u32::MAX),
+                true,
+                buffer.as_mut_ptr().cast(),
+            )
+        };
+        if copied == 0 {
+            return unsafe { fail(irp, ffi::STATUS_IO_DEVICE_ERROR) };
+        }
+        if context.write_through || state.volume.write_mode == crate::context::WriteMode::WriteThrough {
+            // SAFETY: the section pointer is the block the cache manager joined, and the range ends inside
+            // the file.  The flush issues paging writes, which commit one block at a time.
+            unsafe {
+                ffi::CcFlushCache(
+                    (*file).section_object_pointer(),
+                    &mut at,
+                    u32::try_from(length).unwrap_or(u32::MAX),
+                    core::ptr::null_mut(),
+                );
+            }
+        }
+        // SAFETY: a live request and the file object this stack location names.
+        unsafe { advance_position(stack, irp, offset, length) };
+        irp::finish(irp, ffi::STATUS_SUCCESS, length);
+        return ffi::STATUS_SUCCESS;
+    }
     let paging = from_cache || context.write_through;
     match crate::perform::write(state, context.ino, offset, buffer, paging) {
         Ok(written) => {
@@ -1623,7 +1681,7 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                 }
             }
             // SAFETY: `state` is this volume's state and the inode block, if any, is this driver's.
-            unsafe { refresh_fcb_sizes(&*state, context.ino, stack.file_object()) };
+            unsafe { refresh_fcb_sizes(&*state, context.ino, stack.file_object(), 0) };
             // The reference advances the position after a write too (`fastfat/write.c:1122-1126`).
             // SAFETY: as above.
             unsafe { advance_position(stack, irp, offset, written) };

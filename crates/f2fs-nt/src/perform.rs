@@ -1360,6 +1360,22 @@ pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::
 /// is a round trip, not a rule.  NT answers `ACCESS_DENIED` when a write, a truncation or a delete targets a
 /// read-only file, and a driver that accepts them instead turns a caller's protection into a success that is not
 /// true (the shape the guest's probe caught: `a READONLY file accepted a write`).
+/// The same rule, for a caller that has the inode's number rather than its data: a cached write never
+/// enters [`write`], so it has to consult the permission itself.
+///
+/// # Errors
+/// `STATUS_ACCESS_DENIED` for a read-only file, the mapped status when the inode cannot be read, and
+/// `STATUS_NOT_IMPLEMENTED` without a mount.
+pub(crate) fn refuse_write_to_readonly(
+    state: &crate::context::DeviceState,
+    ino: u32,
+) -> core::result::Result<(), i32> {
+    with_view(state, |fs| {
+        let inode = fs.inode(ino).map_err(map_error)?;
+        refuse_if_readonly(&inode)
+    })
+}
+
 fn refuse_if_readonly(inode: &f2fs_core::Inode) -> core::result::Result<(), i32> {
     const WRITE_BITS: u16 = 0o222;
     if inode.i.i_mode & WRITE_BITS == 0 {

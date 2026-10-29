@@ -252,8 +252,11 @@ reuse (the inode number and the per-inode object count are both unreliable on 0.
 `IRP_MJ_CLOSE` per inode never arrived), and the FSD doing the **end-of-file clamp and file-position
 advance** that `CcCopyRead` does not -- reads of cached files go through the cache manager and the round is
 44/44 (`2026-10-29T080011Z`).  Writes still take the raw path and purge the whole file, so the cache cannot
-serve a page older than the volume.  What remains: writes through `CcCopyWrite` (which would remove the
-whole-file purge), `FILE_WRITE_THROUGH` as a range flush, and the per-inode stream registry.
+serve a page older than the volume.  **Cached writes are live as well**: a non-paging write goes through `CcCopyWrite` (extending writes extend
+the file and republish the sizes first), a write-through handle or volume flushes its range through
+`CcFlushCache`, and the probe's `cached-write-mapping` row proves a write is visible through an existing
+mapping (`ok=45`, `2026-10-29T083226Z`).  What remains: the per-inode stream registry (for the shutdown
+flush) and enabling the fast-io entries (the IRP path serves the cache today).
 
 Honest limits are in `STATUS.md`: a mapped inode's block is leaked rather than freed because `DataSectionObject`
 can still be live at the last close.

@@ -82,8 +82,23 @@ Honest limits:
   position** (measured: 973 MB past a small file returned TRUE with `Information = Length`, and a cached
   read that returned early without `advance_position` re-read offset 0 forever).  Round: 44/44 rows,
   17/17 files in and out, `fsck.f2fs` state 105 all `[Ok]`, run `2026-10-29T080011Z`.
-* **Still missing from the cache manager**: writes through `CcCopyWrite` (they would remove the whole-file
-  purge), `FILE_WRITE_THROUGH` as a range flush, and the per-inode stream registry.  `CcInitializeCacheMap` is called on
+* **Cached writes are served too, and a write is visible through an existing mapping.**  A non-paging write
+  on a cached file goes through `CcCopyWrite` (extending writes first extend the file in the core and
+  republish the sizes, so `CcSetFileSizes` can grow the cache's section); a write-through handle -- and the
+  write-through volume mode -- flushes its range with `CcFlushCache`, whose paging writes this driver
+  commits.  The probe's new row `cached-write-mapping` writes one byte through a handle into a page that an
+  existing read-only mapping has already faulted in, and requires the mapping to show it; without the cache
+  manager the mapped page keeps the old byte, so the row fails on the raw path.  Round: `RW-SUMMARY ok=45
+  failed=0`, 45 rows (44 + the coherence row), 17/17 files in and out, `fsck.f2fs` state 105 all `[Ok]`, run
+  `2026-10-29T083226Z`.  Three more measured rules: a **paging write never extends the file** (the cache
+  flushes whole pages; without the clamp a 100-byte file grew to 4096), a **cached write enforces the
+  READONLY mode** (or it accepts a write the raw path refuses), and the FCB header's resource pointers must
+  be **absolute addresses**, not block-relative offsets -- the sections path never dereferenced them, and
+  `CcFlushCache` does (`FsRtlAcquireFileForCcFlushEx` -> `ExIsResourceAcquiredSharedLite`), which page-faulted
+  the guest at address 0x34.
+* **Still missing from the cache manager**: a per-inode stream registry (so the volume flush at shutdown can
+  enumerate live streams), and the fast-io read/write entries are published but still return FALSE (the IRP
+  path serves the cache).  `CcInitializeCacheMap` is called on
   every handle of a file that has content (a zero-length file is skipped: ReactOS's section code refuses
   a zero-size file with `STATUS_MAPPED_FILE_SIZE_ZERO` and the cache manager has no status return -- it
   raises), with the four `CACHE_MANAGER_CALLBACKS` taking the header's **paging** resource shared and

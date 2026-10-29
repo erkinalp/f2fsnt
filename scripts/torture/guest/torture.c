@@ -2032,6 +2032,56 @@ static void rw_exercise(const wchar_t *dst)
         }
     }
 
+    /* 16d. **A write through a handle is visible in an existing mapping.**  The mapping and the cache
+     * manager use the file's one section, so a cached write must show up in a view that was already
+     * faulted in.  Without the cache manager the mapped page keeps the bytes it was paged with -- which
+     * is exactly what this row catches (it was added with the cached-write path and fails on the raw
+     * one). */
+    {
+        wchar_t path[PATH_CAP];
+        join_path(path, PATH_CAP, dst, "rw/section.bin", 2);
+        HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            rw_note(0, "cached-write-mapping", "rw/section.bin", "cannot open for write",
+                    (DWORD)GetLastError());
+        } else {
+            HANDLE map = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
+            const unsigned char *view = map == NULL
+                                            ? NULL
+                                            : (const unsigned char *)MapViewOfFile(map, FILE_MAP_READ,
+                                                                                  0, 0, 0);
+            if (view == NULL) {
+                rw_note(0, "cached-write-mapping", "rw/section.bin", "cannot map",
+                        (DWORD)GetLastError());
+            } else {
+                LARGE_INTEGER at;
+                unsigned char want;
+                DWORD wrote = 0;
+                /* Fault the page in first: the point is a view that already holds the old byte. */
+                int before = view[100];
+                at.QuadPart = 100;
+                want = (unsigned char)(before ^ 0x5A);
+                if (!SetFilePointerEx(h, at, NULL, FILE_BEGIN) ||
+                    !WriteFile(h, &want, 1, &wrote, NULL) || wrote != 1) {
+                    rw_note(0, "cached-write-mapping", "rw/section.bin", "write failed",
+                            (DWORD)GetLastError());
+                } else {
+                    int visible = view[100] == want;
+                    rw_note(visible, "cached-write-mapping", "rw/section.bin",
+                            visible ? "a cached write is visible in an existing mapping"
+                                    : "the mapping still shows the byte before the write",
+                            0);
+                }
+                UnmapViewOfFile((LPCVOID)view);
+            }
+            if (map != NULL) {
+                CloseHandle(map);
+            }
+            CloseHandle(h);
+        }
+    }
+
 cleanup:
     /* The directory goes too, so the volume's contents are what the copy's verification expects.
      * **Every file the exercise made has to go first**, and the first version of this forgot the four it
