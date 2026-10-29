@@ -6062,3 +6062,53 @@ nothing for 420 s; the serial shows the powerdown arriving with every system pro
 driver, unchanged, passed the next round completely.  Nothing in the change executes before shutdown, so the
 hang is attributed to the TCG guest or the harness, not to the driver -- but it is written down, because a
 single passing rerun is not proof of absence.
+
+## 2026-10-29, Phase D first step: the loader reads a ReactOS root from F2FS and jumps to the kernel
+
+The first measurement toward a system root on F2FS, made with a two-disk set built outside the harness
+(everything here is a hand-built fixture until it is turned into a journey):
+
+* disk 0: 34 MiB, MBR + a 16 MiB FAT16 boot partition carrying the f2fs-capable `FREELDR.SYS` /
+  `ROSLOAD.EXE` from `/var/tmp/f2fs-glue-e2e/bootfiles`, plus a `freeldr.ini`;
+* disk 1: one 1 GiB partition of type 0x83 holding `mkfs.f2fs` + `sload.f2fs` of the installed ReactOS
+  tree (`\REACTOS\...`, 362 MB), extracted from the torture image with mtools;
+* `[ReactOS]`: `BootType=Windows2003`, `SystemPath=multi(0)disk(0)rdisk(1)partition(1)\ReactOS`,
+  `Kernel=ntoskrnl.exe`, `Options=DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS`.
+
+**What the serial proves** (932 trace lines): the loader mounted the F2FS volume on `0x81` and read, from
+it, the SYSTEM hive, the boot drivers (including `\ReactOS\System32\drivers\f2fs.sys`, ino 1101),
+`ntoskrnl.exe` (ino 770), `hal.dll`, `kdcom.dll`, `bootvid.dll` and `AppPatch\drvmain.sdb`.  The monitor
+then shows `CR0.PG=1`, `CS=0x08` and `EIP=0x8049b942` -- the **kernel is executing**, so the loader
+transferred control.  No kernel serial output and a black screen follow; the kernel stops before `KdInit`
+prints its banner.  That is the open question for the next round: symbolicate the stuck EIP against the
+installed `ntoskrnl.exe`, and make the kernel's early failure visible (force `BOOTVID=bootvid.dll`, check
+`CR2`/the loader block).
+
+**Five traps measured on the way**, each of which produced a wrong conclusion first:
+
+1. **`mtools` applies the locale to FAT long names.**  Extracted under `tr_TR.UTF-8`, every `i` in a name
+   came out as `I` (`bin` -> `bIn`, `media` -> `medIa`, `$winnt$.inf` -> `$wInnt$.Inf`).  FAT folds case,
+   so a FAT copy still boots; F2FS does not, so the tree must be extracted with `LC_ALL=C`.
+2. **The FAT16 boot-sector chain breaks above ~504 MiB of disk.**  A 1042 MiB disk with the same boot
+   partition answers `Ldr not found`; the same bytes on a 34 MiB disk boot the loader.  It is the BIOS CHS
+   translation changing under the VBR's geometry assumptions, not a broken image, and the workaround is to
+   put the system root on a **second disk** and keep the boot disk small.
+3. **A boot entry cannot override `SystemPartition`.**  FreeLoader prepends the boot device's own
+   `SystemPartition=` to argv, and `GetArgumentValue` returns the first match, so a section value is not
+   the one used.  A **full ARC path in `SystemPath=`** (`multi(...)partition(1)\ReactOS`) is what moves the
+   system root.
+4. **The kernel's option string must be slash-free.**  `[FREELOADER] Debug=/DEBUG /DEBUGPORT=COM1` is the
+   loader's own syntax; `[ReactOS] Options=` is parsed by the kernel, where the tokens are bare
+   (`DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS`).  With slashes the kernel came up with no debug output.
+5. **`/var/tmp` is read-only in this session**, so the f2fs-capable FreeLoader cannot be rebuilt in
+   `/var/tmp/libernt-src/output-GCC-i386-release` (`ninja: error: WriteFile(.ninja_lock): Read-only file
+   system`).  The tree there is otherwise ready: its `boot/freeldr/freeldr/lib/fs/f2fs_boot.c` is
+   **byte-identical** to `contrib/freeldr-f2fs/f2fs_boot.c`, and the 2026-10-27 build outputs are the ones
+   the green journey claim refers to.  A rebuild needs a writable copy of the tree.
+
+**Journey 09 is red on this host for a harness reason, not a reader reason.**  It uses
+`e2e_build_f2fs_volume_via_installer`, which runs `f2fsnt install` (whose volume for a 768 KiB payload is
+76 MB) and then **truncates** the extracted volume to the journey's `JOURNEY_PART2_SECTORS` (64 MiB), so the
+image's superblock claims more blocks than the file has (`f2fsnt ls` answers "bad superblock: device is
+smaller than the main area") and the loader reads zeros.  The journey needs its partition at least as large
+as the installer's volume, or a `mkfs.f2fs` + `sload.f2fs` build.
