@@ -1,0 +1,81 @@
+diff --git a/boot/freeldr/freeldr/arch/i386/hwacpi.c b/boot/freeldr/freeldr/arch/i386/hwacpi.c
+index 12db6d292f9..840cfe64a98 100644
+--- a/boot/freeldr/freeldr/arch/i386/hwacpi.c
++++ b/boot/freeldr/freeldr/arch/i386/hwacpi.c
+@@ -73,8 +73,18 @@ DetectAcpiBios(PCONFIGURATION_COMPONENT_DATA SystemKey, ULONG *BusNumber)
+         /* Set up the flag in the loader block */
+         AcpiPresent = TRUE;
+ 
+-        /* Calculate the table size */
+-        TableSize = FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, E820Entry) +
++        /* Calculate the table size.
++         *
++         * **The node is written in the 0.4.16 layout, not this tree's.**  Master added an
++         * `RsdpAddress` in front of `RsdtAddress`, which moves `Count` from offset 0x08 to 0x10
++         * (and the E820 array with it).  The 0.4.16 HAL reads the old structure, so with the new
++         * one it takes `RsdtAddress` as `Count`, computes a gigantic `NodeLength`, and
++         * `HalpAllocPhysicalMemory` fails -- measured as bugcheck 0xA5 with
++         * `STATUS_INSUFFICIENT_RESOURCES` in `HalpAcpiFindRsdtPhase0`.  This loader therefore
++         * emits `{RsdtAddress, Count, E820Entry[]}`, which both layouts agree on up to the fields
++         * the 0.4.16 HAL reads. */
++        TableSize = FIELD_OFFSET(ACPI_BIOS_MULTI_NODE, RsdtAddress) +
++                    sizeof(ULONGLONG) +
+                     PcBiosMapCount * sizeof(ACPI_E820_ENTRY);
+ 
+         /* Set 'Configuration Data' value */
+@@ -96,27 +106,35 @@ DetectAcpiBios(PCONFIGURATION_COMPONENT_DATA SystemKey, ULONG *BusNumber)
+         PartialDescriptor->ShareDisposition = CmResourceShareUndetermined;
+         PartialDescriptor->u.DeviceSpecificData.DataSize = TableSize;
+ 
+-        /* Fill the table */
+-        AcpiBiosData = (PACPI_BIOS_MULTI_NODE)(PartialDescriptor + 1);
+-        AcpiBiosData->RsdpAddress.QuadPart = (ULONG_PTR)Rsdp;
+-
+-        if (Rsdp->revision > 0)
+-        {
+-            TRACE("ACPI >1.0, using XSDT address\n");
+-            AcpiBiosData->RsdtAddress.QuadPart = Rsdp->xsdt_physical_address;
+-        }
+-        else
+-        {
+-            TRACE("ACPI 1.0, using RSDT address\n");
+-            AcpiBiosData->RsdtAddress.LowPart = Rsdp->rsdt_physical_address;
+-        }
+-
+-        AcpiBiosData->Count = PcBiosMapCount;
+-        for (Index = 0; Index < PcBiosMapCount; ++Index)
++        /* Fill the table in the 0.4.16 layout (see TableSize above) */
+         {
+-            AcpiBiosData->E820Entry[Index].Base.QuadPart = PcBiosMemoryMap[Index].BaseAddress;
+-            AcpiBiosData->E820Entry[Index].Length.QuadPart = PcBiosMemoryMap[Index].Length;
+-            AcpiBiosData->E820Entry[Index].Type = PcBiosMemoryMap[Index].Type;
++            struct _ACPI_BIOS_MULTI_NODE_COMPAT
++            {
++                PHYSICAL_ADDRESS RsdtAddress;
++                ULONGLONG Count;
++                ACPI_E820_ENTRY E820Entry[1];
++            } *Compat;
++
++            Compat = (struct _ACPI_BIOS_MULTI_NODE_COMPAT *)(PartialDescriptor + 1);
++
++            if (Rsdp->revision > 0)
++            {
++                TRACE("ACPI >1.0, using XSDT address\n");
++                Compat->RsdtAddress.QuadPart = Rsdp->xsdt_physical_address;
++            }
++            else
++            {
++                TRACE("ACPI 1.0, using RSDT address\n");
++                Compat->RsdtAddress.LowPart = Rsdp->rsdt_physical_address;
++            }
++
++            Compat->Count = PcBiosMapCount;
++            for (Index = 0; Index < PcBiosMapCount; ++Index)
++            {
++                Compat->E820Entry[Index].Base.QuadPart = PcBiosMemoryMap[Index].BaseAddress;
++                Compat->E820Entry[Index].Length.QuadPart = PcBiosMemoryMap[Index].Length;
++                Compat->E820Entry[Index].Type = PcBiosMemoryMap[Index].Type;
++            }
+         }
+ 
+         TRACE("RSDT %p, data size %x\n", Rsdp->rsdt_physical_address,

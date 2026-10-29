@@ -6236,3 +6236,46 @@ Two ways forward, both stated with their costs:
 2. **Teach the fork's FreeLoader to emit the 0.4.16 configuration tree** (the ACPI BIOS component with its
    E820 entries): keeps the 0.4.16 kernel, HAL and userland, at the cost of understanding both trees' node
    construction.
+
+## 2026-10-29, Phase D: past ACPI, f2fs.sys registers, boot drivers load -- and the next gap is case
+
+The ACPI mismatch was a **struct change in the configuration node**, not a memory or loader-block problem.
+Master's `ACPI_BIOS_MULTI_NODE` (`sdk/include/reactos/drivers/acpi/acpi.h`) gained an `RsdpAddress` in front of
+`RsdtAddress`, which moves `Count` from offset `0x08` to `0x10` and the E820 array with it.  0.4.16's HAL reads
+the old layout, so its `Count` was the loader's `RsdtAddress` and `HalpAcpiFindRsdtPhase0` computed a bogus
+`NodeLength` -- the `0xA5 / STATUS_INSUFFICIENT_RESOURCES` measured to the argument in the section above.
+
+The fix is a loader-side patch, saved as
+[`contrib/freeldr-f2fs/loader-fix/acpi-node-0.4.16-layout.patch`](../contrib/freeldr-f2fs/loader-fix/acpi-node-0.4.16-layout.patch):
+`hwacpi.c` writes the node in the 0.4.16 layout (`{RsdtAddress, Count, E820Entry[]}`) and sizes it accordingly,
+and the loader is rebuilt for `REACTOS_TARGET_NT=0x502`.
+
+**With that loader the boot goes past ACPI and well into driver initialisation** (serial, 94 lines):
+
+```
+(ntoskrnl/kd64/kdinit.c:103) ARC Paths: multi(0)disk(0)rdisk(0)partition(1) \ multi(0)disk(0)rdisk(1)partition(1) \ReactOS\
+(hal/halx86/acpi/halacpi.c:782) ACPI Timer at: 608h (EXT: 0)
+(hal/halx86/acpi/halacpi.c:928) ACPI v1.0-1.0b detected. Tables: [RSDT] [FACP]
+f2fs.sys: registered as a filesystem; majors=17 handlers=15
+BOOT DRIVERS LOADED
+f2fs: volume could not be repaired; mounting READ-ONLY, writes will be refused
+f2fs.sys: create resolved text='/ReactOS/System32/drivers/cdrom.sys' disposition=1
+(ntoskrnl/mm/ARM3/sysldr.c:3180) ZwOpenFile failed for '\SystemRoot\System32\drivers\cdrom.sys' with status 0xc0000034
+```
+
+So: the F2FS driver loads as a **boot driver**, registers as a filesystem, the loader reports **BOOT DRIVERS
+LOADED**, the volume mounts, and the kernel then loads further drivers *from the F2FS volume* -- the system
+root is genuinely being used.  Two gaps, both named by the log:
+
+1. **The volume mounts READ-ONLY** (`volume could not be repaired`), which a system root cannot stay on: the
+   registry hives, logs and the pagefile all write.
+2. **Lookups are case-sensitive in the driver, and the volume's tree is not in the registry's case.**
+   `ZwOpenFile` for `\ReactOS\System32\drivers\cdrom.sys` returns `STATUS_OBJECT_NAME_NOT_FOUND`
+   (`0xc0000034`) although `cdrom.sys` is on the volume: the request spells `ReactOS` and `System32`, the
+   `sload.f2fs` tree carries `REACTOS` and `system32`, and the loader's reader folds case while the kernel
+   driver does not.  NT file systems match names case-insensitively and preserve the on-disk case; that is the
+   missing behaviour, and it is the same fold the FreeLoader reader already implements (journey 11).
+3. After the failed opens the kernel **page-faults in `IopParseDevice`** (`cr2=0x00650084`, a value that looks
+   like name characters), reached from `IopLoadDriver -> ZwOpenFile`.  A failed create must leave the parse
+   context untouched; the fault is the next thing to measure, and it may be a consequence of the same failed
+   create path (the guest stops in the debugger with `Press q to abort, any other key to continue`).
