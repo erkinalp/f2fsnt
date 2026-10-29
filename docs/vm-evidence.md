@@ -6439,3 +6439,26 @@ write the paging file -- where it now stops with `ASSERT(OldRefCount < 2500)`
 (`ntoskrnl/mm/ARM3/miarm.h:1730`) after a run of block writes.  That assertion is the memory manager's
 page-lock counter, the same class of imbalance Phase C measured when a paging read left the tail of a chunk
 uninitialised; the next measurement is our paging **write** completion while the paging file is being filled.
+
+### `MiLockVirtualMemory`'s page-lock assertion was ours: an IRP's MDL freed without unlocking
+
+The assert that survived the pagefile fix (`ASSERT(OldRefCount < 2500)`, `ntoskrnl/mm/ARM3/miarm.h:1730`)
+disappeared when one leak was closed, and the leak was in the block layer.
+
+`io.rs` builds every block request with `IoBuildAsynchronousFsdRequest` and a completion routine that
+returns **`STATUS_MORE_PROCESSING_REQUIRED`** so the driver can free the IRP itself.  That return also
+stops the I/O manager **before** its own `MmUnlockPages` + `IoFreeMdl` step -- so the IRP's MDL stayed
+locked, one page reference per block request, and the driver freed only the IRP.  Extending `pagefile.sys`
+to `0x13800000` writes the same pool page over and over, so one page's lock count climbed past 2500 and the
+guest asserted.  The waiter now unlocks the pages, frees the MDL, clears `Irp->MdlAddress` and frees the
+IRP (`MmUnlockPages` + `IoFreeMdl`, both new imports; the driver's import list went from 44 to 47).
+
+Measured (`serial67.log`): **no assertion**, the boot continues past the same point, and the serial ends
+inside the paging file's extension -- which is now the visible cost: writing 327 MB of zeros block by block
+through the block device takes minutes under TCG, so the boot does not reach `csrss`/`winlogon` inside a
+200-second run.  The next work is therefore speed, not correctness: extend a file in bulk (allocate the
+range and write zero blocks in large requests) instead of one 4 KiB block per request.
+
+A second leak of the same family was fixed at the same time and is worth naming: `irp::buffer_of` mapped an
+unmapped MDL with `MmMapLockedPages` and never unmapped it.  The read and write handlers now hold an
+`irp::Buffer` guard that releases exactly the mapping it made, on every return path.

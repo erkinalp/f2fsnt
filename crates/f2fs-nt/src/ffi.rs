@@ -154,6 +154,26 @@ unsafe extern "system" {
     /// `MmGetSystemAddressForMdl` shape is done here: the flags first, this call only when they say nothing is
     /// mapped yet.
     pub fn MmMapLockedPages(MemoryDescriptorList: PVOID, AccessMode: ULONG) -> PVOID;
+    /// Releases a mapping made by [`MmMapLockedPages`].
+    ///
+    /// **Mapping without unmapping is a leak the memory manager asserts on.**  Every
+    /// `MmMapLockedPages` takes a reference on each page of the MDL; a paging IRP carries a fresh MDL, so a
+    /// driver that maps and never unmaps adds one reference per request.  Measured: while `smss.exe` was
+    /// creating the paging file (thousands of paging writes) the guest hit
+    /// `ASSERT(OldRefCount < 2500)` in `MiLockVirtualMemory` (`ntoskrnl/mm/ARM3/miarm.h:1730`) -- the
+    /// page-lock counter of a page mapped that many times over.
+    pub fn MmUnmapLockedPages(BaseAddress: PVOID, MemoryDescriptorList: PVOID);
+    /// Unlocks the pages of an MDL.
+    ///
+    /// **The IRP's MDL is the driver's to release once it claims the IRP.**  The block layer's completion
+    /// routine returns `STATUS_MORE_PROCESSING_REQUIRED` so it can free the IRP itself, and that stops the
+    /// I/O manager **before** its own `MmUnlockPages` + `IoFreeMdl` step -- so without these calls every
+    /// block request leaves its buffer's pages locked, one reference each.  Measured: the paging file's
+    /// extension (thousands of block writes through the same pool page) drove a page's lock count past 2500
+    /// and the guest asserted in `MiLockVirtualMemory` (`ntoskrnl/mm/ARM3/miarm.h:1730`).
+    pub fn MmUnlockPages(MemoryDescriptorList: PVOID);
+    /// Frees an MDL allocated by the I/O manager for an `IoBuild*FsdRequest`.
+    pub fn IoFreeMdl(Mdl: PVOID);
     pub fn IoRegisterFileSystem(DeviceObject: PVOID);
     /// Allocates from a pool.
     pub fn ExAllocatePoolWithTag(PoolType: POOL_TYPE, NumberOfBytes: usize, Tag: ULONG) -> PVOID;

@@ -222,9 +222,22 @@ impl IrpBlockDevice {
             }
         }
         // **The completion routine returned `STATUS_MORE_PROCESSING_REQUIRED`**, so the I/O manager left
-        // the IRP to this driver; it is freed here, exactly once, on both paths.
-        // SAFETY: `IoSetCompletionRoutineEx` succeeded and the request has completed or been cancelled.
-        unsafe { ffi::IoFreeIrp(irp) };
+        // the IRP to this driver -- and with it the IRP's MDL, which the I/O manager would otherwise have
+        // unlocked and freed in the step it skipped.  Freeing only the IRP leaked one page reference per
+        // block request; measured as `ASSERT(OldRefCount < 2500)` in `MiLockVirtualMemory` while the
+        // paging file was being extended.  So: unlock the pages, free the MDL, then the IRP.
+        // SAFETY: the request has completed or been cancelled and nothing else touches the IRP.
+        unsafe {
+            // The MDL offset is measured (`IRP_MDL`), and a null MDL is the buffered case.
+            let slot = irp.cast::<u8>().add(crate::measured::IRP_MDL).cast::<*mut c_void>();
+            let mdl = core::ptr::read_unaligned(slot);
+            if !mdl.is_null() {
+                ffi::MmUnlockPages(mdl);
+                ffi::IoFreeMdl(mdl);
+                core::ptr::write_unaligned(slot, core::ptr::null_mut());
+            }
+            ffi::IoFreeIrp(irp);
+        }
 
         // SAFETY: the completion routine wrote these fields before signalling the event, and the wait (or
         // the synchronous completion inside `IoCallDriver`) established that ordering.

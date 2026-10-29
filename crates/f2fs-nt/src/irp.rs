@@ -894,6 +894,92 @@ pub unsafe fn publish_buffered_output(irp: &Irp, length: usize) {
     unsafe { core::ptr::copy_nonoverlapping(system, user, length) };
 }
 
+/// A buffer a request names, plus the mapping this driver made for it, released on drop.
+///
+/// **The unmap is the point.**  A paging IRP arrives with an MDL that is not mapped into system space, and
+/// `buffer_of` calls `MmMapLockedPages` for it; each call takes a reference on the MDL's pages, and nothing
+/// released them -- so a boot that issues thousands of paging writes (the paging file) drove one page's
+/// reference count past 2500 and ReactOS asserted in `MiLockVirtualMemory`
+/// (`ntoskrnl/mm/ARM3/miarm.h:1730`).  The guard releases exactly the mapping it created, on every return
+/// path, including the error ones.
+pub struct Buffer {
+    raw: *mut u8,
+    len: usize,
+    /// The system address `MmMapLockedPages` returned, or null when the MDL was already mapped.
+    mapped_at: *mut c_void,
+    /// The MDL whose mapping this guard owns, or null.
+    mdl: *mut c_void,
+}
+
+impl Buffer {
+    /// The bytes, as a slice that lives as long as the request.
+    ///
+    /// # Safety
+    /// The caller must not create a second `&mut` to the same bytes while this one is live, and the
+    /// request (and so the buffer) must outlive the slice.
+    #[must_use]
+    pub unsafe fn slice(&mut self) -> &mut [u8] {
+        // SAFETY: the request guarantees `len` writable bytes at `raw` for its duration.
+        unsafe { core::slice::from_raw_parts_mut(self.raw, self.len) }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.mdl.is_null() && !self.mapped_at.is_null() {
+            // SAFETY: this is the mapping this guard created, and its MDL is the one it came from.
+            unsafe { crate::ffi::MmUnmapLockedPages(self.mapped_at, self.mdl) };
+        }
+    }
+}
+
+/// Like [`buffer_of`], but remembers whether it had to map the MDL so the mapping can be released.
+///
+/// # Safety
+/// The caller guarantees `length` writable bytes at whichever pointer is chosen.
+pub unsafe fn buffer_for(irp: &Irp, length: usize) -> Option<Buffer> {
+    if length == 0 {
+        return None;
+    }
+    let source = buffer_source(
+        irp.flags() & IRP_BUFFERED_IO != 0,
+        irp.system_buffer(),
+        irp.user_buffer(),
+        irp.mdl_address(),
+    )?;
+    match source {
+        BufferSource::System(raw) | BufferSource::User(raw) => {
+            Some(Buffer { raw: raw.cast::<u8>(), len: length, mapped_at: core::ptr::null_mut(), mdl: core::ptr::null_mut() })
+        }
+        BufferSource::Mdl(mdl) => {
+            let (flags, mapped) = unsafe {
+                let base = mdl.cast::<u8>();
+                (
+                    core::ptr::read_unaligned(base.add(crate::measured::MDL_FLAGS).cast::<u16>()),
+                    core::ptr::read_unaligned(base.add(crate::measured::MDL_MAPPED_VA).cast::<*mut c_void>()),
+                )
+            };
+            if let Some(address) = mdl_already_mapped(flags, mapped) {
+                return Some(Buffer { raw: address.cast::<u8>(), len: length, mapped_at: core::ptr::null_mut(), mdl: core::ptr::null_mut() });
+            }
+            #[cfg(windows)]
+            {
+                let address = unsafe { crate::ffi::MmMapLockedPages(mdl, 0) };
+                if address.is_null() {
+                    return None;
+                }
+                Some(Buffer { raw: address.cast::<u8>(), len: length, mapped_at: address, mdl })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = mdl;
+                None
+            }
+        }
+    }
+}
+
 /// The buffer a request names, as a mutable slice: `SystemBuffer` when `IRP_BUFFERED_IO` is set (the
 /// normal case for this driver's volume device, which is created with `DO_BUFFERED_IO`), otherwise the
 /// caller's buffer or the `MDL`'s system address.

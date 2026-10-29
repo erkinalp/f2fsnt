@@ -30,6 +30,7 @@ EXPORTS
     IoCompleteRequest@8
     IoCreateDevice@28
     IoFreeIrp@4
+    IoFreeMdl@4
     IoGetFileObjectGenericMapping@0
     IoGetRequestorProcess@4
     IoGetTopLevelIrp@0
@@ -43,6 +44,8 @@ EXPORTS
     KeSetEvent@12
     KeWaitForSingleObject@20
     MmMapLockedPages@8
+    MmUnlockPages@4
+    MmUnmapLockedPages@8
     SeAccessCheck@40
     SeCaptureSubjectContext@4
     SeReleaseSubjectContext@4

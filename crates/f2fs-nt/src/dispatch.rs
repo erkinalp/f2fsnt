@@ -971,9 +971,15 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     if !unsafe { lock_allows(&*state, stack, irp, irp_ptr, context.ino, offset, length, false) } {
         return unsafe { fail(irp, ffi::STATUS_FILE_LOCK_CONFLICT) };
     }
-    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+    // **The mapping is released on every return path** (`irp::Buffer`'s drop).  Mapping an MDL without
+    // unmapping leaks one page reference per paging request: measured as `ASSERT(OldRefCount < 2500)` in
+    // `MiLockVirtualMemory` while the paging file was being written (thousands of paging writes).
+    let Some(mut holding) = (unsafe { irp::buffer_for(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    // SAFETY: the guard keeps the mapping (or the system buffer) valid for the whole request, and nothing
+    // else takes a second `&mut` to these bytes.
+    let buffer: &mut [u8] = unsafe { holding.slice() };
     let paging = irp.flags() & crate::measured::IRP_PAGING_IO != 0;
     if !paging {
     }
@@ -1622,9 +1628,15 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     if !unsafe { lock_allows(&*state, stack, irp, irp_ptr, context.ino, offset, length, true) } {
         return unsafe { fail(irp, ffi::STATUS_FILE_LOCK_CONFLICT) };
     }
-    let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
+    // **The mapping is released on every return path** (`irp::Buffer`'s drop).  Mapping an MDL without
+    // unmapping leaks one page reference per paging request: measured as `ASSERT(OldRefCount < 2500)` in
+    // `MiLockVirtualMemory` while the paging file was being written (thousands of paging writes).
+    let Some(mut holding) = (unsafe { irp::buffer_for(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    // SAFETY: the guard keeps the mapping (or the system buffer) valid for the whole request, and nothing
+    // else takes a second `&mut` to these bytes.
+    let buffer: &mut [u8] = unsafe { holding.slice() };
     // A paging write is the memory manager flushing a mapped page: it is already the durable layer of the
     // stack, so it commits like a write-through handle even when the volume defers.
     // The cache manager's own writeback, as opposed to a request that merely wants durability: a
