@@ -122,8 +122,14 @@ Honest limits:
 * **Next frontier: Phase D, the boot.**  The loader side is already green -- `contrib/freeldr-f2fs/` reads
   F2FS and the harness's Phase-2 journeys 09, 10, 11, 12, 13, 14, 15 and 17 all pass (10 passed, 0 pending
   when rebuilt from the PR branch).  With sections in place the reason a system root could not live on F2FS
-  is gone: `smss.exe` is an image section, and image sections now load from the volume.  What is left is to
-  install a ReactOS system root onto an F2FS volume, boot `f2fs.sys` as a boot driver, and reach `smss`.  `CcInitializeCacheMap` is called on
+  is gone: `smss.exe` is an image section, and image sections now load from the volume.  **That chain is now
+  measured**: a ReactOS system root on an F2FS volume boots with `f2fs.sys` as a boot driver, the volume
+  mounts **read-write**, and **`smss.exe` and `services.exe` run from it** (serial58.log, 23,410 lines; 207
+  write requests served).  What is left for a user session is two named blockers: the F2FS image carries only
+  the `REACTOS` tree, so `\Documents and Settings`, `\Program Files` and the pagefile paths are missing
+  (`LoadUserProfileW() failed (Error 3)`), and the boot then asserts `OldRefCount < 2500`
+  (`mm/ARM3/miarm.h:1730`) right after three writes -- a page-lock imbalance of the class Phase C measured.
+  Everything else in this paragraph below is the cache-manager history that made the image sections work.  `CcInitializeCacheMap` is called on
   every handle of a file that has content (a zero-length file is skipped: ReactOS's section code refuses
   a zero-size file with `STATUS_MAPPED_FILE_SIZE_ZERO` and the cache manager has no status return -- it
   raises), with the four `CACHE_MANAGER_CALLBACKS` taking the header's **paging** resource shared and
