@@ -208,7 +208,7 @@ mod tests {
     /// that already carries a status from one that does not.
     #[test]
     fn statuses_are_the_headers_and_a_devices_status_passes_through() {
-        let pairs: [(i32, u32); 12] = [
+        let pairs: [(i32, u32); 13] = [
             (ffi::STATUS_SUCCESS, 0x0000_0000),
             (ffi::STATUS_NAME_TOO_LONG, 0xC000_0106),
             (ffi::STATUS_NOT_A_DIRECTORY, 0xC000_0103),
@@ -221,6 +221,7 @@ mod tests {
             (ffi::STATUS_UNRECOGNIZED_VOLUME, 0xC000_014F),
             (ffi::STATUS_IO_DEVICE_ERROR, 0xC000_0185),
             (ffi::STATUS_MEDIA_WRITE_PROTECTED, 0xC000_00A2),
+            (ffi::STATUS_FILE_LOCK_CONFLICT, 0xC000_0054),
         ];
         for (got, want) in pairs {
             assert_eq!(got as u32, want, "status {want:#010X}");

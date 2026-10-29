@@ -133,11 +133,23 @@ pub struct DeviceState {
     pub writer: Option<f2fs_core::mutate::Writer<'static>>,
     /// Handles open per inode, so `FILE_DELETE_ON_CLOSE` can wait for the last one.
     pub open_counts: OpenCounts,
+    /// One `FILE_LOCK` per inode that has byte-range locks, so a read or a write can be refused.
+    ///
+    /// It lives beside `open_counts` rather than inside `VolumeContext` for the same reason the writer
+    /// does: the volume's facts are plain data with `Clone`/`PartialEq` derives, and a lock table is
+    /// kernel state.  A lock belongs to one mounted filesystem, so one table per volume is the right
+    /// shape.
+    pub locks: crate::locks::LockTable,
 }
 
 impl Default for DeviceState {
     fn default() -> Self {
-        Self { volume: VolumeContext::default(), writer: None, open_counts: OpenCounts::default() }
+        Self {
+            volume: VolumeContext::default(),
+            writer: None,
+            open_counts: OpenCounts::default(),
+            locks: crate::locks::LockTable::new(),
+        }
     }
 }
 

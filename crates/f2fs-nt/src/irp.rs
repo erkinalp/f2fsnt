@@ -166,6 +166,17 @@ impl IoStackLocation {
         self.u32_at(crate::measured::READ_LENGTH)
     }
 
+    /// `Parameters.Read.Key`: the key the caller attached to this transfer.
+    ///
+    /// A key is the third half of a byte-range lock's identity -- `(process, range, key)` -- and the
+    /// lock package refuses a read whose key does not match the holder's, even in the same process
+    /// (`ntoskrnl/fsrtl/filelock.c:775-776`).  `Parameters.Write` has the same layout, so the write
+    /// path reads this too.  Measured with the rest of the arm: 8 on i386, 16 on x86-64.
+    #[must_use]
+    pub fn read_key(&self) -> u32 {
+        self.u32_at(crate::measured::READ_KEY)
+    }
+
     /// `Parameters.Read.ByteOffset`, a `LARGE_INTEGER`: the position in the file, in bytes.
     #[must_use]
     pub fn read_offset(&self) -> u64 {
@@ -746,6 +757,25 @@ pub const fn should_complete(status: i32, flags: u32) -> bool {
     status != crate::status::STATUS_PENDING && flags & IRP_DEFER_IO_COMPLETION == 0
 }
 
+/// Whether **the handler itself** completes this major function's IRP, so the dispatcher must not.
+///
+/// One major is in that set today: `IRP_MJ_LOCK_CONTROL`.  `FsRtlProcessFileLock` completes the IRP
+/// on every path it answers -- immediately for a grant, a conflict, an unlock or an unknown minor
+/// function, and later, after `IoMarkIrpPending` and a queue insert, for a blocking lock that
+/// conflicts (`ntoskrnl/fsrtl/filelock.c:324-660`, `1156-1260`).  Completing it a second time in the
+/// dispatcher is a double completion, which is a bugcheck rather than a leak.
+///
+/// The handler's own refusal paths (no file context, a failed `FILE_LOCK` allocation) complete the
+/// IRP explicitly, so the invariant is "a lock IRP is always completed or pended by the time this
+/// major's handler returns", not "sometimes nobody does it".
+///
+/// Pure and separate because the dispatcher has exactly one completion site and this is the one
+/// documented exception to it.
+#[must_use]
+pub const fn completes_itself(major: u8) -> bool {
+    major == crate::majors::IRP_MJ_LOCK_CONTROL
+}
+
 /// `IRP_DEFER_IO_COMPLETION`: **the caller will complete this IRP itself**, so the driver must not.
 ///
 /// `0x00000800`, and it is in **both** headers: mingw's Windows DDK at `ddk/wdm.h:5627`, and ReactOS's own
@@ -1216,7 +1246,6 @@ mod tests {
             "a flag without an address is not a mapping"
         );
     }
-}
 
 /// **No pointer is eight bytes wide except on x86-64.**
 ///
@@ -1234,6 +1263,7 @@ fn no_pointer_field_is_hard_coded_to_eight_bytes() {
         !body.contains("+ 8]"),
         "a pointer-sized slice is hard-coded to eight bytes; use size_of::<usize>()"
     );
+}
 
     /// When this driver completes a request, and when the caller said it would.
     ///
@@ -1259,7 +1289,38 @@ fn no_pointer_field_is_hard_coded_to_eight_bytes() {
         assert_eq!(IRP_DEFER_IO_COMPLETION, 0x800, "measured from ReactOS's iotypes.h:1869");
     }
 
-}
+    /// **The lock major is the one major whose IRP the handler completes itself.**
+    ///
+    /// `FsRtlProcessFileLock` completes or pends every lock IRP it is given, so the dispatcher's
+    /// single completion site must skip it.  The negative half is what keeps the exception one
+    /// major: an entry added here by accident would leave an answered read uncompleted.
+    #[test]
+    fn only_lock_control_completes_its_own_irp() {
+        assert!(completes_itself(crate::majors::IRP_MJ_LOCK_CONTROL));
+        for code in crate::majors::INSTALLED_MAJORS {
+            if code == crate::majors::IRP_MJ_LOCK_CONTROL {
+                continue;
+            }
+            assert!(
+                !completes_itself(code),
+                "major {code:#04x} must be completed by the dispatcher, not left to its handler"
+            );
+        }
+        // And the value is the header's: IRP_MJ_LOCK_CONTROL is 0x11.
+        assert_eq!(crate::majors::IRP_MJ_LOCK_CONTROL, 0x11);
+    }
+
+    /// `Parameters.Read.Key` is read from the arm's measured offset, not from a neighbour.
+    #[test]
+    fn the_read_key_is_read_from_its_measured_offset() {
+        let mut stack = IoStackLocation { bytes: [0u8; IO_STACK_LOCATION_SIZE] };
+        let at = crate::measured::READ_KEY;
+        stack.bytes[at..at + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(stack.read_key(), 0x1234_5678);
+        // The length and the key are different words; the measured offsets keep them apart.
+        assert_ne!(crate::measured::READ_KEY, crate::measured::READ_LENGTH);
+        assert_eq!(stack.read_length(), 0, "and reading one does not disturb the other");
+    }
 
     /// **An embedded structure is addressed, not dereferenced.**
     ///
@@ -1283,3 +1344,5 @@ fn no_pointer_field_is_hard_coded_to_eight_bytes() {
         let pattern = stack.query_directory_pattern() as usize;
         assert_eq!(pattern - base, crate::measured::QD_NAME);
     }
+
+}

@@ -170,7 +170,7 @@ boot_phase() {
     local serial=$RUN/serial-$phase.log
     rm -f "$RUN/mon-$phase.sock" "$serial"
     log "booting for phase $phase (vnc :23, monitor $RUN/mon-$phase.sock)"
-    qemu-system-i386 -enable-kvm -M pc -m 1024 -smp 1 \
+    qemu-system-i386 "${ACCEL[@]}" -M pc -m 1024 -smp 1 \
         -drive file="$RUN/sys.img",format=raw,if=ide,index=0,media=disk \
         -drive file="$RUN/media/d.img",format=raw,if=ide,index=1,media=disk \
         -drive file="$RUN/media/e.img",format=raw,if=ide,index=2,media=disk \
@@ -381,7 +381,21 @@ fact reactos_sha256 "$(sha256sum "$BASE_SYS" | cut -d' ' -f1)"
 fact reactos_size "$(stat -c %s "$BASE_SYS")"
 
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-    log "warning: /dev/kvm is not readable and writable by this user; -enable-kvm may fail"
+    # Same fallback the e2e harness already uses: TCG is slow but it boots, and a round that refuses to start
+    # because a sandbox hides /dev/kvm measures nothing at all.  `TORTURE_ACCEL=kvm|tcg` pins it.
+    if [[ "${TORTURE_ACCEL:-auto}" == "kvm" ]]; then
+        die "TORTURE_ACCEL=kvm but /dev/kvm is not readable and writable by this user"
+    fi
+    log "warning: /dev/kvm is not readable and writable by this user; falling back to TCG (slow, but it measures)"
+    ACCEL=(-accel tcg)
+    fact accel tcg
+else
+    ACCEL=(-accel kvm)
+    fact accel kvm
+fi
+if [[ "${TORTURE_ACCEL:-auto}" == "tcg" ]]; then
+    ACCEL=(-accel tcg)
+    fact accel tcg
 fi
 
 # ------------------------------------------------------------------ 1: driver from HEAD
@@ -540,6 +554,24 @@ for phase in in out; do
     fi
 done
 
+# **The guest's own verdict is part of the run's verdict.**  A phase that copies every file but fails
+# the ordinary-program exercise writes `result=fail` in its completion line; before this check the run
+# reported such a round as done and the failure lived only in a serial log.  A measurement whose own
+# subject says it failed is a failed measurement.
+guest_verdict=pass
+for phase in in out; do
+    line=$(awk -F'\t' -v k="guest_done_$phase" '$1==k{sub(/^[^\t]*\t/, ""); print; exit}' "$FACTS")
+    case $line in
+        # The probe writes `result=ok`; `pass` is accepted too so an older probe binary still counts.
+        *result=ok*|*result=pass*) ;;
+        *)
+            guest_verdict=fail
+            record "guest_verdict_$phase" "${line:-missing}"
+            ;;
+    esac
+done
+fact guest_verdict "$guest_verdict"
+
 # ------------------------------------------------------------------ 9: the report
 
 log "writing the report"
@@ -618,6 +650,11 @@ add("| driver loaded | %s | %s |" % (get("driver_loaded_in"), get("driver_loaded
 add("| clean shutdown | %s | %s |" % (get("clean_shutdown_in"), get("clean_shutdown_out")))
 add("| assertions in serial | %s | %s |" % (get("assertions_in"), get("assertions_out")))
 add("")
+add("**The guest's own verdict (ordinary-program exercise): %s.**  A `fail` here means the copy itself"
+    % get("guest_verdict"))
+add("   succeeded and the probe found a filesystem behaviour that is not right; the per-stage rows are")
+add("   in `guest-startup-in.log` and `guest-startup-out.log`.")
+add("")
 add("## Verdicts")
 add("")
 add("| volume | verify.py --image, twice | f2fsnt check, twice | fsck.f2fs -f |")
@@ -695,3 +732,7 @@ log "done: $RUN (README.md, hashes.txt)"
 say
 say "verdicts:"
 grep -E '^(verify_|check_|fsck_state_|fsck_not_ok_|fsck_asserts_|fsck_wrong_ext_|completed_|driver_loaded_|clean_shutdown_|assertions_|guest_files_)' "$FACTS" | sed 's/^/  /'
+[[ $guest_verdict == pass ]] || {
+    say "run: the guest's own verdict is FAIL; the round is not a pass"
+    exit 1
+}

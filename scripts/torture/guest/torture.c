@@ -1141,6 +1141,117 @@ static LONGLONG rw_size(const wchar_t *path)
     return size.QuadPart;
 }
 
+/* **Byte-range locks are per process, so a second handle in the same process is not refused by NT.**
+ * The lock package records `IoGetRequestorProcess(Irp)` and allows the owner's own I/O with the owner's
+ * key (`ntoskrnl/fsrtl/filelock.c:700-743`, `775-777`, `816-819`), which is what makes a lock a promise
+ * between processes rather than between handles.  So the conflict half of the lock exercise has to run
+ * in *another process*: the probe re-launches itself in this mode, and the exit code is the verdict.
+ *
+ *   torture lockprobe read  <path> <at> <len>   exit 0 = read succeeded, 33 = ERROR_LOCK_VIOLATION
+ *   torture lockprobe write <path> <at> <len>   exit 0 = write succeeded, 33 = refused
+ *   torture lockprobe lock  <path> <at> <len>   exit 0 = exclusive lock granted, 33 = refused
+ *
+ * Any other code is a setup failure, and the parent reports it rather than reading it as a verdict. */
+static int lock_probe_main(const char *mode, const wchar_t *path, LONGLONG at, DWORD len)
+{
+    HANDLE h;
+    OVERLAPPED ov;
+    LARGE_INTEGER pos;
+    unsigned char buf[16];
+    DWORD got = 0;
+    DWORD err = 0;
+
+    if (len == 0 || len > sizeof buf) {
+        return 1;
+    }
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)(at & 0xffffffffu);
+    ov.OffsetHigh = (DWORD)((unsigned long long)at >> 32);
+    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 2;
+    }
+    pos.QuadPart = at;
+    if (_stricmp(mode, "lock") == 0) {
+        if (LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, len, 0, &ov)) {
+            UnlockFileEx(h, 0, len, 0, &ov);
+            CloseHandle(h);
+            return 0;
+        }
+        err = GetLastError();
+    } else if (_stricmp(mode, "read") == 0) {
+        SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+        if (ReadFile(h, buf, len, &got, NULL)) {
+            CloseHandle(h);
+            return 0;
+        }
+        err = GetLastError();
+    } else if (_stricmp(mode, "write") == 0) {
+        memset(buf, 0x55, sizeof buf);
+        SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+        if (WriteFile(h, buf, len, &got, NULL)) {
+            CloseHandle(h);
+            return 0;
+        }
+        err = GetLastError();
+    } else {
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    return (int)err;
+}
+
+/* Runs one probe child and returns its exit code, or (DWORD)-1 when it could not be started. */
+static DWORD run_lock_child(const wchar_t *exe, const char *mode, const wchar_t *path, LONGLONG at, DWORD len)
+{
+    wchar_t cmd[PATH_CAP * 2];
+    wchar_t wmode[16];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    DWORD code = (DWORD)-1;
+
+    _snwprintf(wmode, 16, L"%hs", mode);
+    _snwprintf(cmd, PATH_CAP * 2, L"\"%ls\" lockprobe %ls \"%ls\" %lld %lu", exe, wmode, path,
+               (long long)at, (unsigned long)len);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        return (DWORD)-1;
+    }
+    WaitForSingleObject(pi.hProcess, 60000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
+}
+
+/* One cross-process row: 0 = the child succeeded, ERROR_LOCK_VIOLATION = it was refused, anything else
+ * is a setup failure and is reported as such rather than folded into a pass. */
+static void lock_row(const wchar_t *exe, const char *mode, const wchar_t *path, LONGLONG at, DWORD len,
+                     int want_allowed, const char *stage, const char *rel)
+{
+    DWORD code = run_lock_child(exe, mode, path, at, len);
+    int allowed = (code == 0);
+    int refused = (code == (DWORD)ERROR_LOCK_VIOLATION);
+    int ok = (want_allowed ? allowed : refused);
+    char detail[160];
+
+    if (code == (DWORD)-1) {
+        rw_note(0, stage, rel, "the probe child could not be started", 0);
+        return;
+    }
+    if (!ok) {
+        _snprintf(detail, sizeof detail, "child %s win32=%lu (wanted %s)", mode, (unsigned long)code,
+                  want_allowed ? "allowed" : "ERROR_LOCK_VIOLATION");
+    } else {
+        _snprintf(detail, sizeof detail, "in another process: %s %s", mode,
+                  want_allowed ? "allowed" : "refused with ERROR_LOCK_VIOLATION");
+    }
+    rw_note(ok, stage, rel, detail, ok ? 0 : code);
+}
+
 /* Compares the file against want[0..want_len) and, in the same call, against the size a query reports. */
 static void rw_check(const wchar_t *path, const char *rel, const char *stage,
                      const unsigned char *want, DWORD want_len)
@@ -1547,35 +1658,101 @@ static void rw_exercise(const wchar_t *dst)
         }
     }
 
-    /* 14. **Byte-range locks**, which databases and word processors take before they rewrite a file. */
+    /* 14. **Byte-range locks**, which databases and word processors take before they rewrite a file.
+     *
+     * The check this replaces asked only whether `LockFileEx` returned success, which a driver that
+     * answers success and stores nothing passes -- and that is what the guest measured for a round
+     * (`win32=1` with no lock behind it).
+     *
+     * **The conflict half runs in another process, on purpose.**  NT locks are per process, not per
+     * handle: the package records `IoGetRequestorProcess` and lets the owner's own I/O through
+     * (`ntoskrnl/fsrtl/filelock.c:700-743`), so a second handle in this process reading its own range
+     * is correct behaviour, not a leak.  A check that spawned no process could not tell a driver that
+     * enforces locks from one that stores nothing.  Each child's exit code is the verdict: 0 = allowed,
+     * `ERROR_LOCK_VIOLATION` = refused, anything else = setup failure. */
     {
         wchar_t lock[PATH_CAP];
+        wchar_t exe[PATH_CAP];
+        HANDLE a = INVALID_HANDLE_VALUE;
+        unsigned char *w13 = (unsigned char *)malloc(16);
+        unsigned char *r13 = (unsigned char *)malloc(16);
+        OVERLAPPED ov0, ov8;
+
         join_path(lock, PATH_CAP, dst, "rw/lock.bin", 2);
-        h = rw_open_write(lock, CREATE_ALWAYS);
-        if (h == INVALID_HANDLE_VALUE) {
-            rw_note(0, "lock-setup", "rw/lock.bin", "cannot create", (DWORD)GetLastError());
-        } else {
-            unsigned char *w13 = (unsigned char *)malloc(16);
-            if (w13 != NULL) {
-                OVERLAPPED ov;
-                DWORD locked = 0, unlocked = 0;
-                rw_fill(w13, 16, 0xAA);
-                rw_write_at(h, 0, w13, 16);
-                memset(&ov, 0, sizeof ov);
-                locked = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 8, 0, &ov);
-                if (!locked) {
-                    rw_note(0, "lock", "rw/lock.bin", "LockFileEx failed", (DWORD)GetLastError());
-                } else {
-                    rw_note(1, "lock", "rw/lock.bin", "exclusive range locked", 0);
-                    unlocked = UnlockFileEx(h, 0, 8, 0, &ov);
-                    rw_note(unlocked ? 1 : 0, "unlock", "rw/lock.bin",
-                            unlocked ? "range unlocked" : "UnlockFileEx failed",
-                            unlocked ? 0 : (DWORD)GetLastError());
-                }
-                free(w13);
-            }
-            CloseHandle(h);
+        memset(&ov0, 0, sizeof ov0);
+        memset(&ov8, 0, sizeof ov8);
+        ov8.Offset = 8;
+        if (GetModuleFileNameW(NULL, exe, PATH_CAP) == 0) {
+            exe[0] = 0;
         }
+        if (w13 == NULL || r13 == NULL) {
+            rw_note(0, "lock-setup", "rw/lock.bin", "no memory", 0);
+        } else {
+            DWORD got = 0;
+            int ok;
+            rw_fill(w13, 16, 0xAA);
+            /* Share access is requested on purpose: the ordinary helper opens with share mode 0, and
+             * two handles on one file is the whole point of a conflict test. */
+            a = CreateFileW(lock, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (a == INVALID_HANDLE_VALUE) {
+                rw_note(0, "lock-setup", "rw/lock.bin", "cannot create", (DWORD)GetLastError());
+            } else {
+                rw_write_at(a, 0, w13, 16);
+                /* 14a. The exclusive lock itself. */
+                ok = LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 8, 0, &ov0);
+                rw_note(ok, "lock", "rw/lock.bin", ok ? "exclusive range locked" : "LockFileEx failed",
+                        ok ? 0 : (DWORD)GetLastError());
+                if (ok) {
+                    /* 14b. The owner still reads its own locked range (same process, same key). */
+                    SetFilePointer(a, 0, NULL, FILE_BEGIN);
+                    got = 0;
+                    ok = ReadFile(a, r13, 8, &got, NULL) && got == 8 && memcmp(r13, w13, 8) == 0;
+                    rw_note(ok, "lock-owner-read", "rw/lock.bin",
+                            ok ? "the holder reads its own locked range"
+                               : "the holder was refused its own locked range",
+                            ok ? 0 : (DWORD)GetLastError());
+                    /* 14c. A read from **another process** is refused. */
+                    lock_row(exe, "read", lock, 0, 8, 0, "lock-conflict-read", "rw/lock.bin");
+                    /* 14d. So is a write from another process. */
+                    lock_row(exe, "write", lock, 0, 8, 0, "lock-conflict-write", "rw/lock.bin");
+                    /* 14e. **Outside the range it is allowed**, so the refusal above was the range and
+                     * not a broken handle. */
+                    lock_row(exe, "read", lock, 8, 8, 1, "lock-outside-range", "rw/lock.bin");
+                    /* 14f. Unlock, and another process reads the range immediately. */
+                    ok = UnlockFileEx(a, 0, 8, 0, &ov0);
+                    rw_note(ok, "unlock", "rw/lock.bin", ok ? "range unlocked" : "UnlockFileEx failed",
+                            ok ? 0 : (DWORD)GetLastError());
+                    lock_row(exe, "read", lock, 0, 8, 1, "lock-after-unlock", "rw/lock.bin");
+                    /* 14g. Shared and exclusive compose across processes: an exclusive request over a
+                     * shared lock is refused. */
+                    ok = LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 8, 0, &ov8);
+                    if (!ok) {
+                        rw_note(0, "lock-shared", "rw/lock.bin", "a shared range was refused",
+                                (DWORD)GetLastError());
+                    } else {
+                        lock_row(exe, "lock", lock, 8, 8, 0, "lock-shared-conflict", "rw/lock.bin");
+                        UnlockFileEx(a, 0, 8, 0, &ov8);
+                    }
+                    /* 14h. **Closing the holder releases its ranges**, or a crashed process keeps a
+                     * range locked until the machine reboots. */
+                    ok = LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 8, 0, &ov0);
+                    if (!ok) {
+                        rw_note(0, "lock-close-setup", "rw/lock.bin", "cannot take the lock before closing",
+                                (DWORD)GetLastError());
+                    } else {
+                        CloseHandle(a);
+                        a = INVALID_HANDLE_VALUE;
+                        lock_row(exe, "lock", lock, 0, 8, 1, "lock-close-releases", "rw/lock.bin");
+                    }
+                }
+                if (a != INVALID_HANDLE_VALUE) {
+                    CloseHandle(a);
+                }
+            }
+        }
+        free(w13);
+        free(r13);
     }
 
     /* 15a. **DOS attributes**, which installers set and then read back.  The driver accepted HIDDEN and SYSTEM
@@ -2008,6 +2185,14 @@ int main(int argc, char **argv)
         }
         rc = run_probe();
         return rc;
+    }
+    if (strcmp(phase, "lockprobe") == 0) {
+        /* The child half of the byte-range lock exercise: `torture lockprobe <mode> <path> <at> <len>`.
+         * It reports only through its exit code, so it never writes the parent's log or the completion
+         * token. */
+        wchar_t wpath[PATH_CAP];
+        _snwprintf(wpath, PATH_CAP, L"%hs", dst);
+        return lock_probe_main(src, wpath, (LONGLONG)rbuf, wbuf);
     }
     if (strcmp(phase, "in") == 0 || strcmp(phase, "out") == 0) {
         if (rbuf == 0) {

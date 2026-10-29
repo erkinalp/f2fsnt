@@ -364,6 +364,11 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         unsafe { (*file).set_fs_context(context.cast()) };
         // One more handle on this inode, so `FILE_DELETE_ON_CLOSE` can tell the last close from the first.
         state.open_counts.opened(outcome.ino);
+        // And one more **file object**, which is a different count: `open_counts` is decremented at
+        // cleanup (that is when a handle is gone), while the inode's `FILE_LOCK` may only be freed at
+        // `IRP_MJ_CLOSE` (that is when the object is deleted, and the I/O manager keeps an object alive
+        // while a request on it is in flight).
+        state.locks.object_opened(outcome.ino);
         {
             use core::fmt::Write;
             let mut line = crate::allocator::PanicBuffer::new();
@@ -437,6 +442,99 @@ unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
     status
 }
 
+/// Completes an IRP **inside** a handler whose major is in [`crate::irp::completes_itself`].
+///
+/// Every other handler leaves completion to the dispatcher's one site.  The lock handler cannot: the
+/// dispatcher skips its major entirely (the lock package completes the IRP on every path it answers),
+/// so a refusal that happens *before* the package is reached -- no file context, no `FILE_LOCK` --
+/// has to complete the request here or it is leaked.
+///
+/// # Safety
+/// The IRP must be live and not yet completed.  Nothing may touch it after this call returns.
+unsafe fn complete_here(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
+    irp::finish(irp, status, 0);
+    // SAFETY: see above; the IRP is this handler's for the duration of the request.
+    unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
+    status
+}
+
+/// Whether the byte-range locks on `ino` allow a transfer over `[offset, offset + length)`.
+///
+/// **TRUE means allowed**, which is the polarity of `FsRtlFastCheckLockForRead`/`ForWrite`: the
+/// reference FSDs pass the result straight back as "not conflicting" (`btrfs/fastio.c:188,191`) and
+/// negate it where the polarity matters (`btrfs/fsctl.c:3371`).  `FASTFAT` reaches the same package
+/// through the IRP-shaped wrappers (`read.c:1100`, `write.c:1808`) and returns
+/// `STATUS_FILE_LOCK_CONFLICT` when they say FALSE.
+///
+/// # What is passed, and why each argument is the one it is
+///
+/// * **The process is `IoGetRequestorProcess(Irp)`.**  That is what the lock package recorded when the
+///   lock arrived (`filelock.c:1185`: `FsRtlPrivateLock(..., IoGetRequestorProcess(Irp), ...)`) and
+///   what it compares against here (`filelock.c:776`, `:817`).  The reference's *fast* paths pass
+///   `PsGetCurrentProcess()` (`btrfs/fastio.c:191`) -- the same process in an ordinary dispatch -- but
+///   the recording site is the authority on which identity a lock belongs to, so the check uses the
+///   same call rather than an equivalent one.
+/// * **The file object is the handle's**, because a lock also belongs to one file object: a second
+///   handle to the same inode in the same process is refused.
+/// * **The key is `Parameters.Read.Key`** (`Parameters.Write` is the same arm), because a matching
+///   process with a different key is still refused (`filelock.c:775`).
+///
+/// # Paging I/O is not checked
+///
+/// A paging request is the memory manager's own transfer, not a caller's I/O, and the reference scopes
+/// the check to `!PagingIo` (read.c:1100; write.c:1795 guards its check with the same flag).  It also
+/// has no requesting thread, so `IoGetRequestorProcess` would be null there.
+///
+/// # Safety
+/// `state` must be this volume's state, `stack` a live stack location for a read or a write, `irp` the
+/// live request it belongs to, and `irp_ptr` that same request.
+unsafe fn lock_allows(
+    state: &crate::context::DeviceState,
+    stack: &IoStackLocation,
+    irp: &Irp,
+    irp_ptr: Pvoid,
+    ino: u32,
+    offset: u64,
+    length: usize,
+    is_write: bool,
+) -> bool {
+    if irp.flags() & crate::measured::IRP_PAGING_IO != 0 {
+        return true;
+    }
+    // The table is added to by the lock handler and removed from by cleanup on other threads; the gate
+    // is what serialises those.  It is released before the caller enters `perform`, which takes the
+    // same gate and is not reentrant.
+    let _held = crate::gate::enter();
+    let Some(handle) = state.locks.handle(ino) else {
+        // Nothing was ever locked on this inode, which cannot refuse anything, so a read or a write on
+        // it pays no kernel call at all.
+        return true;
+    };
+    // Clamped rather than wrapped for the same reason `advance_position` clamps: a range beyond
+    // `i64::MAX` is not representable, and the transfer itself would have been refused already.
+    let start = ffi::LargeInteger { QuadPart: i64::try_from(offset).unwrap_or(i64::MAX) };
+    let count = ffi::LargeInteger { QuadPart: i64::try_from(length).unwrap_or(i64::MAX) };
+    let file_object = stack.file_object().cast::<c_void>();
+    // SAFETY: `irp_ptr` is the request being handled, which the caller guarantees.
+    let process = unsafe { ffi::IoGetRequestorProcess(irp_ptr) };
+    let key = stack.read_key();
+    // SAFETY: the handle is a live `FILE_LOCK` from this volume's table, and the two `LARGE_INTEGER`s
+    // are locals that outlive the call.  The package only reads the lock's ranges.
+    let allowed = unsafe {
+        if is_write {
+            ffi::FsRtlFastCheckLockForWrite(handle as Pvoid, &start, &count, key, file_object, process)
+        } else {
+            ffi::FsRtlFastCheckLockForRead(handle as Pvoid, &start, &count, key, file_object, process)
+        }
+    };
+    if allowed == 0 {
+        // One line, on the refusal only: a serial log that says *why* an I/O was refused is what turns
+        // "the application says access denied" into "this range is locked".
+        crate::perform::trace_num(if is_write { "lock: refused-write" } else { "lock: refused-read" }, ino);
+    }
+    allowed != 0
+}
+
 /// The driver object the loader passed to `DriverEntry`, which `IoCreateDevice` needs and a mount
 /// handler does not otherwise have.  A driver has exactly one, for its lifetime.
 static DRIVER_OBJECT: core::sync::atomic::AtomicPtr<c_void> =
@@ -487,6 +585,11 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // Nothing asked for, nothing transferred, and no buffer to find.
         irp::finish(irp, ffi::STATUS_SUCCESS, 0);
         return ffi::STATUS_SUCCESS;
+    }
+    // **A byte-range lock another process holds refuses the read**, before any bytes move.  The
+    // reference returns `STATUS_FILE_LOCK_CONFLICT` from exactly here (`fastfat/read.c:1100-1106`).
+    if !unsafe { lock_allows(&*state, stack, irp, irp_ptr, context.ino, offset, length, false) } {
+        return unsafe { fail(irp, ffi::STATUS_FILE_LOCK_CONFLICT) };
     }
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
@@ -544,6 +647,37 @@ unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     };
     if let Some(state) = unsafe { device_state_of(device) } {
         let last = ino == 0 || state.open_counts.closed(ino);
+        // **Byte-range locks go before anything else this close does.**  Nothing is *freed* here:
+        // `IRP_MJ_CLOSE` is where the inode's `FILE_LOCK` goes, because a file object whose blocking lock
+        // request is queued is still alive at cleanup (the I/O manager holds a reference for the
+        // in-flight request), and freeing its lock here would be a use-after-free.  The close handler
+        // frees it when the last file object is deleted.
+        //
+        // The release itself is narrower than `fastfat`'s, and that is measured rather than chosen --
+        // see the comment on the call below.
+        {
+            let _held = crate::gate::enter();
+            let file_object = stack.file_object().cast::<c_void>();
+            // SAFETY: `irp_ptr` is the live cleanup request, and the process is the one whose locks
+            // this file object may hold (`IoGetRequestorProcess` is the identity the package recorded).
+            let process = unsafe { ffi::IoGetRequestorProcess(irp_ptr) };
+
+            // **Only the last live file object releases here, and that is a measured workaround, not a
+            // simplification.**  `FsRtlFastUnlockAll` on ReactOS 0.4.16 drops every exclusive range in
+            // the table regardless of which file object or process took it
+            // (`ntoskrnl/fsrtl/filelock.c:1058-1076` in the 0.4.16 tree; master has since added the
+            // filter).  Calling it on every cleanup -- what `fastfat` does, on a kernel where the filter
+            // exists -- removed the parent's lock on the guest, so the next process's write was allowed
+            // and the holder's own `UnlockFileEx` answered `ERROR_NOT_LOCKED`.  With one file object
+            // left, "all ranges" and "this object's ranges" are the same set.
+            state.locks.release_on_last_object(ino, |handle| {
+                // SAFETY: the handle is a live `FILE_LOCK` this driver allocated.  A file object that
+                // held no ranges answers `STATUS_RANGE_NOT_LOCKED`, which is not an error here.
+                let _ = unsafe {
+                    ffi::FsRtlFastUnlockAll(handle as Pvoid, file_object, process, core::ptr::null_mut())
+                };
+            });
+        }
         // **A pending delete happens here, on the last close.**  `FileDispositionInformation` deletes
         // immediately (an open handle holds the inode, not the dentry), but `FILE_DELETE_ON_CLOSE` is a
         // *create* option and no disposition request ever follows it, so this is the only place it can
@@ -932,6 +1066,12 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         irp::finish(irp, ffi::STATUS_SUCCESS, 0);
         return ffi::STATUS_SUCCESS;
     }
+    // **A byte-range lock refuses the write too.**  The reference checks the same package on the write
+    // path and answers `STATUS_FILE_LOCK_CONFLICT` (`fastfat/write.c:1808-1814`); the paging exclusion
+    // is inside `lock_allows` because the reference scopes it with `!PagingIo` as well.
+    if !unsafe { lock_allows(&*state, stack, irp, irp_ptr, context.ino, offset, length, true) } {
+        return unsafe { fail(irp, ffi::STATUS_FILE_LOCK_CONFLICT) };
+    }
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
@@ -968,6 +1108,93 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     }
 }
 
+/// Serves `IRP_MJ_LOCK_CONTROL`: NT byte-range locks, through the `FsRtl` lock package.
+///
+/// # Why the package and not a table of our own
+///
+/// `FsRtlProcessFileLock` is the kernel's implementation of the four minor functions
+/// (`IRP_MN_LOCK`, `IRP_MN_UNLOCK_SINGLE`, `IRP_MN_UNLOCK_ALL`, `IRP_MN_UNLOCK_ALL_BY_KEY`), and it
+/// carries the parts this project would otherwise have to get right by hand: overlapping-range
+/// arithmetic, shared-versus-exclusive ranges, per-process and per-file-object identity, and the
+/// blocking (non-`FAIL_IMMEDIATELY`) case, where a conflicting request is marked pending and queued
+/// until the holder unlocks.  The reference FSDs take the same route (`fastfat/lockctrl.c:736`).
+///
+/// # What this driver supplies: one `FILE_LOCK` per inode
+///
+/// A lock belongs to the inode, not the handle: two handles on one file must see one lock state, and
+/// closing one handle must take away only that file object's ranges.  `fastfat` embeds a `FILE_LOCK`
+/// in the FCB; this driver keeps a table keyed by inode (`context::DeviceState::locks`) and allocates
+/// the package object on the **first** lock request for an inode.  A read or a write on an inode with
+/// no table entry skips the check entirely, which is why the allocation is lazy rather than done at
+/// create.
+///
+/// # The IRP belongs to the package
+///
+/// `FsRtlProcessFileLock` completes the request itself: immediately on a grant, a conflict, an unlock
+/// or an unknown minor function, and later -- after `IoMarkIrpPending` and a queue insert -- for a
+/// blocking lock that conflicts (`ntoskrnl/fsrtl/filelock.c:324-660`, `:1156-1260`).  The dispatcher
+/// therefore skips its own completion for this major (`irp::completes_itself`), and the refusal paths
+/// *above* the package complete the IRP here instead.  Nothing touches `irp` after the call: the
+/// package may have completed and freed it.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP` for a lock request.
+unsafe extern "system" fn lock_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+    // SAFETY: the caller is the I/O manager.
+    let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
+        return ffi::STATUS_INVALID_PARAMETER;
+    };
+    let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
+        // A lock on a handle that never went through create has no inode to belong to.
+        return unsafe { complete_here(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let Some(state) = (unsafe { device_state_of(device) }) else {
+        return unsafe { complete_here(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    let handle = {
+        // The table is per volume, so the gate that serialises the volume serialises it too.  It is
+        // released before the package runs: a blocked lock can complete on a later request while this
+        // gate is held elsewhere, and holding a non-reentrant gate across the package would deadlock.
+        let _held = crate::gate::enter();
+        match state.locks.handle(context.ino) {
+            Some(handle) => Some(handle),
+            None => {
+                // SAFETY: both callbacks are optional; this driver wants the defaults (complete with
+                // `IoCompleteRequest`, no custom unlock).
+                let allocated = unsafe {
+                    ffi::FsRtlAllocateFileLock(core::ptr::null_mut(), core::ptr::null_mut())
+                };
+                if allocated.is_null() {
+                    None
+                } else {
+                    let handle = allocated as usize;
+                    // The table returns a replaced handle rather than dropping it.  The lookup above
+                    // said there was none, so this cannot fire; freeing it if it ever does is what
+                    // keeps a disagreement between the two from becoming a leak.
+                    if let Some(stale) = state.locks.record(context.ino, handle) {
+                        // SAFETY: `stale` was recorded by this driver as a `FILE_LOCK`, and the table
+                        // no longer names it.
+                        unsafe {
+                            ffi::FsRtlUninitializeFileLock(stale as Pvoid);
+                            ffi::FsRtlFreeFileLock(stale as Pvoid);
+                        }
+                    }
+                    Some(handle)
+                }
+            }
+        }
+    };
+    let Some(handle) = handle else {
+        crate::perform::trace_num("lock: allocate-failed", 1);
+        return unsafe { complete_here(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) };
+    };
+    crate::perform::trace_num("lock: ino", context.ino);
+    // SAFETY: `handle` is a live `FILE_LOCK` this driver allocated for `context.ino`; `irp_ptr` is the
+    // lock request; the context argument is optional and the default completion is what is wanted.
+    // The package owns the IRP from here -- do not complete it again, and do not touch it.
+    unsafe { ffi::FsRtlProcessFileLock(handle as Pvoid, irp_ptr, core::ptr::null_mut()) }
+}
+
 /// Serves `IRP_MJ_CLOSE`: the handle is finished, so its context is freed.
 ///
 /// `IRP_MJ_CREATE` allocates a `FileContext` per open handle and gives it to the I/O manager through
@@ -978,15 +1205,22 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
 /// The pointer is **cleared** as well as freed, so a second close, or any later request that still
 /// holds the file object, cannot see a freed address.
 ///
+/// This is also where the inode's byte-range lock object is freed, and only when this was the last
+/// file object naming that inode -- see [`crate::locks`] for why that is close and not cleanup.
+///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for the handle being closed.
-unsafe extern "system" fn close(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
+unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the caller is the I/O manager.
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
     let raw = unsafe { file_context_of(stack) };
     if !raw.is_null() {
+        // The inode is read **before** the context is freed, because the lock table is keyed by it.
+        // SAFETY: `raw` is the `FileContext` this driver boxed in `create` and the I/O manager still
+        // owns it for the duration of this request.
+        let ino = unsafe { (*raw.cast::<FileContext>()).ino };
         let file = stack.file_object();
         if !file.is_null() {
             // Clear before freeing: nothing may observe the address after this point.
@@ -996,6 +1230,24 @@ unsafe extern "system" fn close(_device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // SAFETY: `create` boxed this value and stored it in `FsContext`, this is the final request
         // for the file object, and the pointer has just been cleared from it.
         drop(unsafe { alloc::boxed::Box::from_raw(raw.cast::<FileContext>()) });
+        // **The inode's `FILE_LOCK` is freed here, when the last file object is deleted.**  Not at
+        // cleanup: a file object whose blocking lock request is queued is still alive there, and its
+        // request still names this lock.  The object count is decremented at close for exactly that
+        // reason (see `LockTable`).
+        if let Some(state) = unsafe { device_state_of(device) } {
+            let _held = crate::gate::enter();
+            if state.locks.object_closed(ino) {
+                state.locks.free(ino, |handle| {
+                    // SAFETY: the table has just forgotten this handle and no file object on the inode
+                    // is left, so no request can still name it.  Uninitialise before free, as the
+                    // package documents (`FsRtlUninitializeFileLock`, then `FsRtlFreeFileLock`).
+                    unsafe {
+                        ffi::FsRtlUninitializeFileLock(handle as Pvoid);
+                        ffi::FsRtlFreeFileLock(handle as Pvoid);
+                    }
+                });
+            }
+        }
     }
     irp::finish(irp, ffi::STATUS_SUCCESS, 0);
     ffi::STATUS_SUCCESS
@@ -1566,7 +1818,7 @@ const MAXIMUM_NAME_BYTES: usize = 4096;
 
 /// The handlers that exist, by major.  `DriverEntry` installs [`through_big_stack`] for every major
 /// and this table is what it consults.
-static IMPLEMENTED: [(u8, IrpHandler); 15] = [
+static IMPLEMENTED: [(u8, IrpHandler); 16] = [
     (majors::IRP_MJ_CREATE, create),
     (majors::IRP_MJ_CLOSE, close),
     (majors::IRP_MJ_READ, read),
@@ -1582,6 +1834,7 @@ static IMPLEMENTED: [(u8, IrpHandler); 15] = [
     (majors::IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control),
     (majors::IRP_MJ_QUERY_SECURITY, query_security),
     (majors::IRP_MJ_SET_SECURITY, set_security),
+    (majors::IRP_MJ_LOCK_CONTROL, lock_control),
 ];
 
 /// Prints one line to the kernel debugger, for placing a stall.
@@ -1659,7 +1912,14 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
     //
     // So: complete, unless the caller said it would.  `should_complete` is that decision, in one tested
     // place, and `verify_volume` no longer completes privately (that would be the second completion).
-    if crate::irp::should_complete(status, irp.flags()) {
+    //
+    // **One major is the exception, and it is `IRP_MJ_LOCK_CONTROL`.**  `FsRtlProcessFileLock` completes
+    // (or pends) every lock IRP itself, on every path it answers -- a second `IoCompleteRequest` here
+    // would be a double completion, which is a bugcheck rather than a leak.  `irp::completes_itself`
+    // holds the decision, and the lock handler completes its own refusal paths, so the IRP is never
+    // left uncompleted either.  The `irp` is not read on that path: after `FsRtlProcessFileLock` has
+    // completed it, the object may already have been freed.
+    if !crate::irp::completes_itself(major) && crate::irp::should_complete(status, irp.flags()) {
         // SAFETY: the handler has finished with the IRP, `IO_NO_INCREMENT` is the boost a filesystem
         // passes when no thread is waiting, and nothing may touch the IRP after this.
         unsafe { ffi::IoCompleteRequest((irp as *mut Irp).cast(), ffi::IO_NO_INCREMENT) };
@@ -1859,6 +2119,7 @@ unsafe extern "system" fn mount_body(
                 },
                 writer: None,
                 open_counts: Default::default(),
+                locks: Default::default(),
             },
         );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.

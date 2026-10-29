@@ -14,7 +14,7 @@ pub const IRP_MJ_MAXIMUM_FUNCTION: u8 = 0x1b;
 /// The majors `dispatch.rs` installs handlers for.  This is the code's side of the
 /// correspondence that `nothing_claims_to_be_implemented_that_is_not` checks against the table's
 /// documented states, so neither can drift ahead of the other.
-pub const INSTALLED_MAJORS: [u8; 15] = [
+pub const INSTALLED_MAJORS: [u8; 16] = [
     IRP_MJ_DEVICE_CONTROL,
     IRP_MJ_CREATE,
     IRP_MJ_CLOSE,
@@ -30,7 +30,16 @@ pub const INSTALLED_MAJORS: [u8; 15] = [
     IRP_MJ_QUERY_SECURITY,
     IRP_MJ_SET_SECURITY,
     IRP_MJ_SHUTDOWN,
+    IRP_MJ_LOCK_CONTROL,
 ];
+
+/// `IRP_MJ_LOCK_CONTROL`: NT byte-range locks, through the `FsRtl` lock package.
+///
+/// Its `Parameters.LockControl` arm is `{ Length: *mut LARGE_INTEGER, Key, ByteOffset }` in the
+/// filter-driver header, but only the first three fields exist in this toolchain's DDK view (measured
+/// by `tools/nt-offsets`) -- and the handler needs none of them, because the lock package reads the
+/// whole arm, including the flags in the stack location's `Flags` word, itself.
+pub const IRP_MJ_LOCK_CONTROL: u8 = 0x11;
 
 /// `IRP_MJ_QUERY_SECURITY`: read a handle's security descriptor.
 pub const IRP_MJ_QUERY_SECURITY: u8 = 0x14;
@@ -129,8 +138,8 @@ pub const MAJORS: &[Major] = &[
         why: "answers FSCTL_IS_VOLUME_DIRTY from the last checkpoint and accepts FSCTL_MARK_VOLUME_DIRTY; refuses a recognised code it does not perform with STATUS_NOT_SUPPORTED (FSCTL_MOVE_FILE is declined because a move on a log-structured volume is a rewrite) and an unknown one with STATUS_INVALID_DEVICE_REQUEST" },
     Major { code: 0x10, name: "IRP_MJ_SHUTDOWN", state: Dispatch::Implemented,
         why: "writes a checkpoint with CP_UMOUNT_FLAG set, so the next boot does not pay for a repair with nothing to repair; the volume device is registered through IoRegisterShutdownNotification, without which the handler would exist and never run" },
-    Major { code: 0x11, name: "IRP_MJ_LOCK_CONTROL", state: Dispatch::Scaffold,
-        why: "FsRtlProcessFileLock; NT byte-range locks" },
+    Major { code: 0x11, name: "IRP_MJ_LOCK_CONTROL", state: Dispatch::Implemented,
+        why: "hands the request to FsRtlProcessFileLock, which owns the IRP; the inode's FILE_LOCK is allocated on the first lock and freed after its last handle, read and write consult FsRtlFastCheckLockForRead/ForWrite, and cleanup drops the closing file object's ranges" },
     Major { code: 0x12, name: "IRP_MJ_CLEANUP", state: Dispatch::Implemented,
         why: "completes without doing anything, and the why matters: a delete is immediate, so nothing is pending, and share access is not tracked, so nothing is released" },
     Major { code: 0x14, name: "IRP_MJ_QUERY_SECURITY", state: Dispatch::Implemented,
@@ -425,8 +434,8 @@ mod tests {
         }
         assert_eq!(
             MAJORS.iter().filter(|m| m.state == Dispatch::Implemented).count(),
-            13,
-            "everything that reaches the volume -- create, close, read, write, set-information, cleanup, flush, the two query majors, directory control and the two security majors -- plus shutdown, which states the volume cleanly unmounted"
+            14,
+            "everything that reaches the volume -- create, close, read, write, set-information, cleanup, flush, the two query majors, directory control, the two security majors and lock control -- plus shutdown, which states the volume cleanly unmounted"
         );
         // The policy that *is* implemented lives in f2fs-core and is tested
         // there against real images: volume probing, attributes and volume flags.
@@ -454,8 +463,8 @@ mod tests {
         );
         assert_eq!(
             count(Dispatch::Implemented),
-            13,
-            "and read, write, set-information, cleanup, flush, close and the two security majors"
+            14,
+            "and read, write, set-information, cleanup, flush, close, lock control and the two security majors"
         );
         assert_eq!(count(Dispatch::Delegated), 0, "no major is delegated to the I/O manager");
         // The states partition the table, so a new entry cannot be added without landing in one.
@@ -759,6 +768,68 @@ mod tests {
         assert!(
             source.contains("query_security_failure_information(status, checked)"),
             "a refused query must report the required buffer size in the byte count"
+        );
+    }
+
+    /// **The byte-range lock path is wired to the kernel's package, in both directions.**
+    ///
+    /// The handlers are `#[cfg(windows)]`, so no host test can execute one.  What a test *can* do is
+    /// fail when the wiring disappears or changes shape -- a lock handler that never reaches
+    /// `FsRtlProcessFileLock`, a read or a write that never asks the package, or a cleanup that frees
+    /// the inode's lock without dropping its ranges first.  Each of those has a plausible-looking
+    /// version that does nothing at all, and "does nothing" is exactly what the guest measured before
+    /// this round: `LockFileEx` answered win32=1 with no lock behind it.
+    ///
+    /// The *semantics* -- grant, conflict, owner exemption, shared ranges, the blocking queue -- are the
+    /// package's, and the measurement is the guest's `LockFileEx`/`UnlockFileEx` stage with a second
+    /// handle and an owner write.
+    #[test]
+    fn the_lock_control_major_is_wired_to_the_kernel_lock_package() {
+        let source = include_str!("dispatch.rs");
+
+        // The handler hands the request to the package, with the package owning the IRP.
+        assert!(
+            source.contains("ffi::FsRtlProcessFileLock("),
+            "IRP_MJ_LOCK_CONTROL must reach FsRtlProcessFileLock, or LockFileEx has no lock behind it"
+        );
+        // The package object is per inode and lazy.
+        assert!(source.contains("ffi::FsRtlAllocateFileLock("), "the inode's FILE_LOCK must be allocated");
+        assert!(
+            source.contains("state.locks.handle(context.ino)"),
+            "a second lock request must find the inode's existing FILE_LOCK, not allocate another"
+        );
+        // Enforcement, on both paths and with the matching direction.
+        for call in ["ffi::FsRtlFastCheckLockForRead(", "ffi::FsRtlFastCheckLockForWrite("] {
+            assert!(source.contains(call), "read and write must consult the lock package: {call} missing");
+        }
+        assert!(
+            source.contains("context.ino, offset, length, false)"),
+            "the read path must check for read access"
+        );
+        assert!(
+            source.contains("context.ino, offset, length, true)"),
+            "the write path must check for write access"
+        );
+        // Release and free, at the two moments that differ: cleanup drops the closing object's ranges,
+        // close frees the inode's lock once the last file object is deleted.
+        assert!(
+            source.contains("state.locks.release_on_last_object("),
+            "cleanup must release through the table, only when it is the last file object"
+        );
+        assert!(
+            source.contains("ffi::FsRtlFastUnlockAll("),
+            "cleanup must drop the closing object's ranges"
+        );
+        assert!(
+            source.contains("state.locks.object_closed("),
+            "close must count file objects, because the lock outlives a handle whose request is queued"
+        );
+        assert!(source.contains("state.locks.free("), "the last close must free the inode's FILE_LOCK");
+        assert!(source.contains("ffi::FsRtlFreeFileLock("), "the free must reach the package");
+        // And the dispatcher must not complete a lock IRP the package already completed.
+        assert!(
+            source.contains("!crate::irp::completes_itself(major)"),
+            "the one completion site must skip the major whose handler completes its own IRP"
         );
     }
 

@@ -246,6 +246,89 @@ unsafe extern "system" {
     ///
     /// Exported with no arguments (`IoGetFileObjectGenericMapping@0` on i386).
     pub fn IoGetFileObjectGenericMapping() -> PVOID;
+
+    /// Allocates **and initialises** a `FILE_LOCK`, returning null when the pool is exhausted.
+    ///
+    /// A `FILE_LOCK` is the object the lock package keeps one per inode in the reference FSDs
+    /// (`fastfat` embeds it in the FCB and calls `FsRtlInitializeFileLock` on it,
+    /// `strucsup.c:1555`; this driver has no inode object that outlives a request, so it allocates
+    /// one and keeps it in the inode's table entry instead).  Both callbacks are optional and this
+    /// driver passes null for each: the default completion is `IoCompleteRequest`, and the default
+    /// unlock is none.
+    ///
+    /// Exported by ReactOS (`ntoskrnl.spec:191`, `@ stdcall FsRtlAllocateFileLock(ptr ptr)`), so
+    /// the i386 import is `FsRtlAllocateFileLock@8`.
+    pub fn FsRtlAllocateFileLock(CompleteLockIrpRoutine: PVOID, UnlockRoutine: PVOID) -> PVOID;
+
+    /// Performs one `IRP_MJ_LOCK_CONTROL` request: lock, unlock-single, unlock-all, unlock-by-key.
+    ///
+    /// **It completes the IRP itself** -- immediately for a grant, a conflict, an unlock or an
+    /// invalid minor function, and later (with the IRP marked pending and queued) for a blocking lock
+    /// that conflicts.  `FsRtlPrivateLock` calls `FsRtlCompleteLockIrpReal` on every non-pending
+    /// path and `IoMarkIrpPending`/`IoCsqInsertIrpEx` on the pending one
+    /// (`ntoskrnl/fsrtl/filelock.c:324-660`).  So the dispatcher must not complete this IRP a second
+    /// time; `irp::completes_itself` is that decision, and it is tested.
+    ///
+    /// The return is the request's `NTSTATUS` (`filelock.c:1156`), not a boolean: `STATUS_SUCCESS`,
+    /// `STATUS_FILE_LOCK_CONFLICT`, `STATUS_RANGE_NOT_LOCKED` or `STATUS_PENDING`.
+    pub fn FsRtlProcessFileLock(FileLock: PVOID, Irp: PVOID, Context: PVOID) -> NTSTATUS;
+
+    /// Whether a read over `[FileOffset, FileOffset + Length)` is allowed.
+    ///
+    /// **TRUE means the I/O is allowed**, which is the polarity every reference FSD uses:
+    /// `btrfs/fastio.c:188,191` passes the result straight back as "not conflicting" and
+    /// `btrfs/fsctl.c:3371` negates it.  A lock whose `Process` differs and which overlaps the range
+    /// refuses the read.
+    ///
+    /// `Process` must be the same value the lock was recorded with.  The package records
+    /// `IoGetRequestorProcess(Irp)` when the lock arrives (`filelock.c:1185`) and compares it here
+    /// (`filelock.c:776`), so passing a different notion of "the process" would refuse the owner's
+    /// own reads -- which is why the caller passes `IoGetRequestorProcess` rather than guessing.
+    pub fn FsRtlFastCheckLockForRead(
+        FileLock: PVOID,
+        FileOffset: *const LargeInteger,
+        Length: *const LargeInteger,
+        Key: ULONG,
+        FileObject: PVOID,
+        Process: PVOID,
+    ) -> BOOLEAN;
+
+    /// Whether a write over the same range is allowed.  TRUE means allowed, as for the read side.
+    pub fn FsRtlFastCheckLockForWrite(
+        FileLock: PVOID,
+        FileOffset: *const LargeInteger,
+        Length: *const LargeInteger,
+        Key: ULONG,
+        FileObject: PVOID,
+        Process: PVOID,
+    ) -> BOOLEAN;
+
+    /// Drops **one file object's** locks -- this process's ranges on this handle, not the inode's
+    /// whole state.
+    ///
+    /// That is the call `cleanup` makes when a handle closes: locks belong to
+    /// `(process, file object, range)`, so closing one of two handles on a file must take away exactly
+    /// that handle's locks.  The reference does the same on every cleanup (`fastfat/cleanup.c:719`).
+    /// Returns `STATUS_RANGE_NOT_LOCKED` when this object held none, which is not an error here.
+    pub fn FsRtlFastUnlockAll(
+        FileLock: PVOID,
+        FileObject: PVOID,
+        Process: PVOID,
+        Context: PVOID,
+    ) -> NTSTATUS;
+
+    /// Releases the lock package's per-inode state, without freeing the `FILE_LOCK` itself.
+    pub fn FsRtlUninitializeFileLock(FileLock: PVOID);
+
+    /// Frees a `FILE_LOCK` allocated by [`FsRtlAllocateFileLock`].
+    pub fn FsRtlFreeFileLock(FileLock: PVOID);
+
+    /// The process that issued an IRP: the thread's process, or the environment the request was
+    /// issued under (`IoGetRequestorProcess`, exported at `ntoskrnl.spec:430`).
+    ///
+    /// This is the process identity the lock package records and compares, so it is the one an
+    /// enforcement check must pass.
+    pub fn IoGetRequestorProcess(Irp: PVOID) -> PVOID;
 }
 
 // The values are re-exported so the kernel-facing code keeps reading `ffi::STATUS_*`; they

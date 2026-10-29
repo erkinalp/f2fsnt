@@ -131,67 +131,78 @@ staleness fixed this round, and the next experiment is host-side: run a sequence
 node count can leak -- `free_inode` must decrement it) and compare the counter with a walk of the tree's node
 blocks.
 
-## Phase B -- byte-range locks
+## Phase B -- byte-range locks: **closed, 2026-10-29**
 
-**Gathered for the implementation, read from the reference rather than assumed:**
+The volume can be written to and read back; what it could not do is what a database or an installer does before
+it rewrites a file: **lock a byte range, and have the next process's I/O refused**.  That is this phase, and it is
+measured end to end on the guest.
 
-* the kernel exports all seven calls (`ntoskrnl.spec`): `FsRtlAllocateFileLock` (202), `FsRtlFastCheckLockForRead`
-  (231), `FsRtlFastCheckLockForWrite` (232), `FsRtlFreeFileLock` (237), `FsRtlInitializeFileLock` (252),
-  `FsRtlProcessFileLock` (306), `FsRtlUninitializeFileLock` (327);
-* **`FsRtlFastCheckLockForRead`/`ForWrite` return TRUE when the I/O is allowed** -- read from
-  `ntoskrnl/fsrtl/filelock.c:895-960`: the no-conflict path returns TRUE, and a found lock returns TRUE when its
-  key and process match the caller's.  A driver that inverted that would refuse every unlocked read;
-* the requesting process comes from `IoGetCurrentProcess()`, and it must be passed to the check as well as the file
-  object, because the lock is per (process, file object, range, shared/exclusive) and not per handle;
-* the table is per **inode**, which is what fastfat's FCB does: two handles on one file must see one lock state, and
-  closing a handle must release only that file object's locks (`FsRtlUninitializeFileLock` on the last close);
-* `IRP_MJ_LOCK_CONTROL` (0x11) is already recorded in `majors.rs` as a scaffold with exactly this intent, so the
-  honesty table moves with the code rather than ahead of it;
-* the guest's `LockFileEx`/`UnlockFileEx` check (`scripts/torture/guest/torture.c`, stage `lock`) is the measurement,
-  and today it is the only failure in the ordinary-program suite (32 of 33).
+**What the driver does now.**  `IRP_MJ_LOCK_CONTROL` reaches `FsRtlProcessFileLock`, which owns the IRP -- it
+completes it on every path it answers and marks it pending and queues it for a blocking lock that conflicts
+(`ntoskrnl/fsrtl/filelock.c:324-660`, `:1156-1260`).  So the dispatcher's single completion site skips this one major
+(`irp::completes_itself`, tested), and the handler's own refusals complete the IRP themselves.  The `FILE_LOCK` is
+**per inode** -- fastfat keeps it in the FCB, this driver has no inode object that outlives a request, so
+`context::DeviceState::locks` holds one per inode, allocated on the first lock request, and read and write consult it
+through `FsRtlFastCheckLockForRead`/`ForWrite` (`STATUS_FILE_LOCK_CONFLICT` when FALSE, the reference's polarity).
+`cleanup` releases the closing object's ranges and `close` frees the object on the last file object.
 
-**The `Parameters.LockControl` layout, read from the reference (`sdk/include/ddk/fltkernel.h:327-334`):**
-
-```c
-struct {
-    PLARGE_INTEGER Length;      /* a POINTER, not a value */
-    ULONG POINTER_ALIGNMENT Key;
-    LARGE_INTEGER ByteOffset;
-    PEPROCESS ProcessId;        /* the caller's process is IN the parameters */
-    BOOLEAN FailImmediately;
-    BOOLEAN ExclusiveLock;
-} LockControl;
-```
-
-Two corrections to the plan this replaces:
-
-* `Length` is a **pointer** to a `LARGE_INTEGER`, so the handler dereferences it rather than reading eight bytes
-  in place -- reading it as a value would take the pointer's low half as the length, which is the kind of defect
-  that locks the wrong range and looks like the application's bug;
-* the **process is in the parameters** (`ProcessId`), so `IoGetCurrentProcess()` is not needed for the check and
-  the `FsRtlFastCheckLockFor*` call takes that field.  (For a *filter* driver the field is the originating process;
-  for an FSD it is the requester, which is what the per-process exclusion needs.)
-
-**Measured, and the DDK disagrees with the filter header.**  `tools/nt-offsets` now emits the fields and reports:
+**What the guest measured** (`run-20261029T042757Z`, 26 files / 244,566 bytes, `--many 3 --max-size 65537`,
+write-through; both phases `result=ok`, all ten fsck checks `[Ok]`, every host verification pass twice): eight rows,
+all ok.  In the phase-`in` transcript:
 
 ```
-lockcontrol_length      8 (x86-64)   4 (i386)      <- a POINTER to a LARGE_INTEGER, so the handler dereferences
-lockcontrol_key        16           8
-lockcontrol_byteoffset 24          12
+RW ok stage=lock                rw/lock.bin exclusive range locked
+RW ok stage=lock-owner-read     rw/lock.bin the holder reads its own locked range
+RW ok stage=lock-conflict-read  rw/lock.bin in another process: read refused with ERROR_LOCK_VIOLATION
+RW ok stage=lock-conflict-write rw/lock.bin in another process: write refused with ERROR_LOCK_VIOLATION
+RW ok stage=lock-outside-range  rw/lock.bin in another process: read allowed
+RW ok stage=lock-after-unlock   rw/lock.bin in another process: read allowed
+RW ok stage=lock-shared-conflict rw/lock.bin in another process: lock refused with ERROR_LOCK_VIOLATION
+RW ok stage=lock-close-releases  rw/lock.bin in another process: lock allowed
+RW-SUMMARY ok=41 failed=0
 ```
 
-Two fields the plan named do not exist in this toolchain's DDK at all: **`ProcessId` and `FailImmediately`** are
-rejected as members (`offsetof` fails to compile), while `fltkernel.h:327-334` declares them.  So the filter-driver
-header and the FSD view differ, and the plan's correction from last round was half wrong: the process is **not**
-available in these parameters on this compiler, so it must come from the IRP or the current thread, and the
-flags likewise must be read from where the FSD's own view puts them.  That is exactly the kind of assumption this
-project does not allow: it was caught because the measuring tool would not compile, which is a better outcome than
-a driver that locks a range read from the wrong offset.
+**Three corrections, each measured rather than reasoned:**
 
+* **A byte-range lock is per process, not per handle.**  The check is `key == lock.Key && process == lock.ProcessId`
+  (`filelock.c:775`, `:816`), so a second handle **in the same process** reads and writes a locked range without
+  error, and that is correct NT behaviour.  The first version of the probe asserted the opposite -- it opened a second
+  handle in the same process and demanded a refusal -- so it reported a failure against a correct driver.  The
+  conflict half now runs in **probe children** (`torture lockprobe read|write|lock <path> <at> <len>`, exit 0 =
+  allowed, 33 = `ERROR_LOCK_VIOLATION`), because a check that never leaves the process cannot tell enforcement from
+  a driver that stores nothing.
+* **The process identity must be the one the lock was recorded with.**  `FsRtlProcessFileLock` records
+  `IoGetRequestorProcess(Irp)` (`filelock.c:1185`); the checks pass that same call.  `PsGetCurrentProcess()`, which
+  this file previously prescribed from the reference fast paths, is the same process in an ordinary dispatch but a
+  different one under an attached APC environment, and an owner refused its own I/O is the failure that ordering
+  prevents.
+* **ReactOS 0.4.16's `FsRtlFastUnlockAll` has no process filter.**  Its exclusive-range loop walks the whole range
+  table and unlocks every entry (`0.4.16 ntoskrnl/fsrtl/filelock.c:1058-1076`); master has since added
+  `ProcessId != Process`.  Measured: a child that had never locked opened the file, had its read correctly refused,
+  closed -- and its cleanup removed the parent's exclusive lock, so the next child's write was allowed and the
+  holder's own `UnlockFileEx` answered `ERROR_NOT_LOCKED` (win32 158).  The driver now releases at cleanup **only
+  when that is the last live file object**, where "every range in the table" and "this object's ranges" are the same
+  set.  On a kernel with the filter the call would be narrower, so this is conservative in the one direction that
+  cannot destroy another process's lock.
+
+The same guest round also exposed a harness defect worth recording: the runner collected the probe's
+`TORTURE-DONE ... result=ok|fail` line but never acted on it, so a round whose ordinary-program exercise failed was
+reported as done.  It now records the guest verdict in the report **and exits non-zero** on a `fail`; a measurement
+whose own subject says it failed is not a pass.
+
+**The honest limit.**  On ReactOS 0.4.16, a lock taken by a handle that closes while another handle on the same
+inode is still open stays held until the last file object closes -- the workaround's cost, stated rather than
+hidden.  The window is the lifetime of the other handle, not the mount.
 
 | item | why it blocks a boot | how it is measured |
 | --- | --- | --- |
-| `IRP_MJ_LOCK_CONTROL` via the FsRtl `FILE_LOCK` package, one table **per inode** (fastfat's FCB), enforced in read/write with the file object and the requesting process | services and installers that lock before rewriting a file fail without it | probe `LockFileEx`/`UnlockFileEx`, and a second handle's write conflicting |
+| ~~`IRP_MJ_LOCK_CONTROL` via the FsRtl `FILE_LOCK` package, one table **per inode**, enforced in read/write with the requesting process~~ **closed 2026-10-29** | services and installers that lock before rewriting a file fail without it | the guest's eight-row `LockFileEx`/`UnlockFileEx`/cross-process check, `RW-SUMMARY ok=41 failed=0`; `ERROR_LOCK_VIOLATION` on reads, writes and a conflicting lock; the lock released by `UnlockFileEx` and by close |
+
+The `Parameters.LockControl` layout, kept because the earlier text in this file drew the wrong conclusion from it:
+the filter header (`sdk/include/ddk/fltkernel.h:327-334`) declares `Length` (a **pointer**), `Key`, `ByteOffset`,
+`ProcessId`, `FailImmediately` and `ExclusiveLock`; this toolchain's DDK view has only the first three, measured by
+`tools/nt-offsets` at 8/16/24 (x86-64) and 4/8/12 (i386) -- no `ProcessId`, no `FailImmediately`.  The handler needs
+none of them: the lock package reads the whole arm, including the flags in the stack location's `Flags` word, itself.
 
 ## Phase C -- sections: the hinge
 

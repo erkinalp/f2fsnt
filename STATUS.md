@@ -10,7 +10,7 @@ not, and how each claim is checked.
 | --- | --- |
 | Core read path: superblock, checkpoint, NAT, SIT, SSA, node, inode, dentry, data | 173 core tests (a count that moves; `scripts/gate.sh` prints the live one), oracles against `dump.f2fs`/`fsck.f2fs` on real images |
 | Core write path: create, mkdir, write, truncate, unlink, rmdir, rename, xattr, commit | same suite; every written image re-checked with `fsck.f2fs` |
-| NT kernel driver loads and registers | VM: `f2fs.sys: registered as a filesystem; majors=17 handlers=13` (the current build prints `handlers=15`: the two security handlers were installed after that transcript was taken) |
+| NT kernel driver loads and registers | VM: `f2fs.sys: registered as a filesystem; majors=17 handlers=13` (the current build prints `handlers=16`: the two security handlers and lock control were installed after that transcript was taken) |
 | Mounts a real image | VM: mount returns `STATUS_SUCCESS` after reading superblock, checkpoint and SIT |
 | Opens the root (inode 3) | VM: `create completing ino=3 action=1` |
 | Enumerates a directory | VM: five correct records -- `.`, `..`, `big.txt` (6400), `hello.txt` (17), `sub` -- with the right attributes, name lengths in bytes and a chain that ends at zero.  The `dir`/kernel32 *protocol* over those records needed three more fixes and awaits its confirming boot (below). |
@@ -18,6 +18,7 @@ not, and how each claim is checked.
 | **Writes a file through NT** | VM: `CreateFile(CREATE_ALWAYS)` + 6400 bytes + `FlushFileBuffers`, then the host reads the partition back **byte-exact** (`sha256` match); `f2fsnt check` reports no problems afterwards, across two write sessions |
 | Hard links a file | **host- and oracle-tested only**: `FileLinkInformation` adds a second dentry for the same inode and raises `i_links`, the shape the Linux driver writes.  `a_hard_link_reproduces_the_shape_sload_writes` takes a `sload.f2fs`-made volume, removes one name, re-links it through our writer and requires `fsck.f2fs` to accept the result.  No guest has created one |
 | Renames a name | **host-tested only**: `FileRenameInformation` moves a dentry, refuses a collision the caller did not ask to replace, and replaces in one writer session when it did.  No guest has run `ren` or `move`, so the served path has no boot behind it |
+| **Enforces byte-range locks** | VM: the guest's own `LockFileEx`/`UnlockFileEx` stage is **eight rows, all ok** (`RW-SUMMARY ok=41 failed=0`, run `2026-10-29T042757Z`): the holder reads its own range; **another process** is refused `ERROR_LOCK_VIOLATION` for both a read and a write over the locked range; the same read outside the range is allowed; after `UnlockFileEx` it is allowed; an exclusive request over a shared lock is refused; and closing the holder releases the range.  `IRP_MJ_LOCK_CONTROL` reaches `FsRtlProcessFileLock`, the `FILE_LOCK` is per inode, and read/write consult `FsRtlFastCheckLockForRead`/`ForWrite` |
 | Deletes by name | VM: `DeleteFile` -- class 35 answered, an `IRP_MJ_SET_INFORMATION` produced, the name gone from the extracted partition, volume clean |
 | ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
 | Security requests are checked by the kernel | `IRP_MJ_QUERY/SET_SECURITY` call `SeAccessCheck` with the mask the request names; the driver image imports it on both targets (17 imports) |
@@ -71,6 +72,30 @@ it is a claim.
   matching nothing, and the cursor not counting the filtered list.  The tell that the flags are the
   caller's: `dir` now takes **three** queries for seven records (one, then six in a single call, then the
   end) where every query for three rounds had returned exactly one.
+* **Byte-range locks work, and the guest is what proved it** (`run-20261029T042757Z`, all eight rows ok,
+  `RW-SUMMARY ok=41 failed=0`).  `IRP_MJ_LOCK_CONTROL` hands the request to `FsRtlProcessFileLock`, which owns
+  the IRP -- so the dispatcher's single completion site skips that major (`irp::completes_itself`), and the
+  handler completes its own refusal paths.  A `FILE_LOCK` per inode is allocated on the first lock, read and
+  write consult `FsRtlFastCheckLockForRead`/`ForWrite` (`STATUS_FILE_LOCK_CONFLICT` when FALSE), cleanup
+  releases, and close frees it on the last file object.  Three things the round corrected:
+  * **a lock is per process, not per handle.**  A second handle *in the same process* is allowed to read and
+    write a locked range (`filelock.c:775`, `:816`), which is NT's contract; the probe's first version asserted
+    the opposite and failed against a correct driver.  It now runs the conflict half in **child processes**
+    (`torture lockprobe read|write|lock ...`, exit 0 = allowed, 33 = `ERROR_LOCK_VIOLATION`), which is the only
+    way to tell enforcement from a driver that stores nothing;
+  * **the process passed to the check must be the one the lock was recorded with.**  `FsRtlProcessFileLock`
+    records `IoGetRequestorProcess(Irp)` (`filelock.c:1185`), so the checks pass that same call rather than
+    `PsGetCurrentProcess`, which is a different identity under an attached APC environment;
+  * **ReactOS 0.4.16's `FsRtlFastUnlockAll` has no process filter** (`0.4.16 fsrtl/filelock.c:1058-1076`; master
+    added it later).  Measured: a child that never locked opened the file, had its read correctly refused,
+    closed -- and its cleanup removed the parent's exclusive lock, after which another process's write was
+    allowed and the holder's own `UnlockFileEx` answered `ERROR_NOT_LOCKED`.  The driver releases at cleanup
+    **only when that is the last live file object**, where the package's "all ranges" and this object's ranges
+    are the same set.  Cost, stated: on 0.4.16 a lock taken by a handle that closes while another handle on the
+    inode stays open is released no earlier than the last close.
+  The same round fixed a harness defect: the runner recorded the guest's `TORTURE-DONE ... result=ok|fail` line
+  but never acted on it, so a round whose ordinary-program exercise failed was reported as done.  It now exits
+  non-zero on `result=fail` -- a measurement whose own subject says it failed is not a pass.
 
 
 ### Fixed, with the image as the evidence

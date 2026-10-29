@@ -5,12 +5,20 @@ EXPORTS
     DbgPrint
     ExAllocatePoolWithTag@12
     ExFreePoolWithTag@8
+    FsRtlAllocateFileLock@8
+    FsRtlFastCheckLockForRead@24
+    FsRtlFastCheckLockForWrite@24
+    FsRtlFastUnlockAll@16
+    FsRtlFreeFileLock@4
+    FsRtlProcessFileLock@12
+    FsRtlUninitializeFileLock@4
     IoBuildSynchronousFsdRequest@28
     IoCallDriver@8
     IoCompleteRequest@8
     IoCreateDevice@28
     IoFreeIrp@4
     IoGetFileObjectGenericMapping@0
+    IoGetRequestorProcess@4
     IoRegisterFileSystem@4
     IoRegisterShutdownNotification@4
     KeInitializeEvent@12

@@ -5790,3 +5790,56 @@ megabytes through the guest and back.
 checkpoint says 361 and the reference computes 343.  Our own audit walks 341 inodes and 2726 blocks with no
 problem, so the tree is sound and one counter is 18 high -- the same family as the NAT staleness, isolated to a
 single field, and the next thing to measure.
+
+## 2026-10-29, Phase B: byte-range locks enforced across processes
+
+Round `run-20261029T042757Z` (`--many 3 --max-size 65537`, write-through): **26 of 26 files in, 26 of 26 out,
+244,566 bytes**, both phases `result=ok`, both host verifications pass twice on D-after-phase2 and E-after-phase2,
+two `f2fsnt check` passes each, and `fsck.f2fs` state 105 with all ten checks `[Ok]` and no assertion.  The guest's
+ordinary-program exercise is **41 ok, 0 failed** -- 33 of 33 checks, byte-range locks included.
+
+The lock stage is eight rows; all of them are this round's measurement:
+
+```
+RW ok stage=lock                 rw/lock.bin exclusive range locked
+RW ok stage=lock-owner-read      rw/lock.bin the holder reads its own locked range
+RW ok stage=lock-conflict-read   rw/lock.bin in another process: read refused with ERROR_LOCK_VIOLATION
+RW ok stage=lock-conflict-write  rw/lock.bin in another process: write refused with ERROR_LOCK_VIOLATION
+RW ok stage=lock-outside-range   rw/lock.bin in another process: read allowed
+RW ok stage=lock-after-unlock    rw/lock.bin in another process: read allowed
+RW ok stage=lock-shared-conflict rw/lock.bin in another process: lock refused with ERROR_LOCK_VIOLATION
+RW ok stage=lock-close-releases  rw/lock.bin in another process: lock allowed
+RW-SUMMARY ok=41 failed=0
+TORTURE-DONE phase=in token=20261029T042757Z-d91019-in result=ok
+```
+
+**The conflict half had to move out of the process.**  NT byte-range locks are per `(process, range, key)`:
+`FsRtlCheckLockForReadAccess` allows the I/O when `Key == Found->Key && Process == Found->ProcessId`
+(`ntoskrnl/fsrtl/filelock.c:700-743`), and the fast check does the same (`:750-820`).  So a second handle **in the
+same process** reads and writes a locked range without error -- the first version of this probe demanded a refusal
+there and reported a failure against a correct driver.  The probe now re-launches itself as a child
+(`torture lockprobe read|write|lock <path> <at> <len>`, exit 0 = allowed, 33 = `ERROR_LOCK_VIOLATION`, anything
+else = setup failure) and the verdict is the exit code.  The owner's own read is still checked, as the positive
+side of the same rule.
+
+**A driver defect the run found, and the kernel defect behind it.**  The first measured round had the read conflict
+pass and the write conflict fail, with `UnlockFileEx` answering win32=158 (`ERROR_NOT_LOCKED`).  Driver traces
+showed the write arriving from a different process and being allowed, and the parent's lock gone.  The cause is the
+release kernel: **ReactOS 0.4.16's `FsRtlFastUnlockAll` has no process filter** -- its exclusive-range loop walks
+the whole range table and calls `FsRtlFastUnlockSingle` for every entry
+(`0.4.16 ntoskrnl/fsrtl/filelock.c:1058-1076`), so one file object's cleanup removes another process's ranges.
+Master has since added `if (Entry->Exclusive.FileLock.ProcessId != Process) continue;`, which is what this project's
+source checkout shows; the installed image does not have it.  The driver now calls the release **only when it is the
+last live file object** on the inode (where "every range" and "this object's ranges" coincide) and frees the
+`FILE_LOCK` at the last `IRP_MJ_CLOSE`.  Honest limit, recorded: on 0.4.16 a lock whose handle closes while another
+handle on the same inode remains is released no earlier than that last close.
+
+**Two measurements that made the design.**  `IRP_MJ_LOCK_CONTROL` went through `FsRtlProcessFileLock` on every lock
+and unlock in the trace (`lock: ino=47`, eight times for the parent's five calls and the two child lock attempts),
+and the package completes or pends the IRP itself -- so the dispatcher skips that major and no double completion
+happened across the whole round (no assertion, clean shutdowns).  And the per-inode `FILE_LOCK` is allocated once:
+the same handle served the parent's lock, the children's refused reads and writes, and the later shared lock.
+
+**Environment note.**  This session's sandbox has no `/dev/kvm`, so the round ran under QEMU TCG
+(`accel=tcg` in `facts.tsv`): boots 54 s and 41 s, copies 7.4 s and 6.1 s.  The harness now selects TCG when
+`/dev/kvm` is unreadable instead of warning and failing on `-enable-kvm`, and `TORTURE_ACCEL=kvm|tcg` pins it.

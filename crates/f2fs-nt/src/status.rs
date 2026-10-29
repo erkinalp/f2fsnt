@@ -109,3 +109,10 @@ pub const STATUS_DIRECTORY_NOT_EMPTY: NTSTATUS = 0xC000_0101u32 as NTSTATUS;
 pub const STATUS_FILE_IS_A_DIRECTORY: NTSTATUS = 0xC000_00BAu32 as NTSTATUS;
 /// `STATUS_NOT_A_DIRECTORY`.
 pub const STATUS_NOT_A_DIRECTORY: NTSTATUS = 0xC000_0103u32 as NTSTATUS;
+/// `STATUS_FILE_LOCK_CONFLICT`: another process holds a byte-range lock overlapping the request.
+///
+/// Checked against mingw-w64's `ntstatus.h:328` (`0xC0000054`), and it is what the reference returns
+/// from a read or a write that a lock refuses (`fastfat/read.c:1104`, `write.c:1814`).  The lock
+/// package returns the same status from `FsRtlProcessFileLock` when the range is already locked and
+/// the caller asked not to wait.
+pub const STATUS_FILE_LOCK_CONFLICT: NTSTATUS = 0xC000_0054u32 as NTSTATUS;

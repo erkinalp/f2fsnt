@@ -67,6 +67,7 @@ pub mod fsctl;
 pub mod gate;
 pub mod info;
 pub mod irp;
+pub mod locks;
 pub mod parameters;
 mod path;
 pub mod perform;
