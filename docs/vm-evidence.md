@@ -6495,3 +6495,25 @@ f2fs.sys: create resolved text='/ReactOS/System32/lsass.exe' disposition=1
 The log ends in ordinary file activity, not in a bugcheck or the debugger: **a ReactOS system root on an F2FS
 volume boots to a user session**, with the volume mounted read-write and `smss.exe`, `csrss.exe`,
 `winlogon.exe` and `lsass.exe` all executing from it.
+
+### Phase E starts: the install medium boots from the ISO into the ReactOS LiveCD GUI
+
+The 0.4.16 BootCD (`/var/tmp/reactos-vm/ReactOS-0.4.16-i386.iso`, 406 MB) boots in QEMU (TCG, 1024 MB,
+`-cdrom … -boot d`) to a **GUI**: the desktop wallpaper, and a "ReactOS LiveCD" window that first asks for
+language/keyboard and then offers **"Run ReactOS Live CD"** and **"Install ReactOS"**
+(`livee/step1.png`, captured with the QEMU monitor's `screendump`).  That is the Phase E medium and the two
+halves the phase asks for: a live session, and the installer.
+
+**A second, local ISO is broken and the reason is the project's own locale trap.**
+`/var/tmp/reactos-vm/reactos-live.iso` boots FreeLoader to
+"Error opening freeldr.ini/boot.ini or file not found. You need to re-install FreeLoader." because its
+ISO9660 names were mastered under `tr_TR.UTF-8`: every `I`/`i` became `_`, so the file FreeLoader looks for
+is stored as `FREELDR._N_` (`_N_` = `INI`), and `_386` = `i386`, `PROF_LES` = `Profiles`, `_SOBOOT.B_N` =
+`ISOBOOT.BIN`, `_NSTALLFREELDR.EXE` = `INSTALLFREELDR.EXE`.  This is the same defect documented for mtools
+earlier; the fix is to remaster that tree with `LC_ALL=C` (the BootCD, which was mastered correctly, has
+`/freeldr.ini`, `/i386`, `/Profiles`).
+
+What the medium needs before it can install **into F2FS**, all identified from its layout: the CD carries
+`i386/txtsetup.sif` (setup's file/driver list) and `i386/reactos.cab` (the payload) but **no `f2fs.sys` and no
+`uf2fs.dll`** -- so the next steps are to add both to the CD's boot-driver set (plus the live hive's
+`Services\f2fs` entry) and then drive "Install ReactOS" to the partition manager.
