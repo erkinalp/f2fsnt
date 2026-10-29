@@ -6814,3 +6814,27 @@ So the remaining options are all on the import side:
 None of those is a small change, and the medium shipped in this round deliberately keeps the stock wizard and no
 shim, so the artefacts stay coherent: `ros-f2fs-medium.iso`, stock wizard plus `f2fs.sys`/`uf2fs.dll` and the
 `txtsetup.sif` entries, which boots to the LiveCD GUI.
+
+### Phase E: the concrete next fix for the provider (written down so it is not rediscovered)
+
+`uf2fs.dll` cannot load on the image because Rust's standard library imports `WaitOnAddress` from
+`api-ms-win-core-synch-l1-2-0.dll` and the image's apiset schema does not provide it.  The smallest fix that
+does not touch Rust's std is to satisfy that import **inside the DLL**: define the import pointers the linker
+would otherwise take from the apiset import library, and implement the three functions locally.
+
+```rust
+// In nt-shim (or a tiny `synch` module), alongside a Win32-event implementation:
+#[export_name = "__imp__WaitOnAddress@16"]
+static IMP_WAIT_ON_ADDRESS: unsafe extern "system" fn(*mut c_void, *mut c_void, usize, u32) -> i32 =
+    wait_on_address;
+#[export_name = "__imp__WakeByAddressSingle@4"]
+static IMP_WAKE_SINGLE: unsafe extern "system" fn(*mut c_void) = wake_by_address_single;
+#[export_name = "__imp__WakeByAddressAll@4"]
+static IMP_WAKE_ALL: unsafe extern "system" fn(*mut c_void) = wake_by_address_all;
+```
+
+With those definitions in the crate, the linker resolves the references locally and the DLL no longer imports
+the apiset entry points, so the loader has nothing to fail on.  The semantics are the documented ones: compare
+the value at the address with the comparand (1/2/4/8 bytes), return immediately if it already differs, otherwise
+block on an event keyed by the address until a wake call or the timeout.  That is exactly what the mingw shim in
+`/home/erkinalp/.cache/dsh-tmp/synchshim/synch.c` implements, so its body can be transliterated.
