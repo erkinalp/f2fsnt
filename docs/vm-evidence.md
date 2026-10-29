@@ -6388,3 +6388,29 @@ segment** spans more than one block (439 entries in the first block, 584 in each
 segment holds), and `compact_data_summary` only ever emitted one -- so a `sload.f2fs` volume could not be
 checkpointed at all and `mount_and_repair` fell back to read-only.  With multi-block packing, the same sloaded
 image answers `f2fsnt repair`: `nothing to repair; checkpointed clean`, and `f2fsnt check`: `no problems found`.
+
+### The pagefile create dies between SET_SECURITY and SetEndOfFile
+
+With the whole FAT root on the volume (`\Documents and Settings`, `\Program Files` and `pagefile.sys` all present,
+so the profile path exists), `smss.exe` still cannot create the paging file, and the guest names the request
+order exactly:
+
+```
+f2fs.sys: create resolved text='/pagefile.sys' disposition=0        <- FILE_SUPERSEDE, options=0x9018
+f2fs.sys: block write ...                                            <- the create writes
+f2fs.sys: create completing ino=1771 action=2
+f2fs.sys: entry major=21 irql=0                                      <- IRP_MJ_SET_SECURITY
+f2fs.sys: entry major=18 irql=0                                      <- IRP_MJ_CLEANUP
+f2fs.sys: entry major=2 irql=0                                       <- IRP_MJ_CLOSE
+(base/system/smss/pagefile.c:526) NtCreatePagingFile(\??\D:\pagefile.sys, ...) failed with C000007A
+```
+
+`C000007A` is `STATUS_PROCEDURE_NOT_FOUND`.  ReactOS's `NtCreatePagingFile`
+(`ntoskrnl/mm/pagefile.c:536-698`) opens the file with a security descriptor in its `ObjectAttributes`, then
+calls `ZwSetInformationFile(FileEndOfFileInformation)` -- and **no `IRP_MJ_SET_INFORMATION` reaches this driver**:
+the handle is cleaned up straight after `SET_SECURITY`.  So the failure is at or before the end-of-file request,
+and the next measurement is the status this driver returns for that `SET_SECURITY` (the descriptor is a two-SID
+DACL for SYSTEM and Administrators) and for the create's `AllocationSize`.
+
+That is the named next step, together with the `OldRefCount < 2500` assertion (`mm/ARM3/miarm.h:1730`) that
+follows it.

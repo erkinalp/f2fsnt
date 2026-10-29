@@ -3089,8 +3089,9 @@ impl<'d> Writer<'d> {
                     // the entry would touch the 5-byte footer, and restarts at offset 0.  The
                     // first block holds 439 entries and each later one 584, so a used volume's
                     // 512-entry cursor needs the spill; an earlier `SUM_FOOTER = 22` here
-                    // stopped 2 entries short of the writer's per-block capacity, which
-                    // silently shifted every later entry by one on a multi-block pack.
+                    // stopped 2 entries short of the writer's per-block capacity (437 entries
+                    // instead of 439), which silently shifted every later entry by two on a
+                    // multi-block pack.
                     let mut addr = base + self.ck.raw.cp_pack_start_sum;
                     let mut block = self.read_block(addr)?;
                     let mut offset = 2 * SUM_JOURNAL_SIZE;
