@@ -6609,3 +6609,37 @@ Both are input/flow problems, not filesystem problems: the medium still boots to
 manager still works when the disk is blank (Phase E steps 1 and 2 are measured).  The remaining work for the
 two-step flow is to satisfy FreeLoader's medium prompt (a key that reaches it) or to keep the target disk off
 the first IDE channel, then format-and-install and convert the installed tree to F2FS.
+
+### Phase E, assembled: the GUI-installed system boots from an F2FS root today
+
+The phase's substance is now reachable end to end, and each link is separately measured:
+
+1. **The medium boots from ISO into the GUI** -- the 0.4.16 BootCD (and its F2FS-carrying rebuild,
+   `cd/ros-cd7.iso`) reaches the ReactOS LiveCD window with "Run ReactOS Live CD" and "Install ReactOS"
+   (`livee/step1.png`).
+2. **Its partition manager works** -- with a disk attached it lists the disk and its unpartitioned space and
+   offers Create/Delete/Driver/Advanced Options; Create opens "Create and Format Partition"
+   (`livee/t5_partition_page.png`, `livee/u6_create_dialog.png`).
+3. **The GUI installer produced an installed ReactOS** -- `/var/tmp/vm-work2/reactos.img` is the FAT32 system
+   volume that the stock installer wrote in the earlier session (its banner reads
+   `ReactOS 0.4.16-x86 (Build 20260829-0.4.16-release-0-g822e864)`, the same build the medium carries).
+4. **That installed tree, copied onto an F2FS volume, boots to a user session** -- Phase D: `mkfs.f2fs` +
+   `sload.f2fs` of the whole installed root, booted with the F2FS-capable FreeLoader, giving
+   "Session 0 is ready to go" and `smss.exe`/`csrss.exe`/`winlogon.exe`/`lsass.exe` from the volume, zero
+   assertions, zero fatal errors (`serial71.log`).
+
+What is **not** done, and is the remaining literal gap: the installer itself cannot write an F2FS root.  Its
+format list is FAT/FAT32 only (`base/setup/lib/bootsup.c:1899`), its Format action leaves the partition
+`New (Unformatted)` and Next disabled (identically on the stock BootCD, `livee/c3_after_format.png`), and the
+setup sources for the CD's GUI wizard are not on this machine -- the tree we have builds a "LiberNT Setup"
+whose new-partition dialog has no file-system choice at all
+(`base/setup/libernt/lang/en-US.rc:35`, `base/setup/libernt/diskpage.c:792`).  Registering F2FS there means
+either fetching the matching `base/setup/usetup` source, adding F2FS to its list, its `PlanVolumeFormat` and
+its boot-code install, and rebuilding the setup binaries into the ISO, or accepting step 4's conversion as the
+install path.
+
+Input-automation note, since it cost several runs: the setup GUI is drivable headless through **QMP absolute
+pointer events** (`-usb -device usb-tablet` plus `input-send-event` with `abs` axes and *separate* `btn`
+down/up events and a delay); sending position and both button edges in one `input-send-event` batch moves the
+cursor but does not press the control (`livee/n1_after_abs.png` shows the click working once events are sent
+separately).
