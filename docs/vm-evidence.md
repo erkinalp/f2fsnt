@@ -6574,3 +6574,15 @@ Two measured details that matter for the next attempt:
   `base/setup/lib/bootsup.c:1899`), so a GUI-installed system lands on FAT.  The F2FS root is therefore reached
   by the two-step flow: install with the GUI, then convert that installed tree onto an F2FS volume (the Phase D
   chain boots such a volume to a user session), unless setup itself is patched.
+
+### Phase E, open question: does the rebuilt cabinet break the format step?
+
+Three GUI-install runs on the modified medium leave the created partition `New (Unformatted)` -- sector 2048 is
+all zeros -- and pressing the now-enabled **Format** button does not turn it into FAT.  The medium differs from
+the original in three files, and one of them is a **rebuilt `i386/reactos.cab`** (gcab 1.6, 1028 flat entries,
+MSZip), because ReactOS's setup extracts its format providers from that cabinet.  The next measurement is the
+control: press Format on the **original** BootCD with the same blank disk and key sequence.  If it formats
+there and not here, the cabinet rebuild is the defect, and the fix is either to leave the original cabinet
+untouched and add `f2fs.sys`/`uf2fs.dll` as loose files with `txtsetup.sif` entries (setup resolves loose files
+for the 54 entries that carry no cabinet), or to rebuild the cabinet while preserving whatever fdi/DLL
+attribute the extractor expects.
