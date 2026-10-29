@@ -6517,3 +6517,39 @@ What the medium needs before it can install **into F2FS**, all identified from i
 `i386/txtsetup.sif` (setup's file/driver list) and `i386/reactos.cab` (the payload) but **no `f2fs.sys` and no
 `uf2fs.dll`** -- so the next steps are to add both to the CD's boot-driver set (plus the live hive's
 `Services\f2fs` entry) and then drive "Install ReactOS" to the partition manager.
+
+### Phase E: the installer's partition manager works, and its format list cannot offer F2FS
+
+Two measured facts from driving the 0.4.16 setup GUI with QEMU `sendkey` (headless, `screendump` evidence).
+
+**The partition manager works.** With a blank 1.5 GiB hard disk attached, the wizard's "Setup the installation
+partition and system folder" page lists `Harddisk 0 (QEMU HARDDISK) (P: RAW) 1.49 GB` and
+`Unpartitioned space 1.49 GB`, with **Create** / Delete / Driver / Advanced Options
+(`livee/t5_partition_page.png`), and Create opens **"Create and Format Partition"** with a size, a **File
+System** dropdown and Quick format (`livee/u6_create_dialog.png`).
+
+**But that dropdown offers only `Not Formatted`, `FAT`, `FAT32`** (`livee/v1_combo_open.png`) -- no F2FS, and no
+NTFS or Btrfs either.  This is by design, not a missing provider: ReactOS's setup is FAT-centric, and
+`base/setup/lib/bootsup.c:1899` and `:1959` install boot code only for "FAT or FAT32".  So the stock GUI
+installer cannot create an F2FS root partition however the driver is registered; the phase's literal flow
+("install through the GUI installer into an F2FS root partition") needs either a patched `base/setup/lib`
+or the two-step flow: install to FAT with the GUI installer, then convert that installed root to F2FS (our
+Phase D chain already boots such a root to a user session).
+
+**The remastering recipe matters, and getting it wrong is invisible until the hive load.**  A BootCD modified
+with `xorriso -indev … -outdev` boots FreeLoader but then fails with *"Could not load SYSTEM_ALT hive!"* --
+because that mode re-masters the ISO9660 names **uppercase** (`/FREELDR.INI`, `/I386`, and `system.;1` with a
+trailing dot and a version), while the original stores them lowercase and version-less
+(`/freeldr.ini`, `/i386`, `/reactos/system32/config/system`).  The recipe that reproduces the original
+namespace exactly -- and boots with the added files -- is:
+
+```sh
+LC_ALL=C genisoimage -quiet -iso-level 4 -allow-lowercase -no-iso-translate \
+    -b loader/isoboot.bin -no-emul-boot -boot-load-size 4 -V ReactOS -o ros-f2fs.iso tree
+```
+
+Note `LC_ALL=C`: mastering under `tr_TR.UTF-8` turns every `I`/`i` into `_` (`FREELDR._N_` for `freeldr.ini`),
+the same locale trap this project already recorded for mtools and which is what makes the local
+`reactos-live.iso` unbootable.  With that recipe the modified ISO (carrying `f2fs.sys`, `uf2fs.dll`, a
+re-patched `i386/txtsetup.sif` and a rebuilt `i386/reactos.cab`) boots to the live GUI
+(`livee/v100.png`) and reaches the partition manager with a disk (`livee/t5_partition_page.png`).
