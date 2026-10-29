@@ -793,7 +793,7 @@ fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) 
     // entries where the reader looks for the journals.
     let nat_journal = [0u8; SUM_JOURNAL_SIZE];
     let sit_journal = [0u8; SUM_JOURNAL_SIZE];
-    let data_sum = compact_data_summary(
+    let data_sums = compact_data_summary(
         [&nat_journal[..], &sit_journal[..]],
         &[&hot_entries],
     )?;
@@ -807,51 +807,98 @@ fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) 
         SummaryFooter { entry_type: SUM_TYPE_NODE, check_sum: 0 }.write(&mut b[SUM_FOOTER_OFF..]);
         node_sums.push(b);
     }
-    write_pack(dev, base, ck, &[], &[data_sum], &node_sums)
+    // The pack this writes is `[cp][data summaries][node summaries][cp]`, so the count the
+    // checkpoint states must match the number of data summary blocks actually emitted: the
+    // reference locates the node summaries from it (`cp + cp_pack_total_block_count - 4 + i`),
+    // and a mismatch would put the tail checkpoint on top of a node summary.  The bootstrap
+    // state always yields exactly one data summary block -- one entry -- so this also pins the
+    // value `build_checkpoint` derived.
+    if ck.cp_pack_total_block_count
+        != 2 + data_sums.len() as u32 + NR_CURSEG_NODE_TYPE as u32
+    {
+        return Err(Error::bad_checkpoint(
+            "cp_pack_total_block_count does not describe the pack being written",
+        ));
+    }
+    write_pack(dev, base, ck, &[], &data_sums, &node_sums)
 }
 
-/// Builds the compacted data summary block.
+/// Builds the compacted data summary **blocks** of a pack.
 ///
-/// With `CP_COMPACT_SUM_FLAG` the pack's data summary block is **not** a copy of a
-/// segment summary.  `write_compacted_summaries` (`fs/f2fs/segment.c`) lays the
+/// With `CP_COMPACT_SUM_FLAG` the pack's data summary is **not** a copy of a segment
+/// summary.  `write_compacted_summaries` (`fs/f2fs/segment.c:3821-3887`) lays the
 /// `HOT_DATA` cursor's **NAT journal** first, then the `COLD_DATA` cursor's **SIT
-/// journal**, and only then packs the *entries* of the three data cursors in
-/// order.  The reader mirrors that exactly (`read_compacted_summaries` reads the
-/// journals from the block's first `2 * sum_journal_size` bytes).
+/// journal**, and only then packs the *entries* of the three data cursors in order.
+/// The reader mirrors that (`read_compacted_summaries`, `fs/f2fs/segment.c:3639-3705`,
+/// reads the journals from the first `2 * SUM_JOURNAL_SIZE` bytes of the first block).
 ///
 /// Writing an entry-array copy instead places entries precisely where the reader
 /// looks for the NAT journal, so the reader interprets summary bytes as
 /// `{nid, nat_entry}` pairs and derives an impossible node address from them.
 ///
+/// # The stream spans more than one block
+///
+/// A summary block is `BLK_SIZE` bytes with a 5-byte footer at
+/// [`SUM_FOOTER_OFF`], so **entries cannot occupy the footer** and the flat stream
+/// continues in the *next* summary block of the same pack, restarting at offset 0.
+/// The journals appear exactly once, in the first block: the reference's writer only
+/// copies them before the entry loop and its reader only reads them from
+/// `start_sum_block`, while both reset `offset = 0` (writer:
+/// `written_size = 0`, reader: `offset = 0`) when they move on.
+///
+/// The capacities follow from the arithmetic, not from a constant:
+///
+/// * first block: `SUM_FOOTER_OFF - 2 * SUM_JOURNAL_SIZE` = 3077 bytes = **439** entries;
+/// * every later block: `SUM_FOOTER_OFF` = 4091 bytes = **584** entries.
+///
+/// A full data segment holds 512 blocks (`blocks_per_seg`), and the three cursors are
+/// packed flat, so up to 1536 entries have to fit: three blocks.  Emitting one block
+/// regardless is what made a `mkfs.f2fs` + `sload.f2fs` volume -- whose cursors the
+/// reference lets fill -- impossible for this writer to checkpoint, and the NT
+/// driver's mount fell back to read-only because of it.
+///
+/// A pack whose entries fit one block is byte-for-byte what it was before this
+/// function could spill: same journals, same entries, same footer, same zero tail.
+///
 /// # Errors
-/// [`Error::Unsupported`] if the journals are the wrong size or the entries do not
-/// fit in one block.
+/// [`Error::Unsupported`] if either journal is not exactly `SUM_JOURNAL_SIZE` bytes.
+/// Any number of entries is accepted; they are laid out until they run out.
 pub(crate) fn compact_data_summary(
     journals: [&[u8]; 2],
     cursor_entries: &[&[F2fsSummary]],
-) -> Result<Vec<u8>> {
-    let mut block = alloc::vec![0u8; BLK_SIZE];
-    let mut off = 0usize;
+) -> Result<Vec<Vec<u8>>> {
     for journal in journals {
         if journal.len() != SUM_JOURNAL_SIZE {
             return Err(Error::unsupported("summary journal must be SUM_JOURNAL_SIZE"));
         }
+    }
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let mut block = alloc::vec![0u8; BLK_SIZE];
+    let mut off = 0usize;
+    // The journals are written once, into the first block only.
+    for journal in journals {
         block[off..off + journal.len()].copy_from_slice(journal);
         off += journal.len();
     }
     for entries in cursor_entries {
         for e in *entries {
             if off + F2fsSummary::SIZE > SUM_FOOTER_OFF {
-                return Err(Error::unsupported(
-                    "compacted summaries do not fit in one block",
-                ));
+                // This block is full: seal it and continue the stream in the next one, at
+                // offset zero.  Not writing the footer here would leave the block claiming a
+                // different `entry_type`, which is what `get_sum_block` dispatches on.
+                SummaryFooter { entry_type: SUM_TYPE_DATA, check_sum: 0 }
+                    .write(&mut block[SUM_FOOTER_OFF..]);
+                blocks.push(block);
+                block = alloc::vec![0u8; BLK_SIZE];
+                off = 0;
             }
             e.write(&mut block[off..]);
             off += F2fsSummary::SIZE;
         }
     }
     SummaryFooter { entry_type: SUM_TYPE_DATA, check_sum: 0 }.write(&mut block[SUM_FOOTER_OFF..]);
-    Ok(block)
+    blocks.push(block);
+    Ok(blocks)
 }
 
 /// Writes one pack from caller-supplied summary blocks.
@@ -1582,5 +1629,141 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **The one-block case must not move.**  The bootstrap pack, and every check that compares an
+    /// image against `mkfs.f2fs`, depend on a small compacted summary being these exact bytes:
+    /// `| nat journal | sit journal | entries... | zeros... | footer |`.
+    #[test]
+    fn a_single_block_compacted_summary_keeps_the_reference_byte_layout() {
+        // Non-zero journals, so a swapped or shifted journal cannot pass.
+        let mut nat = [0u8; SUM_JOURNAL_SIZE];
+        nat[..2].copy_from_slice(&1u16.to_le_bytes());
+        nat[2] = 0xa5;
+        let mut sit = [0u8; SUM_JOURNAL_SIZE];
+        sit[..2].copy_from_slice(&1u16.to_le_bytes());
+        sit[2] = 0x5a;
+        let entries = [
+            F2fsSummary { nid: 3, version: 0, ofs_in_node: 0 },
+            F2fsSummary { nid: 4, version: 9, ofs_in_node: 2 },
+        ];
+        let blocks =
+            compact_data_summary([&nat[..], &sit[..]], &[&entries[..1], &entries[1..]]).unwrap();
+        assert_eq!(blocks.len(), 1, "two entries fit one block");
+
+        let mut want = alloc::vec![0u8; BLK_SIZE];
+        want[..SUM_JOURNAL_SIZE].copy_from_slice(&nat);
+        want[SUM_JOURNAL_SIZE..2 * SUM_JOURNAL_SIZE].copy_from_slice(&sit);
+        entries[0].write(&mut want[2 * SUM_JOURNAL_SIZE..]);
+        entries[1].write(&mut want[2 * SUM_JOURNAL_SIZE + F2fsSummary::SIZE..]);
+        // The footer the writer emits is `{SUM_TYPE_DATA, check_sum: 0}`, which is five zero
+        // bytes, so `want` -- zeros beyond the entries -- already holds it.
+        assert_eq!(blocks[0], want, "journals, then entries, then zeros");
+
+        // The footer is at its fixed offset and names a data summary.
+        assert_eq!(blocks[0][SUM_FOOTER_OFF], SUM_TYPE_DATA);
+        assert_eq!(
+            SummaryFooter::read(&blocks[0][SUM_FOOTER_OFF..]).entry_type,
+            SUM_TYPE_DATA
+        );
+        // The reserved journal area is exactly `2 * SUM_JOURNAL_SIZE` and the first entry starts
+        // immediately after it, which is where `read_compacted_summaries` starts reading.
+        assert_eq!(F2fsSummary::read(&blocks[0][2 * SUM_JOURNAL_SIZE..]), entries[0]);
+
+        // A pack with no entries at all is still one block: the journals plus the footer.  The
+        // reference always grabs that first summary page, even when the cursors are empty.
+        let empty = compact_data_summary([&nat[..], &sit[..]], &[]).unwrap();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(&empty[0][..2 * SUM_JOURNAL_SIZE], &want[..2 * SUM_JOURNAL_SIZE]);
+        assert_eq!(empty[0][SUM_FOOTER_OFF], SUM_TYPE_DATA);
+        assert!(empty[0][2 * SUM_JOURNAL_SIZE..SUM_FOOTER_OFF].iter().all(|b| *b == 0));
+    }
+
+    /// **A pack's entries are a stream, not a block.**  `write_compacted_summaries` seals the
+    /// block when the next entry would touch the footer and continues at offset zero in the next
+    /// block; only the first block carries the journals
+    /// (`fs/f2fs/segment.c:3821-3887`, and the reader mirrors it at `:3639-3705`).
+    ///
+    /// A full segment holds 512 blocks, and the three data cursors are packed flat, so 512
+    /// entries do not fit one block (439 do).  Refusing that state is what made a real
+    /// `mkfs.f2fs` + `sload.f2fs` volume impossible for this writer to checkpoint.
+    #[test]
+    fn a_full_segments_summaries_spill_into_the_next_block_without_the_journals() {
+        let nat = [0x11u8; SUM_JOURNAL_SIZE];
+        let sit = [0x22u8; SUM_JOURNAL_SIZE];
+        let first_capacity = (SUM_FOOTER_OFF - 2 * SUM_JOURNAL_SIZE) / F2fsSummary::SIZE;
+        let later_capacity = SUM_FOOTER_OFF / F2fsSummary::SIZE;
+        assert_eq!(first_capacity, 439, "the first block also holds the two journals");
+        assert_eq!(later_capacity, 584, "a later block holds entries only");
+
+        // Every capacity boundary, plus the three-cursor maximum: the first block's 439, the
+        // last entry a later block can hold (584), and 3 * 512 = 1536 entries for a pack whose
+        // three data cursors are all full.
+        let cases: [(usize, usize); 9] = [
+            (0, 1),
+            (1, 1),
+            (first_capacity - 1, 1),
+            (first_capacity, 1),
+            (first_capacity + 1, 2),
+            (512, 2),
+            (first_capacity + later_capacity, 2),
+            (first_capacity + later_capacity + 1, 3),
+            (3 * 512, 3),
+        ];
+        for (n, want_blocks) in cases {
+            let entries: Vec<F2fsSummary> = (0..n as u32)
+                .map(|i| F2fsSummary {
+                    nid: 1_000 + i,
+                    version: (i % 251) as u8,
+                    ofs_in_node: (i % 900) as u16,
+                })
+                .collect();
+            let blocks = compact_data_summary([&nat[..], &sit[..]], &[&entries]).unwrap();
+            assert_eq!(blocks.len(), want_blocks, "{n} entries need {want_blocks} block(s)");
+
+            // Decode the stream the way `read_compacted_summaries` does: the first block starts
+            // after the journals, every later one at zero, and the stream spills when the next
+            // entry would cross the footer.
+            let mut got: Vec<F2fsSummary> = Vec::new();
+            let mut off = 2 * SUM_JOURNAL_SIZE;
+            for block in &blocks {
+                while off + F2fsSummary::SIZE <= SUM_FOOTER_OFF && got.len() < entries.len() {
+                    got.push(F2fsSummary::read(&block[off..]));
+                    off += F2fsSummary::SIZE;
+                }
+                off = 0;
+            }
+            assert_eq!(got, entries, "{n} entries must come back in the order they were given");
+
+            // The journals appear exactly once, in the first block.
+            assert_eq!(&blocks[0][..SUM_JOURNAL_SIZE], &nat[..]);
+            assert_eq!(&blocks[0][SUM_JOURNAL_SIZE..2 * SUM_JOURNAL_SIZE], &sit[..]);
+
+            // No entry is ever written over a footer, and the tail of every block is zero.
+            for (i, block) in blocks.iter().enumerate() {
+                assert_eq!(block[SUM_FOOTER_OFF], SUM_TYPE_DATA, "{n} entries: block {i} footer");
+                let (start, count) = if i == 0 {
+                    (2 * SUM_JOURNAL_SIZE, n.min(first_capacity))
+                } else {
+                    (0, n.saturating_sub(first_capacity + (i - 1) * later_capacity).min(later_capacity))
+                };
+                let end = start + count * F2fsSummary::SIZE;
+                assert!(end <= SUM_FOOTER_OFF, "{n} entries: block {i} must not touch the footer");
+                assert!(
+                    block[end..SUM_FOOTER_OFF].iter().all(|b| *b == 0),
+                    "{n} entries: block {i}'s unused tail is zero"
+                );
+            }
+        }
+
+        // For the segment-sized case, pin the exact spill point and the fact that the later
+        // block starts with an entry rather than journals copied again.
+        let entries: Vec<F2fsSummary> = (0..512u32)
+            .map(|i| F2fsSummary { nid: 1_000 + i, version: 0, ofs_in_node: i as u16 })
+            .collect();
+        let blocks = compact_data_summary([&nat[..], &sit[..]], &[&entries]).unwrap();
+        assert_eq!(blocks.len(), 2, "512 entries: 439 in the first block, 73 in the second");
+        assert!(blocks[1][..F2fsSummary::SIZE] != nat[..F2fsSummary::SIZE]);
+        assert_eq!(F2fsSummary::read(&blocks[1][..]), entries[first_capacity]);
     }
 }

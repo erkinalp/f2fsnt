@@ -2653,10 +2653,10 @@ impl<'d> Writer<'d> {
         let refs: Vec<&[F2fsSummary]> = cursor_entries.iter().map(alloc::vec::Vec::as_slice).collect();
         let nat_journal = [0u8; SUM_JOURNAL_SIZE];
         let sit_journal = [0u8; SUM_JOURNAL_SIZE];
-        let data_summaries = alloc::vec![crate::format::compact_data_summary(
+        let data_summaries = crate::format::compact_data_summary(
             [&nat_journal[..], &sit_journal[..]],
             &refs,
-        )?];
+        )?;
         let mut node_summaries = Vec::new();
         for segno in self.cur_node_segno {
             let addr = crate::ssa::summary_addr(&self.geo, segno)
@@ -2679,7 +2679,7 @@ impl<'d> Writer<'d> {
         // reference *locates* a summary block from them:
         // `sum_blk_addr(sbi, NR_CURSEG_NODE_TYPE, i)` is
         // `cp + cp_pack_total_block_count - 4 + i`.  This writer always emits the compacted
-        // layout -- one data-summary block then three node-summary blocks -- so it has to
+        // layout -- the data-summary blocks, then three node-summary blocks -- so it has to
         // say so, whatever the volume it is writing into said.  Leaving the incoming values
         // in place produced a pack whose node summaries sat where nothing would look for
         // them, and `fsck.f2fs` reported every entry of those segments as wrong.
@@ -2692,7 +2692,13 @@ impl<'d> Writer<'d> {
         // node summaries instead.
         ck.alloc_type = [0u8; crate::layout::MAX_ACTIVE_LOGS];
         ck.cp_pack_start_sum = 1;
-        ck.cp_pack_total_block_count = 6;
+        // `[cp][data summaries][node summaries][cp]`: the tail checkpoint is the last block,
+        // and the node summaries are found backwards from it.  A flat-packed data summary
+        // spans more than one block as soon as the three cursors hold more than 439 entries
+        // between them -- a full segment holds 512, so that is the ordinary state of a used
+        // volume, not a corner case.  Saying 6 regardless put the tail checkpoint on top of
+        // a node summary and hid a whole data summary block from the reference.
+        ck.cp_pack_total_block_count = 5 + data_summaries.len() as u32;
         ck.cur_node_segno[..3].copy_from_slice(&self.cur_node_segno);
         ck.cur_data_segno[..3].copy_from_slice(&self.cur_data_segno);
         ck.cur_node_blkoff[..3].copy_from_slice(&self.cur_node_blkoff);
@@ -3040,14 +3046,12 @@ impl<'d> Writer<'d> {
     ///
     /// Data comes from the checkpoint's data summary block -- for a compacted pack,
     /// `start_sum_block` then `2 * SUM_JOURNAL_SIZE` bytes of journal, then seven-byte
-    /// entries which spill into the next block at `BLK_SIZE - SUM_FOOTER_SIZE`; otherwise
+    /// entries which spill into the next block at `SUM_FOOTER_OFF`; otherwise
     /// `sum_blk_addr(sbi, NR_CURSEG_TYPE, i)`.  Nodes come from
     /// `sum_blk_addr(sbi, NR_CURSEG_NODE_TYPE, i)` = `cp + cp_pack_total_block_count - 4 + i`.
     /// Every address is the reference's, because the pack being read was written by
     /// something else.
     fn complete_current_summaries(&mut self) -> Result<()> {
-        const SUM_JOURNAL: usize = 507;
-        const SUM_FOOTER: usize = 22;
         let base = self.ck.pack_addr;
         let total = self.ck.raw.cp_pack_total_block_count;
         let compacted = self.ck.raw.ckpt_flags & crate::layout::CP_COMPACT_SUM_FLAG != 0;
@@ -3077,14 +3081,22 @@ impl<'d> Writer<'d> {
                         entries.extend_from_slice(&block[at..at + F2fsSummary::SIZE]);
                     }
                 } else if compacted {
-                    // LFS: the cursors are packed flat, after two 507-byte journals, which
-                    // is how this writer packs them.
+                    // LFS: the cursors are packed flat, after two journals, which is how this
+                    // writer packs them -- and the stream continues in the next summary block
+                    // when the next entry would not clear the footer.  That threshold is the
+                    // reference's exactly: `read_compacted_summaries` moves to the next block
+                    // when `offset + SUMMARY_SIZE > PAGE_SIZE - SUM_FOOTER_SIZE`, i.e. when
+                    // the entry would touch the 5-byte footer, and restarts at offset 0.  The
+                    // first block holds 439 entries and each later one 584, so a used volume's
+                    // 512-entry cursor needs the spill; an earlier `SUM_FOOTER = 22` here
+                    // stopped 2 entries short of the writer's per-block capacity, which
+                    // silently shifted every later entry by one on a multi-block pack.
                     let mut addr = base + self.ck.raw.cp_pack_start_sum;
                     let mut block = self.read_block(addr)?;
-                    let mut offset = 2 * SUM_JOURNAL;
+                    let mut offset = 2 * SUM_JOURNAL_SIZE;
                     for cursor in 0..3usize {
                         for _ in 0..usize::from(self.initial_data_blkoff[cursor]) {
-                            if offset + F2fsSummary::SIZE > BLK_SIZE - SUM_FOOTER {
+                            if offset + F2fsSummary::SIZE > SUM_FOOTER_OFF {
                                 addr += 1;
                                 block = self.read_block(addr)?;
                                 offset = 0;
@@ -4190,6 +4202,127 @@ mod tests {
         let off = 2 * SUM_JOURNAL_SIZE;
         assert_eq!(u32::from_le_bytes(ds[off..off + 4].try_into().unwrap()), 3);
         assert_eq!(ds[off + 4], root_version, "the pack's copy must agree too");
+    }
+
+    /// **A nearly full segment's summaries need more than one block, and the pack has to say so.**
+    ///
+    /// This is the measured core defect: on a `mkfs.f2fs` + `sload.f2fs` volume the cursors fill
+    /// up, the three of them pack flat, and one summary block holds only 439 entries -- so
+    /// `commit` answered `compacted summaries do not fit in one block`, and the NT driver's
+    /// mount, which opens a writer to mark the volume in use, fell back to READ-ONLY.
+    ///
+    /// The fix is the reference's own layout: the entry stream spills into the following
+    /// summary blocks (journals in the first only), and `cp_pack_total_block_count` grows with
+    /// them, because the reference *locates* the node summaries from that total.
+    #[test]
+    fn a_nearly_full_segments_summaries_span_two_pack_blocks_and_round_trip() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let sb = Superblock::read(&dev).unwrap();
+        let geo = sb.geometry;
+
+        // `format` leaves the root directory block at offset 0 of the hot data cursor, so 510
+        // more blocks bring that cursor to 511 entries -- one short of a full segment, which a
+        // used volume reaches routinely and which the old writer refused to checkpoint.
+        let content: Vec<u8> = (0..510u32)
+            .flat_map(|i| {
+                let mut b = [0u8; BLK_SIZE];
+                b[..4].copy_from_slice(&i.to_le_bytes());
+                b
+            })
+            .collect();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"full.bin", &content).unwrap();
+        w.commit().unwrap_or_else(|e| panic!("a 511-entry cursor must checkpoint: {e}"));
+
+        let ck = Checkpoint::read(&dev, &sb).unwrap();
+        assert!(ck.is_compact_sum(), "this writer emits the compacted layout");
+        assert_eq!(ck.raw.cp_pack_start_sum, 1);
+        assert_eq!(ck.raw.cur_data_blkoff[0], 511, "the cursor is one short of full");
+        // `[cp][data][data][node][node][node][cp]`: two data summary blocks, so 5 + 2.
+        assert_eq!(ck.raw.cp_pack_total_block_count, 7, "the total must describe the pack");
+
+        // Read the pack's data summary stream the way `read_compacted_summaries` does.
+        let base = u64::from(ck.pack_addr);
+        let first = read_block(&dev, (base + u64::from(ck.raw.cp_pack_start_sum)) as u32);
+        let second = read_block(&dev, (base + u64::from(ck.raw.cp_pack_start_sum) + 1) as u32);
+        assert_eq!(first[SUM_FOOTER_OFF], SUM_TYPE_DATA);
+        assert_eq!(second[SUM_FOOTER_OFF], SUM_TYPE_DATA);
+        let first_capacity = (SUM_FOOTER_OFF - 2 * SUM_JOURNAL_SIZE) / F2fsSummary::SIZE;
+        assert_eq!(first_capacity, 439);
+        let mut packed: Vec<F2fsSummary> = Vec::new();
+        let mut off = 2 * SUM_JOURNAL_SIZE;
+        for block in [&first, &second] {
+            while off + F2fsSummary::SIZE <= SUM_FOOTER_OFF && packed.len() < 511 {
+                packed.push(F2fsSummary::read(&block[off..]));
+                off += F2fsSummary::SIZE;
+            }
+            off = 0;
+        }
+        assert_eq!(packed.len(), 511, "every entry of the cursor came back");
+        assert_eq!(
+            F2fsSummary::read(&second[..]),
+            packed[first_capacity],
+            "the spill starts exactly at entry 439"
+        );
+
+        // The pack is a copy of the segment's SSA block, entry for entry -- the first one is the
+        // root directory block written by `format`, the rest are this file's blocks in order.
+        let ssa_addr = crate::ssa::summary_addr(&geo, ck.raw.cur_data_segno[0]).unwrap();
+        let ssa_block = read_block(&dev, ssa_addr);
+        let ssa = SummaryBlock::new(&ssa_block).unwrap();
+        for (j, entry) in packed.iter().enumerate() {
+            assert_eq!(*entry, ssa.entry(j).unwrap(), "pack entry {j}");
+        }
+        assert_eq!(packed[0].nid, 3, "the root directory block holds offset 0");
+        for (j, entry) in packed[1..].iter().enumerate() {
+            assert_eq!(entry.nid, ino, "entry {j}: the file's node holds the block");
+            assert_eq!(entry.ofs_in_node, j as u16, "entry {j}: its address index");
+        }
+
+        // **Read it back.**  A second writer opened on this volume and committed with no
+        // operation at all runs `complete_current_summaries`, which reads that multi-block
+        // compacted pack and carries its entries into the SSA area.  A reader whose spill point
+        // disagreed with the writer's would shift every entry after the first block by one.
+        let mut w2 = Writer::open(&dev).unwrap();
+        w2.commit().unwrap();
+        let after_block = read_block(&dev, ssa_addr);
+        let after = SummaryBlock::new(&after_block).unwrap();
+        for j in 0..511usize {
+            assert_eq!(
+                after.entry(j).unwrap(),
+                ssa.entry(j).unwrap(),
+                "the read-back changed SSA entry {j}"
+            );
+        }
+        let ck2 = Checkpoint::read(&dev, &sb).unwrap();
+        assert_eq!(ck2.raw.cp_pack_total_block_count, 7, "and it writes the same shape back");
+
+        // Finally the segment really fills: one more data block takes the cursor to 512, the
+        // commit rotates it away, and the closed segment's SSA block must hand back all 512
+        // entries -- the full-segment case the one-block summary could not describe.
+        let closed = ck2.raw.cur_data_segno[0];
+        let mut w3 = Writer::open(&dev).unwrap();
+        let tail = [0x77u8; BLK_SIZE];
+        let tail_ino = w3.create_file(3, b"tail.bin", &tail).unwrap();
+        w3.commit().unwrap();
+        let ck3 = Checkpoint::read(&dev, &sb).unwrap();
+        assert_ne!(ck3.raw.cur_data_segno[0], closed, "the full segment was rotated away");
+        let full_block = read_block(&dev, ssa_addr);
+        let full = SummaryBlock::new(&full_block).unwrap();
+        let full_entries = full.entries().unwrap();
+        assert_eq!(full_entries.len(), 512, "a full segment's SSA block holds 512 entries");
+        assert_eq!(full_entries[511].nid, tail_ino);
+        assert_eq!(full_entries[511].ofs_in_node, 0);
+
+        // And the tree is still readable through the reader, byte for byte.
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let inode = fs.inode(ino).unwrap();
+        let back = fs.read_all(&inode).unwrap();
+        assert_eq!(back.len(), content.len(), "the length must survive the round trip");
+        for (i, (got, want)) in back.chunks(BLK_SIZE).zip(content.chunks(BLK_SIZE)).enumerate() {
+            assert!(got == want, "block {i} of the file came back different");
+        }
     }
 
     /// `rmdir` is `mkdir` in reverse and reuses the same two helpers, so it also

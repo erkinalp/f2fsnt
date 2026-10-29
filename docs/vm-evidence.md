@@ -6342,3 +6342,49 @@ It also gives the next two experiments, in order of cost:
    removed afterwards).
 2. **Multi-block summary packing** in the writer, which is what a real F2FS volume needs anyway (a full
    segment's SSA is the normal case, not an edge case).
+
+### smss.exe and services.exe run from the F2FS root; the volume mounts read-write
+
+Two defects stood between "drivers load from F2FS" and "a user session", and both were measured on the guest
+rather than reasoned about.
+
+**1. A buffered read that the I/O manager does not copy back.**  `ntdll.dll`'s image-header read arrives as an
+IRP with flags `0x77`: `IRP_BUFFERED_IO` *and* `IRP_PAGING_IO`, where bit `0x40` is then
+`IRP_SYNCHRONOUS_PAGING_IO`.  The completion path reads that bit as `IRP_INPUT_OPERATION` -- the flag that says
+"do not copy `SystemBuffer` back" -- so the caller keeps its own buffer.  Measured with a probe:
+`flags=0x77 sys=0xb2082000 user=0xe110f000`, the driver returned `MZ` (`first=4d5a`) into the system buffer,
+and the kernel's paged-pool buffer stayed zeros; the kernel answered `STATUS_INVALID_IMAGE_NOT_MZ` and
+bugchecked `0x6B`.  The driver now publishes a buffered response to the caller's buffer itself
+(`irp::publish_buffered_output`, called from the read path and from `complete`).
+
+**2. `FileNameInformation` answered as an empty structure.**  `IopQueryNameInternal` appends a filesystem's
+answer to the device name and refuses anything whose first character is not a separator
+(`STATUS_OBJECT_PATH_INVALID`).  This driver served the inode's bare name from `Query::Name`, whose `serve` arm
+encoded an **empty** `NameInformation` -- four zero bytes and `STATUS_SUCCESS`.  Measured with a probe:
+`name query len=26 first=0x5c ... status=0x0 info=4`, the length word only.  The first caller that asks is
+`SeInitializeProcessAuditName` (`ntoskrnl/se/audit.c:153`), which treats the refusal as a kernel bug and hits
+`ASSERT(FALSE)` -- that is where the boot stopped, at `smss.exe`'s creation.  The driver now serves the whole
+volume-relative path (from the create that resolved it, since F2FS has no parent pointer), always starting with
+`\`, and reports the **full** name length even when the copy is truncated -- the I/O manager sizes its retry
+from that field, so a truncated value made it retry with a buffer that was still too small (measured as two
+8-byte queries in a row, `status=0x80000005 info=8`).
+
+**Result, with both fixed** (`serial58.log`, 23,410 serial lines): `smss.exe` is created from
+`/ReactOS/System32/smss.exe` and runs -- its own messages appear (`SMSS:PFILE: ...`) -- then `services.exe`
+runs (`base/system/services/database.c`), so the boot reaches the service control manager.  The volume also
+**mounts read-write**: no `mounting READ-ONLY` line, and the driver serves **207 write requests** in that boot.
+
+The two blockers the same boot names, for the next round:
+
+* `\??\F:\` and `\??\D:\` pagefile creation fails (`C0000013`, `C000007A`) and the user profile cannot be
+  created (`LoadUserProfileW() failed (Error 3)`) because the volume carries only the `REACTOS` tree: the
+  installed layout also has `\Documents and Settings`, `\Program Files`, ... **at the volume root**.  The F2FS
+  image must be built from the whole FAT root, not from `::/REACTOS`.
+* The boot then asserts `OldRefCount < 2500` (`ntoskrnl/mm/ARM3/miarm.h:1730`) right after three writes, the
+  same class of page-lock imbalance Phase C saw when a paging read left the tail of a chunk uninitialised.
+
+The read-write mount needed one more core fix, made in this round: the compacted summary stream of a **full
+segment** spans more than one block (439 entries in the first block, 584 in each later one, out of the 512 a
+segment holds), and `compact_data_summary` only ever emitted one -- so a `sload.f2fs` volume could not be
+checkpointed at all and `mount_and_repair` fell back to read-only.  With multi-block packing, the same sloaded
+image answers `f2fsnt repair`: `nothing to repair; checkpointed clean`, and `f2fsnt check`: `no problems found`.

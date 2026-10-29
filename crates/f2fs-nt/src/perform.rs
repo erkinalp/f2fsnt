@@ -1411,10 +1411,16 @@ pub fn file_facts(
     let name = {
         let mut bytes = Vec::new();
         if inode.ino != mount.root_ino {
+            // **The name starts with a separator**: the I/O manager's name query refuses an answer
+            // whose first character is not one (`STATUS_OBJECT_PATH_INVALID`, `IopQueryNameInternal`),
+            // and the audit path (`SeInitializeProcessAuditName`) turns that status into a kernel
+            // assertion -- measured on the guest when smss.exe was created from this volume.  A handle
+            // opened by something other than `IRP_MJ_CREATE` still answers a path-shaped name.
+            bytes.push(b'/');
             // The name the inode carries, which F2FS stores with the inode.
             bytes.extend_from_slice(&inode.i.i_name[..inode.i.i_namelen as usize]);
         }
-        crate::dirquery::name_utf16(&bytes)
+        crate::serve::path_name(&bytes)
     };
     Ok(crate::serve::FileFacts {
         basic: crate::query::basic(&inode, stored_dos),
@@ -2537,10 +2543,15 @@ mod tests {
         assert_eq!(facts.standard.end_of_file, 0, "a new file is empty");
         assert_eq!(facts.standard.number_of_links, 1);
         assert_eq!(facts.standard.directory, 0, "and it is not a directory");
+        // **The name is a path, so it starts with a separator.**  A bare `facts.bin` is what the
+        // I/O manager's name query refuses with `STATUS_OBJECT_PATH_INVALID`, and the audit path
+        // (`SeInitializeProcessAuditName`) turns that into a kernel assertion -- measured on the
+        // guest when `smss.exe` was created from this volume.  `IRP_MJ_CREATE` replaces this with
+        // the whole resolved path; this is the fallback for a handle that was not opened by path.
         assert_eq!(
             facts.name,
-            crate::dirquery::name_utf16(b"facts.bin"),
-            "the name travels with the inode"
+            crate::dirquery::name_utf16(b"\\facts.bin"),
+            "the name travels with the inode, as a volume-relative path"
         );
     }
 

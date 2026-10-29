@@ -74,6 +74,13 @@ unsafe fn unpack<'a>(irp: Pvoid) -> Option<(&'a mut Irp, &'a mut IoStackLocation
 /// # Safety
 /// The IRP must be live and not yet completed, as it is inside a handler.
 unsafe fn complete(irp: &mut Irp, served: serve::Served) -> NTSTATUS {
+    // **The caller's buffer gets the bytes, not just the system buffer.**  A buffered response whose
+    // IRP also carries a paging bit is not copied back by the I/O manager (see
+    // `irp::publish_buffered_output` for both measurements: the image-header read and the audit name
+    // query that answered `STATUS_OBJECT_PATH_INVALID`).
+    // SAFETY: `served.information` is what the tested layer wrote into `buffer_of`'s buffer, and the
+    // request is live.
+    unsafe { irp::publish_buffered_output(irp, served.information) };
     irp.set_status(served.status);
     irp.set_information(served.information);
     // SAFETY: completing is the last thing a handler does with its IRP, and `IO_NO_INCREMENT` is
@@ -321,10 +328,15 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     if state.volume.mount.is_none() {
         return unsafe { fail(irp, ffi::STATUS_NOT_IMPLEMENTED) };
     }
-    let facts = match crate::perform::file_facts(state, outcome.ino) {
+    let mut facts = match crate::perform::file_facts(state, outcome.ino) {
         Ok(facts) => facts,
         Err(status) => return unsafe { fail(irp, status) },
     };
+    // **The name this handle answers for `FileNameInformation` is the whole path**, because the I/O
+    // manager appends it to the device name and refuses anything that does not start with a
+    // separator.  F2FS has no parent pointer, so the path is taken from the request this create just
+    // resolved -- `perform::resolve` walked it, and `text` is that path.  See `serve::path_name`.
+    facts.name = crate::serve::path_name(text.as_bytes());
     let is_directory = facts.standard.directory != 0;
     // The parent and the last component, because deleting a name and renaming one need the *name*
     // rather than the inode -- and create is the only request that knows it.
@@ -903,6 +915,10 @@ unsafe fn lock_allows(
 static DRIVER_OBJECT: core::sync::atomic::AtomicPtr<c_void> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// One name per mounted volume: `\Device\F2fsVolume0`, `1`, ...  The object manager refuses a
+/// duplicate device name, so the counter is the uniqueness.
+static VOLUME_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Serves `IRP_MJ_READ`.
 ///
 /// The volume device is created with `DO_BUFFERED_IO`, so the I/O manager puts the caller's buffer in
@@ -1023,7 +1039,8 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         }
     }
     note("read: buffered");
-    match crate::perform::read(state, context.ino, offset, buffer) {
+    let result = crate::perform::read(state, context.ino, offset, buffer);
+    match result {
         // **A paging read is satisfied in full, with zeros past end-of-file.**  The memory manager asks
         // for a page-aligned chunk and maps *every* page of it, so a short count would leave the tail of
         // the chunk holding whatever the page allocator returned; its own clamp shortens the MDL, not
@@ -1034,6 +1051,8 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                 buffer[moved..].fill(0);
             }
             // A paging request does not touch the file position (`advance_position` skips paging I/O).
+            // SAFETY: live request, both buffers `length` bytes; see the helper's measurement note.
+            unsafe { irp::publish_buffered_output(irp, length) };
             irp::finish(irp, ffi::STATUS_SUCCESS, length);
             ffi::STATUS_SUCCESS
         }
@@ -1043,6 +1062,8 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             ffi::STATUS_END_OF_FILE
         }
         Ok(read) => {
+            // SAFETY: live request, both buffers `read` bytes; see the helper's measurement note.
+            unsafe { irp::publish_buffered_output(irp, read) };
             // SAFETY: a live request, and the file object is the one this stack location names.
             unsafe { advance_position(stack, irp, offset, read) };
             irp::finish(irp, ffi::STATUS_SUCCESS, read);
@@ -2683,13 +2704,52 @@ unsafe extern "system" fn mount_body(
         return unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) };
     }
     let mut volume: Pvoid = core::ptr::null_mut();
+    // **A volume device needs a name, because the kernel asks for one on every process creation.**
+    // `SeInitializeProcessAuditName` (`ntoskrnl/se/audit.c`) calls `ObQueryNameString(FileObject)` for
+    // the image a process is being created from, and the I/O manager's name query asks the *device*
+    // object for its name first (`IopQueryNameInternal`, `io/iomgr/file.c`).  With an unnamed device
+    // that first query fails, the audit path retries with a bigger buffer, fails again, and hits
+    // `ASSERT(FALSE)` at `audit.c:153` -- measured on the guest as smss.exe's create, the first
+    // process image on this volume, stopping the boot at the debugger prompt.  fastfat names its
+    // volume device for the same reason.
+    let mut name_chars = [0u16; 32];
+    let mut name_len = 0usize;
+    for unit in "\\Device\\F2fsVolume".encode_utf16() {
+        if name_len < name_chars.len() {
+            name_chars[name_len] = unit;
+            name_len += 1;
+        }
+    }
+    let index = VOLUME_INDEX.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut digits = [0u16; 10];
+    let mut digit_count = 0usize;
+    let mut value = index;
+    loop {
+        digits[digit_count] = b'0' as u16 + (value % 10) as u16;
+        digit_count += 1;
+        value /= 10;
+        if value == 0 || digit_count == digits.len() {
+            break;
+        }
+    }
+    while digit_count > 0 && name_len < name_chars.len() {
+        digit_count -= 1;
+        name_chars[name_len] = digits[digit_count];
+        name_len += 1;
+    }
+    let mut device_name = UnicodeString {
+        Length: (name_len * 2) as u16,
+        MaximumLength: (name_len * 2) as u16,
+        Buffer: name_chars.as_mut_ptr(),
+    };
     // SAFETY: the driver object is the one the loader passed, the extension size is the context's,
-    // and a null name means an unnamed device, which is what a volume device is.
+    // the name buffer lives until this call returns and the object manager copies the name, and the
+    // out-parameter is a local.
     let status = unsafe {
         ffi::IoCreateDevice(
             driver,
             core::mem::size_of::<crate::context::DeviceState>() as u32,
-            core::ptr::null_mut(),
+            &raw mut device_name,
             crate::status::FILE_DEVICE_DISK,
             0,
             false,

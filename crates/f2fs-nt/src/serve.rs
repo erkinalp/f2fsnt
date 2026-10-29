@@ -252,7 +252,14 @@ pub fn serve(query: Query, facts: &FileFacts, buffer: &mut [u8]) -> Served {
         Query::Alignment => AlignmentInformation { alignment_requirement: facts.alignment }.encode(),
         Query::Position => PositionInformation { current_byte_offset: facts.position }.encode(),
         Query::EndOfFile => EndOfFileInformation { end_of_file: facts.standard.end_of_file }.encode(),
-        Query::Name => crate::info::NameInformation { file_name: Vec::new() }.encode(),
+        // **The name is variable-length and it is the *whole path*.**  This arm used to encode an
+        // empty `NameInformation` -- four zero bytes and `STATUS_SUCCESS` -- so the I/O manager's name
+        // query read a zero-length name, found no leading separator, and answered
+        // `STATUS_OBJECT_PATH_INVALID`; `SeInitializeProcessAuditName` (`se/audit.c:153`) treats that
+        // status as a kernel bug and asserts, which is where the boot died when `smss.exe` was
+        // created from this volume.  Measured with a probe: the driver served `len=26 first=0x5c`
+        // with `status=0x0 info=4`, i.e. the length word only.
+        Query::Name => return serve_name(&facts.name, buffer),
         // A volume class belongs to `serve_volume`.  This function refuses it rather than
         // answering something of the wrong shape, and the two functions are exact inverses.
         Query::FsSize | Query::FsFullSize | Query::FsVolume | Query::FsAttribute | Query::FsDevice => {
@@ -268,6 +275,31 @@ pub fn serve(query: Query, facts: &FileFacts, buffer: &mut [u8]) -> Served {
     }
     buffer[..bytes.len()].copy_from_slice(&bytes);
     Served::wrote(bytes.len())
+}
+
+/// A volume-relative path as a `FileNameInformation` name: **leading backslash, `\` separators,
+/// UTF-16**.
+///
+/// The I/O manager appends a filesystem's `FileNameInformation` answer to the *device* name, and it
+/// rejects an answer whose first character is not a path separator
+/// (`IopQueryNameInternal`, `ntoskrnl/io/iomgr/file.c`: `LocalFileInfo->FileName[0] !=
+/// OBJ_NAME_PATH_SEPARATOR` returns `STATUS_OBJECT_PATH_INVALID`).  Serving just the inode's own name
+/// -- `smss.exe` -- is therefore wrong even though the inode does carry that much.
+///
+/// Measured: the first caller that asks is the audit name query for a process image
+/// (`SeInitializeProcessAuditName`, `ntoskrnl/se/audit.c:153`), which treats the refusal as a kernel
+/// bug and hits `ASSERT(FALSE)` -- the boot stopped when `smss.exe`, the first process image on this
+/// volume, was created.
+#[must_use]
+pub fn path_name(relative: &[u8]) -> alloc::vec::Vec<u16> {
+    let mut joined = alloc::vec::Vec::with_capacity(relative.len() + 1);
+    if relative.first() != Some(&b'/') {
+        joined.push(b'\\');
+    }
+    for &byte in relative {
+        joined.push(if byte == b'/' { b'\\' } else { byte });
+    }
+    crate::dirquery::name_utf16(&joined)
 }
 
 /// Serves `FileNameInformation`, which truncates rather than refusing.
@@ -287,10 +319,12 @@ pub fn serve_name(name: &[u16], buffer: &mut [u8]) -> Served {
         // Not even the length fits: nothing can be described.
         return Served::needs(4 + name.len() * 2);
     }
-    if buffer.len() < written {
-        return Served::needs(4 + name.len() * 2);
-    }
-    buffer[..4].copy_from_slice(&((take * 2) as u32).to_le_bytes());
+    // **The length word describes the whole name even when the copy is truncated.**  The I/O
+    // manager sizes its retry from this field (`IopQueryNameInternal`: `*ReturnLength +=
+    // LocalFileInfo->FileNameLength`), so a truncated length makes it retry with a buffer that is
+    // still too small; measured as two 8-byte queries in a row (`status=0x80000005 info=8`) and then
+    // the audit assertion.
+    buffer[..4].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
     for (i, unit) in name.iter().take(take).enumerate() {
         buffer[4 + i * 2..4 + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
     }
@@ -333,6 +367,43 @@ mod tests {
 
     /// A buffer that fits gets the structure and a byte count; one that does not gets nothing,
     /// a warning, and the size to retry with.
+    #[test]
+    fn the_name_class_serves_the_whole_path_not_an_empty_structure() {
+        // Measured: the driver answered `status=0x0 info=4` for a 26-unit name, because this class
+        // was encoded as an empty fixed structure.  The kernel's name query then saw a zero-length
+        // name and answered STATUS_OBJECT_PATH_INVALID, which the audit path asserts on.
+        let mut facts = facts();
+        facts.name = path_name(b"/ReactOS/System32/smss.exe");
+        let mut buffer = [0u8; 128];
+        let served = serve(Query::Name, &facts, &mut buffer);
+        assert_eq!(served.status, status::STATUS_SUCCESS);
+        assert_eq!(served.information as usize, 4 + facts.name.len() * 2);
+        assert_eq!(buffer[0..4], ((facts.name.len() * 2) as u32).to_le_bytes());
+        assert_eq!(buffer[4], u16::from(b'\\') as u8);
+        assert_eq!(buffer[5], 0);
+        // A buffer with room for a prefix gets a truncated name and the overflow status, which is
+        // this class's contract.
+        let mut small = [0u8; 10];
+        let truncated = serve(Query::Name, &facts, &mut small);
+        assert_eq!(truncated.status, status::STATUS_BUFFER_OVERFLOW);
+        assert_eq!(truncated.information as usize, 10);
+        assert_eq!(small[4], u16::from(b'\\') as u8);
+        // The length word still describes the WHOLE name: the I/O manager sizes its retry from it.
+        assert_eq!(small[0..4], ((facts.name.len() * 2) as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn a_file_name_answer_starts_with_a_separator_and_is_volume_relative() {
+        // The I/O manager rejects an answer whose first character is not a separator, so the name
+        // this driver serves must always begin with one.
+        assert_eq!(path_name(b"/ReactOS/System32/smss.exe"), crate::dirquery::name_utf16(b"\\ReactOS\\System32\\smss.exe"));
+        // A path already carrying the leading separator does not get a second one.
+        assert_eq!(path_name(b"ReactOS/smss.exe"), crate::dirquery::name_utf16(b"\\ReactOS\\smss.exe"));
+        // The volume root is a single separator.
+        assert_eq!(path_name(b"/"), crate::dirquery::name_utf16(b"\\"));
+        assert_eq!(path_name(b""), crate::dirquery::name_utf16(b"\\"));
+    }
+
     #[test]
     fn a_fixed_class_is_all_or_nothing() {
         let facts = facts();
@@ -420,7 +491,11 @@ mod tests {
         let served = serve_name(name, &mut small);
         assert_eq!(served.status, status::STATUS_BUFFER_OVERFLOW);
         assert_eq!(served.information, 24, "the bytes written, not the bytes wanted");
-        assert_eq!(&small[..4], &20u32.to_le_bytes());
+        // **The length word is the whole name, not what was copied.**  The I/O manager sizes its
+        // retry from it, so a truncated value makes the retry too small -- measured as two 8-byte
+        // name queries in a row followed by the audit assertion.  `information` is what says how
+        // much of the name is in this buffer.
+        assert_eq!(&small[..4], &((name.len() * 2) as u32).to_le_bytes());
         assert_eq!(&small[4..6], &name[0].to_le_bytes());
         assert_eq!(&small[22..24], &name[9].to_le_bytes());
 
@@ -430,7 +505,7 @@ mod tests {
         let mut odd_tail = vec![0xAAu8; 31];
         let served = serve_name(name, &mut odd_tail);
         assert_eq!(served.information, 30, "13 characters and the length word");
-        assert_eq!(&odd_tail[..4], &26u32.to_le_bytes());
+        assert_eq!(&odd_tail[..4], &((name.len() * 2) as u32).to_le_bytes());
         assert_eq!(odd_tail[30], 0xAA, "the byte that could not hold half a character");
 
         // An *odd* buffer must not split a character.  Five bytes is the length word and one
@@ -441,7 +516,13 @@ mod tests {
         let served = serve_name(name, &mut odd);
         assert_eq!(served.status, status::STATUS_BUFFER_OVERFLOW);
         assert_eq!(served.information, 4, "the length word, and nothing else");
-        assert_eq!(&odd[..4], &0u32.to_le_bytes(), "the name is empty, not halved");
+        // No character was copied, but the length word still describes the whole name: the caller
+        // sizes its retry from it, which is the whole point of reporting it here.
+        assert_eq!(
+            &odd[..4],
+            &((name.len() * 2) as u32).to_le_bytes(),
+            "the length word describes the whole name even when nothing was copied"
+        );
         assert_eq!(odd[4], 0xAA, "and the spare byte is untouched");
 
         // Six bytes holds exactly one character, which is where the boundary is.
@@ -449,7 +530,7 @@ mod tests {
         let served = serve_name(name, &mut six);
         assert_eq!(served.status, status::STATUS_BUFFER_OVERFLOW);
         assert_eq!(served.information, 6, "one character: four for the length, two for it");
-        assert_eq!(&six[..4], &2u32.to_le_bytes());
+        assert_eq!(&six[..4], &((name.len() * 2) as u32).to_le_bytes());
 
         // And a buffer too small for even the length word writes nothing.
         let mut tiny = vec![0xAAu8; 3];

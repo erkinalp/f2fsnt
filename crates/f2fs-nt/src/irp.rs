@@ -794,6 +794,11 @@ pub const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
 /// `IRP_BUFFERED_IO`: the request's data is in `AssociatedIrp.SystemBuffer`.
 pub const IRP_BUFFERED_IO: u32 = 0x10;
 
+/// `IRP_INPUT_OPERATION`, or `IRP_SYNCHRONOUS_PAGING_IO` for a paging request: the same bit means
+/// different things depending on [`crate::measured::IRP_PAGING_IO`].  On a write it says the data
+/// comes *in* from the caller; on a paging request it asks for synchronous I/O.
+pub const IRP_INPUT_OPERATION: u32 = 0x40;
+
 /// Whether the driver should call `IoCompleteRequest` for a finished request.
 ///
 /// Two reasons not to: the handler said the request is still pending, or the caller marked it
@@ -845,22 +850,57 @@ pub const fn completes_itself(major: u8) -> bool {
 /// one taken: do not complete what the caller marked, on either kernel.
 pub const IRP_DEFER_IO_COMPLETION: u32 = 0x0800;
 
-/// The caller's buffer for a request, chosen by **which field the I/O manager filled**, not by which
-/// happens to be non-null.
+/// **Copy a buffered response's bytes to the caller when the I/O manager will not.**
 ///
-/// The first version of this function preferred `UserBuffer`, on the reasoning that it is set for an
-/// unbuffered request.  That is half true and the wrong half: for a **buffered** request the I/O
-/// manager sets *both* -- `Irp->UserBuffer = OutputBuffer` alongside the allocated
-/// `AssociatedIrp.SystemBuffer` and `Flags = IRP_BUFFERED_IO`
-/// (`ntoskrnl/io/iomgr/iofunc.c:542-548`, reactos 0.4.16) -- and it copies `SystemBuffer` back to
-/// the caller on completion.  So a handler that preferred `UserBuffer` wrote the user's address
-/// directly, the copy-back delivered whatever `SystemBuffer` happened to contain, and the caller saw
-/// the right *length* of stale memory.  That is exactly what the guest reported: correct `n`, contents
-/// that were mostly zeros, and different contents on different boots.
+/// ReactOS builds some requests with `IRP_BUFFERED_IO` set together with bits whose meaning depends
+/// on `IRP_PAGING_IO`: bit `0x40` is `IRP_INPUT_OPERATION` for an ordinary request (the data comes
+/// *in* from the caller, as for a write) and `IRP_SYNCHRONOUS_PAGING_IO` for a paging one (the data
+/// goes *out*).  The completion path reads the bit as `IRP_INPUT_OPERATION` and therefore skips its
+/// `SystemBuffer` -> `UserBuffer` copy -- so the caller keeps whatever its buffer already held.
 ///
-/// This driver's volume device is created with `DO_BUFFERED_IO` (`dispatch.rs`, `or_flags`), so
-/// `IRP_BUFFERED_IO` is the normal case here and `SystemBuffer` is the buffer.  The fallbacks are kept
-/// because the function is general: a request without the flag has no system buffer to point at.
+/// Measured twice on the guest, in the same boot:
+///
+/// * `ntdll.dll`'s image-header read (8192 bytes at offset 0, flags `0x77`): the driver wrote `MZ`
+///   into `SystemBuffer` (0xb2082000) and the caller's paged-pool buffer (0xe110f000) stayed zeros,
+///   so the kernel rejected the image with `STATUS_INVALID_IMAGE_NOT_MZ` and bugchecked `0x6B`.
+/// * the audit name query for `smss.exe`: the driver wrote `\ReactOS\System32\smss.exe` into
+///   `SystemBuffer`, the kernel read its own buffer, found no leading separator, and answered
+///   `STATUS_OBJECT_PATH_INVALID` -- which `SeInitializeProcessAuditName` (`se/audit.c:153`) treats as
+///   a kernel bug and asserts on.
+///
+/// Copying here is harmless when the I/O manager also copies -- the bytes are identical -- and it is
+/// what makes a buffered response's caller see its data.  A request that really carries input (a
+/// non-paging `IRP_INPUT_OPERATION`, i.e. a write) is left alone: its data flows the other way.
+///
+/// # Safety
+/// `irp` must be a live request whose two buffers are `length` bytes.
+pub unsafe fn publish_buffered_output(irp: &Irp, length: usize) {
+    if length == 0 {
+        return;
+    }
+    let flags = irp.flags();
+    if flags & IRP_BUFFERED_IO == 0 {
+        return;
+    }
+    if flags & crate::measured::IRP_PAGING_IO == 0 && flags & IRP_INPUT_OPERATION != 0 {
+        return;
+    }
+    let system = irp.system_buffer().cast::<u8>();
+    let user = irp.user_buffer().cast::<u8>();
+    if system.is_null() || user.is_null() || core::ptr::eq(system, user) {
+        return;
+    }
+    // SAFETY: the caller states both buffers are `length` bytes; they are distinct and non-null here.
+    unsafe { core::ptr::copy_nonoverlapping(system, user, length) };
+}
+
+/// The buffer a request names, as a mutable slice: `SystemBuffer` when `IRP_BUFFERED_IO` is set (the
+/// normal case for this driver's volume device, which is created with `DO_BUFFERED_IO`), otherwise the
+/// caller's buffer or the `MDL`'s system address.
+///
+/// The precedence is measured, not assumed: an earlier version preferred `UserBuffer`, and the guest
+/// reported the right length of stale memory -- `SystemBuffer` is what the I/O manager copies back
+/// from, so writing anywhere else is invisible.  See `buffer_source`.
 ///
 /// # Safety
 /// The caller guarantees `length` writable bytes at whichever pointer is returned.
