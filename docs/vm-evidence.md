@@ -5896,15 +5896,21 @@ I/O never noticed.
   overwritten, and the guest crashed again.  `inode.rs` now has a test that fails if an FCB write touches any
   of the three section pointers.
 
+**The image path, and an assertion that was ours.**  Mapping the 304 KiB probe as `SEC_IMAGE` first tripped
+`ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount` (`mm/ARM3/miarm.h:1730`), which looked like a
+kernel defect and was recorded as one.  It was not: the page-in asks for a **page-aligned chunk** (64 KiB on
+this kernel) and maps every page of it, and this driver answered a request that ended past end-of-file with a
+**short count** -- the tail of the chunk kept whatever the page allocator returned, and the memory manager
+re-locked the same pages until the reference-count sanity check fired.  A paging read is now satisfied in
+full, with the bytes past end-of-file written as zeros; the next round mapped the image and read its `MZ`
+header (`RW ok stage=section-image ... the image maps and starts with MZ`, `ok=44 failed=0`, run
+`2026-10-29T053947Z`).  The lesson is the project's oldest one: the assertion was in the kernel, and the
+cause was in the driver.
+
 **Honest limits, measured.**  `section: live-at-close=1` appears for every mapped inode: the legacy memory
 manager keeps `DataSectionObject` after the last close, so the inode block (section pointers, FCB header,
 resource) is **not freed** -- it is kept and the trace reads `section: leaked-block`.  Freeing there would be
 a use-after-free in the memory manager, and one non-paged block per mapped inode is the cheaper error.
-**Image sections are not measured**: mapping the 304 KiB probe as `SEC_IMAGE` reaches the image path and
-trips `ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount` (`mm/ARM3/miarm.h:1730`) -- the
-probe carries the reason in a comment, and it is a kernel-side finding to isolate, not a filesystem verdict.
-The stage was removed from the probe rather than left failing, so the round's verdict is about what was
-measured.
 
 **Page size.**  Nothing in the paging path assumes 4096-byte pages: a request is a byte range and the disk
 unit is F2FS's 4 KiB block, so a host with 16 KiB pages (Apple Silicon-class, or a Windows target built that

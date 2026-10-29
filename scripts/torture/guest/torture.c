@@ -1984,13 +1984,51 @@ static void rw_exercise(const wchar_t *dst)
         }
     }
 
-    /* 16c. **An image section** -- `CreateFileMapping(..., PAGE_EXECUTE_READ, SEC_IMAGE, ...)` on a PE
-     * copied to the volume -- is NOT run yet: on this guest kernel it reaches the memory manager's image
-     * path and trips `ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount`
-     * (`ntoskrnl/mm/ARM3/miarm.h:1730`, a debug-build assertion; the serial log shows it after the copy
-     * of the 304 KiB probe).  That is a kernel-side finding to isolate, not a filesystem behaviour this
-     * stage can pass or fail, so it is recorded in `docs/vm-evidence.md` and the data-mapping rows above
-     * are the measurement. */
+    /* 16c. **An image section**: the probe's own PE, copied to the volume and mapped the way a loader
+     * maps an executable.  `CreateFileMapping` with `SEC_IMAGE` (0x01000000) has the memory manager
+     * parse the PE through the same `SectionObjectPointer` a data mapping uses, and `MapViewOfFile`
+     * faults the image's pages in through this driver.  This is the shape a boot needs: nothing on the
+     * volume can be executed or loaded as a DLL without it.  The handle is opened `GENERIC_EXECUTE` as
+     * well, because `MmCreateSection` asks for `MmMakeFileAccess[PAGE_EXECUTE_READ]`, which includes
+     * `FILE_EXECUTE`; a read-only handle answers `STATUS_ACCESS_DENIED` (win32 5) before the section is
+     * attempted. */
+    {
+        wchar_t exe_dst[PATH_CAP];
+        join_path(exe_dst, PATH_CAP, dst, "rw/image.exe", 2);
+        if (!CopyFileW(L"C:\\TORTURE.EXE", exe_dst, FALSE)) {
+            rw_note(0, "section-setup", "rw/image.exe", "cannot copy the probe",
+                    (DWORD)GetLastError());
+        } else {
+            HANDLE ih = CreateFileW(exe_dst, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ, NULL,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (ih == INVALID_HANDLE_VALUE) {
+                rw_note(0, "section-image", "rw/image.exe", "cannot open the copy",
+                        (DWORD)GetLastError());
+            } else {
+                HANDLE im = CreateFileMappingW(ih, NULL, PAGE_EXECUTE_READ, 0, 0, NULL);
+                if (im == NULL) {
+                    rw_note(0, "section-image", "rw/image.exe", "SEC_IMAGE mapping refused",
+                            (DWORD)GetLastError());
+                } else {
+                    const unsigned char *pe = (const unsigned char *)MapViewOfFile(im, FILE_MAP_READ,
+                                                                                  0, 0, 0);
+                    if (pe == NULL) {
+                        rw_note(0, "section-image", "rw/image.exe", "image view refused",
+                                (DWORD)GetLastError());
+                    } else {
+                        int ok = pe[0] == 'M' && pe[1] == 'Z';
+                        rw_note(ok, "section-image", "rw/image.exe",
+                                ok ? "the image maps and starts with MZ"
+                                   : "the image view does not start with MZ",
+                                0);
+                        UnmapViewOfFile((LPCVOID)pe);
+                    }
+                    CloseHandle(im);
+                }
+                CloseHandle(ih);
+            }
+        }
+    }
 
 cleanup:
     /* The directory goes too, so the volume's contents are what the copy's verification expects.

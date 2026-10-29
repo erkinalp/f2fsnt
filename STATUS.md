@@ -19,7 +19,7 @@ not, and how each claim is checked.
 | Hard links a file | **host- and oracle-tested only**: `FileLinkInformation` adds a second dentry for the same inode and raises `i_links`, the shape the Linux driver writes.  `a_hard_link_reproduces_the_shape_sload_writes` takes a `sload.f2fs`-made volume, removes one name, re-links it through our writer and requires `fsck.f2fs` to accept the result.  No guest has created one |
 | Renames a name | **host-tested only**: `FileRenameInformation` moves a dentry, refuses a collision the caller did not ask to replace, and replaces in one writer session when it did.  No guest has run `ren` or `move`, so the served path has no boot behind it |
 | **Enforces byte-range locks** | VM: the guest's own `LockFileEx`/`UnlockFileEx` stage is **eight rows, all ok** (`RW-SUMMARY ok=41 failed=0`, run `2026-10-29T042757Z`): the holder reads its own range; **another process** is refused `ERROR_LOCK_VIOLATION` for both a read and a write over the locked range; the same read outside the range is allowed; after `UnlockFileEx` it is allowed; an exclusive request over a shared lock is refused; and closing the holder releases the range.  `IRP_MJ_LOCK_CONTROL` reaches `FsRtlProcessFileLock`, the `FILE_LOCK` is per inode, and read/write consult `FsRtlFastCheckLockForRead`/`ForWrite` |
-| **Memory-maps a file through NT (data sections)** | VM: the guest's own stage 16 is **two rows, both ok** (`RW-SUMMARY ok=43 failed=0`, run `2026-10-29T052911Z`): `CreateFileMapping(PAGE_READONLY)` + `MapViewOfFile` reads the 16 KiB file through the mapping and `memcmp` says the view **matches the file byte for byte**; a `PAGE_READWRITE` view writes through, `FlushViewOfFile` writes the page back, and the file is still 16384 bytes with the mapped byte changed and a read outside the touched page unchanged.  17/17 files in and out, `fsck.f2fs` state 105 with every check `[Ok]`, `f2fsnt check` no problems |
+| **Memory-maps a file and an image through NT** | VM: the guest's own stage 16 is **two rows, both ok** (`RW-SUMMARY ok=43 failed=0`, run `2026-10-29T052911Z`): `CreateFileMapping(PAGE_READONLY)` + `MapViewOfFile` reads the 16 KiB file through the mapping and `memcmp` says the view **matches the file byte for byte**; a `PAGE_READWRITE` view writes through, `FlushViewOfFile` writes the page back, and the file is still 16384 bytes with the mapped byte changed and a read outside the touched page unchanged; and **the probe's own PE, copied to the volume, is mapped `SEC_IMAGE`** -- the shape the loader uses for an executable or DLL -- and its view starts with `MZ` (`RW-SUMMARY ok=44 failed=0`, run `2026-10-29T053947Z`).  17/17 files in and out, `fsck.f2fs` state 105 with every check `[Ok]`, `f2fsnt check` no problems |
 | Deletes by name | VM: `DeleteFile` -- class 35 answered, an `IRP_MJ_SET_INFORMATION` produced, the name gone from the extracted partition, volume clean |
 | ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
 | Security requests are checked by the kernel | `IRP_MJ_QUERY/SET_SECURITY` call `SeAccessCheck` with the mask the request names; the driver image imports it on both targets (17 imports) |
@@ -61,9 +61,12 @@ measured contracts had to be met, each found by a guest failure rather than by r
 
 Honest limits:
 
-* **Image sections are not measured.**  Mapping a 304 KiB PE reaches the memory manager's image path and
-  trips `ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount` (`mm/ARM3/miarm.h:1730`) on this
-  debug kernel -- a kernel-side finding, recorded in `docs/vm-evidence.md`, not a filesystem behaviour.
+* **Image sections are measured, and the assertion they first hit was ours.**  Mapping a 304 KiB PE used to
+  trip `ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount` (`mm/ARM3/miarm.h:1730`); the cause
+  was a **short paging read** -- the page-in asks for a page-aligned chunk and maps every page of it, and a
+  short count left the tail of the chunk uninitialised and the memory manager re-locking pages.  A paging read
+  is now satisfied in full with zeros past end-of-file, and the image maps (`stage=section-image ... the image
+  maps and starts with MZ`).
 * **A mapped inode's block is leaked on 0.4.16.**  `DataSectionObject` can still be non-null at the last
   close (measured `section: live-at-close=1`), so the block -- section pointers, FCB header, resource -- is
   kept rather than freed under the memory manager; the trace says `section: leaked-block`.

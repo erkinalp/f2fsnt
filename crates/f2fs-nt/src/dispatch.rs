@@ -714,19 +714,28 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
-    if irp.flags() & crate::measured::IRP_PAGING_IO != 0 {
-    }
-        note("read: buffered");
-match crate::perform::read(state, context.ino, offset, buffer) {
+    let paging = irp.flags() & crate::measured::IRP_PAGING_IO != 0;
+    note("read: buffered");
+    match crate::perform::read(state, context.ino, offset, buffer) {
+        // **A paging read is satisfied in full, with zeros past end-of-file.**  The memory manager asks
+        // for a page-aligned chunk and maps *every* page of it, so a short count would leave the tail of
+        // the chunk holding whatever the page allocator returned; its own clamp shortens the MDL, not
+        // the request.  Zero-filling the tail is what makes a mapped file's last page read as zeros --
+        // and it is measured: the mapped view and the image section both read through this arm.
+        Ok(moved) if paging => {
+            if moved < length {
+                buffer[moved..].fill(0);
+            }
+            // A paging request does not touch the file position (`advance_position` skips paging I/O).
+            irp::finish(irp, ffi::STATUS_SUCCESS, length);
+            ffi::STATUS_SUCCESS
+        }
         Ok(0) => {
             // Nothing moved, so the position stands -- an EOF read neither rewinds nor advances it.
             irp::finish(irp, ffi::STATUS_END_OF_FILE, 0);
             ffi::STATUS_END_OF_FILE
         }
         Ok(read) => {
-            if irp.flags() & crate::measured::IRP_PAGING_IO != 0 {
-                let first = buffer.first().copied().unwrap_or(0);
-            }
             // SAFETY: a live request, and the file object is the one this stack location names.
             unsafe { advance_position(stack, irp, offset, read) };
             irp::finish(irp, ffi::STATUS_SUCCESS, read);

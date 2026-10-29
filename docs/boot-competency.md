@@ -236,9 +236,14 @@ ordinary handle.  `RW-SUMMARY ok=43 failed=0`, 17/17 files in and out, `fsck.f2f
 | the inode block's `ERESOURCE` initialised **once** and 8-byte aligned | `ExInitializeResourceLite` inserts into a global list (`ex/resource.c:1598`); a second insert corrupts it and a token's deletion fast-fails (`0x139`, `FAST_FAIL_CORRUPT_LIST_ENTRY`) |
 | FCB fields written at `FCB_OFFSET + field`, not at the block base | the node type lands in `DataSectionObject` and the close crashes in `ExDeleteResourceLite` |
 
-Honest limits are in `STATUS.md`: image sections are not measured (the image path trips an ARM3 assertion on
-this debug kernel -- see `docs/vm-evidence.md`), a mapped inode's block is leaked rather than freed because
-`DataSectionObject` can still be live at the last close, and the cache manager half of Phase C is untouched.
+Image sections are measured too: the probe copies its own PE to the volume, maps it `SEC_IMAGE` and reads the
+view's `MZ` header (`ok=44`).  The assertion that path first hit turned out to be **ours**: a short paging read
+left the tail of the memory manager's page-aligned chunk uninitialised and it re-locked pages until
+`ASSERT(OldRefCount < 2500)` fired, so a paging read is now satisfied in full with zeros past end-of-file.
+
+Honest limits are in `STATUS.md`: a mapped inode's block is leaked rather than freed because `DataSectionObject`
+can still be live at the last close, and the cache manager half of Phase C (`CcInitializeCacheMap`, cached
+paths, the flush chain, `FILE_WRITE_THROUGH` as a range flush, the stream registry) is untouched.
 
 ## Phase D -- the boot itself
 
