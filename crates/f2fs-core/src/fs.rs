@@ -819,6 +819,23 @@ impl<'d> F2fs<'d> {
         }
     }
 
+    /// [`lookup_inode`](Self::lookup_inode) with NT's case-insensitive matching.
+    ///
+    /// NT file systems match names case-insensitively and preserve the on-disk case; a driver that
+    /// only matches exactly fails an open whose path is spelled differently from the directory
+    /// entry.  Measured on the guest: a system root whose tree carries `REACTOS`/`system32` is
+    /// opened by ReactOS as `ReactOS`/`System32`, `ZwOpenFile` returns
+    /// `STATUS_OBJECT_NAME_NOT_FOUND` for files that are on the volume, and the boot stops.
+    ///
+    /// # Errors
+    /// Corruption and I/O errors.
+    pub fn lookup_inode_ci(&self, dir: &Inode, name: &[u8]) -> Result<Option<Inode>> {
+        match self.lookup(dir, name, true)? {
+            None => Ok(None),
+            Some(ino) => Ok(Some(self.inode(ino)?)),
+        }
+    }
+
     /// Walks an absolute, `/`-separated path from the root.
     ///
     /// # Errors
@@ -828,6 +845,24 @@ impl<'d> F2fs<'d> {
         for comp in path.split('/').filter(|c| !c.is_empty()) {
             let next = self
                 .lookup(&cur, comp.as_bytes(), false)?
+                .ok_or(Error::NotFound)?;
+            cur = self.inode(next)?;
+        }
+        Ok(cur)
+    }
+
+    /// [`lookup_path`](Self::lookup_path) with NT's case-insensitive matching.
+    ///
+    /// This is the walk a Windows caller expects: every component is matched exactly first and, if
+    /// that misses, case-insensitively, with the stored name left untouched.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if a component does not exist.
+    pub fn lookup_path_ci(&self, path: &str) -> Result<Inode> {
+        let mut cur = self.inode(self.root_ino())?;
+        for comp in path.split('/').filter(|c| !c.is_empty()) {
+            let next = self
+                .lookup(&cur, comp.as_bytes(), true)?
                 .ok_or(Error::NotFound)?;
             cur = self.inode(next)?;
         }

@@ -143,7 +143,7 @@ pub fn resolve(volume: &VolumeContext, path: &str) -> core::result::Result<(Pres
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
     let fs = mount.open()?;
-    match fs.lookup_path(path) {
+    match fs.lookup_path_ci(path) {
         Ok(inode) => Ok((
             if inode.is_dir() { Presence::Directory } else { Presence::File },
             inode.ino,
@@ -393,7 +393,7 @@ pub fn rename(
     // clears the flag, and overwriting anyway would destroy a file the caller never named.
     let target_exists = with_view(state, |fs| {
         let parent = fs.inode(new_parent).map_err(map_error)?;
-        Ok(fs.lookup_inode(&parent, new_name).map_err(map_error)?.is_some())
+        Ok(fs.lookup_inode_ci(&parent, new_name).map_err(map_error)?.is_some())
     })?;
     trace_num("rename: target_exists", u32::from(target_exists));
     if target_exists && !replace_if_exists {
@@ -449,7 +449,7 @@ pub fn link(
     // existence is knowable, and it is the same one `rename` makes before deciding whether to replace.
     let exists = with_view(state, |fs| {
         let parent = fs.inode(new_parent).map_err(map_error)?;
-        Ok(fs.lookup_inode(&parent, new_name).map_err(map_error)?.is_some())
+        Ok(fs.lookup_inode_ci(&parent, new_name).map_err(map_error)?.is_some())
     })?;
     if exists {
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
@@ -1041,7 +1041,7 @@ pub fn remove(
         let parent = with_view(state, |fs| fs.inode(parent_ino).map_err(map_error))?;
         // The lookup yields the inode number; the inode itself is what carries the mode.
         let found = with_view(state, |fs| {
-            let ino = fs.lookup(&parent, name, false).map_err(map_error)?;
+            let ino = fs.lookup(&parent, name, true).map_err(map_error)?;
             match ino {
                 Some(ino) => Ok(Some(fs.inode(ino).map_err(map_error)?)),
                 None => Ok(None),
@@ -1063,7 +1063,7 @@ pub fn remove(
     // that is absent is not a directory, so it takes the file path and reports `NotFound` as before.
     let is_directory = with_view(state, |fs| {
         let parent = fs.inode(parent_ino).map_err(map_error)?;
-        let child = fs.lookup_inode(&parent, name).map_err(map_error)?;
+        let child = fs.lookup_inode_ci(&parent, name).map_err(map_error)?;
         Ok(child.is_some_and(|inode| inode.is_dir()))
     })?;
     if is_directory {
@@ -1219,7 +1219,7 @@ pub fn create(
     // The parent, which must be a directory and must exist.
     let parent = {
         let fs = mount.open()?;
-        let parent = match fs.lookup_path(parent_path) {
+        let parent = match fs.lookup_path_ci(parent_path) {
             Ok(inode) => inode,
             Err(Error::NotFound) => return Err(status::STATUS_OBJECT_PATH_NOT_FOUND),
             Err(error) => return Err(map_error(error)),
@@ -1234,7 +1234,7 @@ pub fn create(
     if step == Step::Open {
         let ino = {
             let fs = mount.open()?;
-            fs.lookup_path(path).map_err(map_error)?.ino
+            fs.lookup_path_ci(path).map_err(map_error)?.ino
         };
         return Ok(Outcome { ino, action });
     }

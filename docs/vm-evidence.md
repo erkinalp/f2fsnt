@@ -6279,3 +6279,34 @@ root is genuinely being used.  Two gaps, both named by the log:
    like name characters), reached from `IopLoadDriver -> ZwOpenFile`.  A failed create must leave the parse
    context untouched; the fault is the next thing to measure, and it may be a consequence of the same failed
    create path (the guest stops in the debugger with `Press q to abort, any other key to continue`).
+
+### Case-insensitive lookup lands, and the boot moves to ntdll's image section
+
+NT matches names case-insensitively and preserves the on-disk spelling.  The driver did not:
+`perform::resolve` walked with `lookup_path`, which is exact, so a system root whose tree carries
+`REACTOS`/`system32` could not be opened as `ReactOS`/`System32`.  The core already had the machinery
+(`F2fs::lookup(dir, name, case_insensitive)` with a linear `find_ci` fallback) but the path walkers did not
+use it.  `F2fs::lookup_inode_ci` and `F2fs::lookup_path_ci` were added, every driver-side walk now uses them,
+and a host test proves both halves: the folded walk finds `REACTOS` as `ReactOS`/`reactos`, the exact walk
+still does not, and the inode keeps its stored name.
+
+**Measured effect on the boot** (same fixture, new `f2fs.sys` on the volume): the boot now gets past driver
+loading and into user-mode initialisation.  The serial shows the drivers that used to fail being opened and
+read from the F2FS root, `KDB: KDBinit executed`, then:
+
+```
+f2fs.sys: create resolved text='/ReactOS/System32/ntdll.dll' disposition=1
+f2fs.sys: create completing ino=765 action=1
+f2fs.sys: read length=8192 offset=0 ... read: done
+(ntoskrnl/mm/ARM3/sysldr.c:2785) ZwCreateSection failed with status 0xc000012f
+*** Fatal System Error: 0x0000006b  (0xC000012F, 3, 0, 0)
+   Frames: PsLocateSystemDll (ps/psmgr.c:241) <- IoInitSystem (io/iomgr/iomgr.c:637)
+           <- Phase1InitializationDiscard (ex/init.c:1849)
+```
+
+`0xC000012F` is **`STATUS_INVALID_IMAGE_NOT_MZ`**: creating the image section for `ntdll.dll` read a header that
+did not start with `MZ`.  The volume is fine -- `f2fsnt stat` puts `ntdll.dll` at **ino 765**, the create's
+own trace says `ino=765`, and `f2fsnt cat` returns `MZ\x90\x00` -- so the file was found (the fold works) and
+the volume holds the right bytes; the header the memory manager read through the section did not.  The next
+measurement is that read: the paging path's bytes for ino 765 offset 0 (the driver logs the request but not
+its content), and whether the read-only mount or the cache map's `ValidDataLength` zeroes the prototype page.

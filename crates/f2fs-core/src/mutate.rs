@@ -5138,6 +5138,33 @@ mod tests {
         assert_eq!(fs.lookup_path("/grow.bin").expect("lookup").ino, ino);
     }
 
+    /// **NT matches names case-insensitively and keeps the stored spelling.**  A driver that only
+    /// matches exactly cannot open a file whose path is spelled differently from the directory
+    /// entry -- measured on the guest as `STATUS_OBJECT_NAME_NOT_FOUND` for `\ReactOS\System32\...`
+    /// on a volume that carries `REACTOS\system32\...`, which stopped a system-root boot.  The
+    /// folded walk must find it, and the exact walk must still not.
+    #[test]
+    fn the_folded_walk_finds_a_name_the_exact_walk_misses() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"REACTOS", b"x").unwrap();
+        w.commit().unwrap();
+
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        assert_eq!(fs.lookup_path_ci("/ReactOS").expect("folded").ino, ino);
+        assert_eq!(fs.lookup_path_ci("/reactos").expect("folded").ino, ino);
+        assert_eq!(fs.lookup_path_ci("/REACTOS").expect("exact still works").ino, ino);
+        assert!(
+            fs.lookup_path("/ReactOS").is_err(),
+            "the exact walk stays exact, or the test proves nothing"
+        );
+        // The stored name keeps its spelling.
+        let dir = fs.inode(3).unwrap();
+        let found = fs.lookup_inode_ci(&dir, b"ReAcToS").expect("fold").expect("found");
+        assert_eq!(found.ino, ino);
+        assert_eq!(&found.i.i_name[..found.i.i_namelen as usize], b"REACTOS");
+    }
+
     /// Converting keeps the bytes the file already had when the write only *extends* it.
     #[test]
     fn converting_keeps_the_content_it_had() {
