@@ -6153,3 +6153,50 @@ Next measurements, in order:
 3. Check whether the HAL's `x86BiosInitializeBios` runs at all in our boot (its own trace line
    `*x86BiosMemoryMapping:` should appear on COM1 once KdInit is up, which it is not -- so read the HAL's
    init order against the loader block's config tree instead).
+
+### The loader/kernel ABI was the bugcheck, and the kernel now boots from F2FS
+
+The `0xf000ff53` pointer was not a HAL problem.  The f2fs-capable FreeLoader comes from the LiberNT
+(`main-nt10`) tree, whose `CMakeLists.txt` derives `REACTOS_TARGET_NTDDI` from `REACTOS_TARGET_NT` and
+defaults it to **`0x0A000010`** (Windows 10).  Every freeldr object is therefore compiled with
+`-DNTDDI_VERSION=0x0A000010`, and `LOADER_PARAMETER_BLOCK` grows the Windows 7/8/10 prefix fields
+(`OsMajorVersion`, `Size`, `EarlyLaunchListHead`, `CoreExtensionsDriverListHead`) that the installed
+**0.4.16** kernel (NT 5.2 headers) does not read.  The loader wrote one layout and the kernel read another,
+so every field after the prefix was shifted -- `NlsData` landed on garbage, `RtlInitCodePageTable` faulted at
+`0xf000ff53`, and the kernel bugchecked before `KdInit`.
+
+**The fix is one build variable.**  A second tree copy (`/home/erkinalp/libernt-src`, writable) configured
+with `-DREACTOS_TARGET_NT=0x502` builds the same loader with NT 5.2 headers, where the fork's
+`LOADER_PARAMETER_BLOCK` is field-for-field identical to 0.4.16's (`sdk/include/reactos/arc/arc.h`, compared
+line by line: the `#if (NTDDI_VERSION >= NTDDI_WIN7)` gates and the `I386_LOADER_BLOCK` union member make the
+i386 layout equal).  Build:
+
+```sh
+cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=.../toolchain-gcc.cmake -DARCH=i386 \
+      -DCMAKE_BUILD_TYPE=Release -DREACTOS_TARGET_NT=0x502 <libernt-src>
+ninja boot/freeldr/freeldr/freeldr boot/freeldr/freeldr/rosload.exe
+```
+
+Two host details: the build must live in a **writable copy** of the tree because `widl` writes temporary
+files into its working directory (`sdk/include/psdk`, inside the source), and `TMPDIR` must be writable.
+The result still carries the f2fs driver (`strings freeldr.sys | grep -c 'F2FS:'` = 1, `'unsupported
+feature'` = 1).
+
+**With that loader the kernel boots from the F2FS system root on disk 1** and prints its own banner:
+
+```
+(ntoskrnl/kd64/kdinit.c:95) ReactOS 0.4.16-x86 (Build 20260829-0.4.16-release-0-g822e864)
+(ntoskrnl/kd64/kdinit.c:103) ARC Paths: multi(0)disk(0)rdisk(0)partition(1) \ multi(0)disk(0)rdisk(1)partition(1) \ReactOS\
+(ntoskrnl/ke/i386/cpu.c:454) Supported CPU features: ...
+*** Fatal System Error: 0x000000A5  (0xC000009A,0,0,0)
+```
+
+**The next blocker is named and located**: `0xA5` is `ACPI_BIOS_ERROR` with
+`STATUS_INSUFFICIENT_RESOURCES`, raised by `hal/halx86/generic/halinit.c:131` when
+`HalpSetupAcpiPhase0(LoaderBlock)` fails.  On this path the HAL first claims a low-memory AP stub and then
+builds its ACPI table cache (`HalpAcpiTableCacheInit` -> `HalpAllocPhysicalMemory(LoaderBlock, 0x1000000,
+...)`), both of which walk the **loader's memory descriptor list** for free pages under 16 MB.  A loader that
+marks the low 16 MB as used (or whose descriptor list the HAL cannot use) fails exactly here, with exactly
+this status.  The next measurement is the descriptor list itself -- dump it from the loader block (or from
+`HalpLowStubPhysicalAddress` in the HAL) and compare it with the installed loader's list on the same QEMU
+machine.

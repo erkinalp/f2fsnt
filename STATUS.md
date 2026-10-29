@@ -112,6 +112,13 @@ Honest limits:
 * **The one remaining cache-manager item is an optimisation, not a capability**: the fast-io read/write
   entries are published (the kernel asserts they exist for a cached handle) but return FALSE, so the IRP
   path serves the cache.  Only that path is measured.
+* **Roadmap after D (stated, not started): Phase E -- a live image.**  The target is a ReactOS **Live CD** /
+  LiberNT **Live DVD** that boots from an ISO image, runs the GUI, lets its partition manager create a
+  partition, and installs through the GUI installer into an **F2FS root** partition.  It depends on three
+  things this repository owns or must own: the boot chain (Phase D), **format** support during setup (the
+  fmifs/uF2FS provider already exported for `Chkdsk`/`Format`, which is what a GUI installer calls), and a
+  live-media build (ReactOS produces the ISO; the F2FS driver has to be in its boot-driver set).  Each of
+  those is a measurable step, and none of them is claimed yet.
 * **Next frontier: Phase D, the boot.**  The loader side is already green -- `contrib/freeldr-f2fs/` reads
   F2FS and the harness's Phase-2 journeys 09, 10, 11, 12, 13, 14, 15 and 17 all pass (10 passed, 0 pending
   when rebuilt from the PR branch).  With sections in place the reason a system root could not live on F2FS
