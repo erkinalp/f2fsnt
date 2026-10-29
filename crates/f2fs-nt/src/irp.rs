@@ -584,6 +584,57 @@ impl FileObject {
             .copy_from_slice(&(context as usize).to_le_bytes());
     }
 
+    /// `SectionObjectPointer`: the three pointers the memory manager fills in when a section is
+    /// created over this file object.
+    ///
+    /// **A file object with a null here cannot be memory-mapped at all.**  ReactOS's `NtCreateSection`
+    /// refuses a file object whose `SectionObjectPointer` is null (`ntsection.c:1495`), so an executable
+    /// or a DLL on the volume, and therefore a boot from it, is impossible until the filesystem
+    /// publishes a `SECTION_OBJECT_POINTERS`.  Measured at 40 (x86-64) and 20 (i386).
+    #[must_use]
+    pub fn section_object_pointer(&self) -> *mut c_void {
+        let at = crate::measured::FO_SECTION;
+        let raw = usize::from_le_bytes(
+            self.bytes[at..at + core::mem::size_of::<usize>()]
+                .try_into()
+                .expect("a pointer-sized slice"),
+        );
+        raw as *mut c_void
+    }
+
+    /// Sets `SectionObjectPointer`, which the create path does for every handle.
+    ///
+    /// The pointed-to block is **non-paged and outlives this call**: the memory manager writes
+    /// `DataSectionObject` and `ImageSectionObject` into it from arbitrary contexts.
+    pub fn set_section_object_pointer(&mut self, pointer: *mut c_void) {
+        let at = crate::measured::FO_SECTION;
+        self.bytes[at..at + core::mem::size_of::<usize>()]
+            .copy_from_slice(&(pointer as usize).to_le_bytes());
+    }
+
+    /// `FsContext2`: the second context pointer, which the I/O manager never touches.
+    ///
+    /// This driver keeps its per-handle `FileContext` here and the inode's `FSRTL_COMMON_FCB_HEADER`
+    /// in `FsContext`, because the memory manager reads `FsContext` as an FCB header.  Measured at 32
+    /// (x86-64) and 16 (i386).
+    #[must_use]
+    pub fn fs_context2(&self) -> *mut c_void {
+        let at = crate::measured::FO_FSCONTEXT2;
+        let raw = usize::from_le_bytes(
+            self.bytes[at..at + core::mem::size_of::<usize>()]
+                .try_into()
+                .expect("a pointer-sized slice"),
+        );
+        raw as *mut c_void
+    }
+
+    /// Sets `FsContext2`.
+    pub fn set_fs_context2(&mut self, context: *mut c_void) {
+        let at = crate::measured::FO_FSCONTEXT2;
+        self.bytes[at..at + core::mem::size_of::<usize>()]
+            .copy_from_slice(&(context as usize).to_le_bytes());
+    }
+
     /// `RelatedFileObject`, which a *relative* name is resolved against.  Measured at 64.
     #[must_use]
     pub fn related_file_object(&self) -> *mut c_void {

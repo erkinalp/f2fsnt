@@ -19,6 +19,7 @@ not, and how each claim is checked.
 | Hard links a file | **host- and oracle-tested only**: `FileLinkInformation` adds a second dentry for the same inode and raises `i_links`, the shape the Linux driver writes.  `a_hard_link_reproduces_the_shape_sload_writes` takes a `sload.f2fs`-made volume, removes one name, re-links it through our writer and requires `fsck.f2fs` to accept the result.  No guest has created one |
 | Renames a name | **host-tested only**: `FileRenameInformation` moves a dentry, refuses a collision the caller did not ask to replace, and replaces in one writer session when it did.  No guest has run `ren` or `move`, so the served path has no boot behind it |
 | **Enforces byte-range locks** | VM: the guest's own `LockFileEx`/`UnlockFileEx` stage is **eight rows, all ok** (`RW-SUMMARY ok=41 failed=0`, run `2026-10-29T042757Z`): the holder reads its own range; **another process** is refused `ERROR_LOCK_VIOLATION` for both a read and a write over the locked range; the same read outside the range is allowed; after `UnlockFileEx` it is allowed; an exclusive request over a shared lock is refused; and closing the holder releases the range.  `IRP_MJ_LOCK_CONTROL` reaches `FsRtlProcessFileLock`, the `FILE_LOCK` is per inode, and read/write consult `FsRtlFastCheckLockForRead`/`ForWrite` |
+| **Memory-maps a file through NT (data sections)** | VM: the guest's own stage 16 is **two rows, both ok** (`RW-SUMMARY ok=43 failed=0`, run `2026-10-29T052911Z`): `CreateFileMapping(PAGE_READONLY)` + `MapViewOfFile` reads the 16 KiB file through the mapping and `memcmp` says the view **matches the file byte for byte**; a `PAGE_READWRITE` view writes through, `FlushViewOfFile` writes the page back, and the file is still 16384 bytes with the mapped byte changed and a read outside the touched page unchanged.  17/17 files in and out, `fsck.f2fs` state 105 with every check `[Ok]`, `f2fsnt check` no problems |
 | Deletes by name | VM: `DeleteFile` -- class 35 answered, an `IRP_MJ_SET_INFORMATION` produced, the name gone from the extracted partition, volume clean |
 | ACLs round-trip both ways | `security_round_trips_through_the_nt_layer`: `0755` -> `0640`, uid 4242, gid 4343, read back |
 | Security requests are checked by the kernel | `IRP_MJ_QUERY/SET_SECURITY` call `SeAccessCheck` with the mask the request names; the driver image imports it on both targets (17 imports) |
@@ -32,6 +33,48 @@ lands with it green.
 The last ReactOS round (2026-10-28) found and fixed four driver defects and one core defect.  Each is
 listed with the commit and the measurement that closed it, because a fix without a failing case in front of
 it is a claim.
+
+### Phase C: data sections closed, the rest open
+
+A file on the volume can now be **mapped** and read and written through the view (row above).  Seven
+measured contracts had to be met, each found by a guest failure rather than by reading:
+
+1. a non-null `SectionObjectPointer` per file object, or `NtCreateSection` refuses the file
+   (`ntsection.c:1495`);
+2. a `FAST_IO_DISPATCH` naming `AcquireFileForNtCreateSection`/`ReleaseFileForNtCreateSection`, or
+   `FsRtlAcquireToCreateMappedSection` casts `FsContext` to an FCB header and bugchecks in
+   `ExAcquireResourceExclusiveLite` (`fsrtl/fastio.c:1629`);
+3. `FsContext` must **be** an `FSRTL_COMMON_FCB_HEADER`, because the page-in reads its `ValidDataLength`
+   (`mm/section.c:1800-1802`); with the per-handle context there, the guest mapped a file as **zeros without
+   one paging read reaching the driver**.  The per-handle context moved to `FsContext2`;
+4. paging I/O arrives at **`APC_LEVEL`** and in 64 KiB chunks (`section.c:1397`); refusing above
+   `PASSIVE_LEVEL` made every page-in fail with `STATUS_IN_PAGE_ERROR` (user `c0000006`);
+5. the paging **write** path deadlocked on `IoBuildSynchronousFsdRequest`: its event is signalled from the
+   I/O manager's completion APC, which is not delivered inside the page-in -- the serial read `io: built=3`,
+   `io: called=259`, and no `io: waited`.  Disk requests use `IoBuildAsynchronousFsdRequest` with a
+   completion routine that signals an event at `DISPATCH_LEVEL`;
+6. `ExInitializeResourceLite` links the resource into a **global list**: initialising a reused inode block
+   again corrupts it, and an unrelated token deletion then fast-fails (`0x139`, `FAST_FAIL_CORRUPT_LIST_ENTRY`);
+   the header and resource are initialised **once per block**, 8-byte aligned;
+7. the FCB field offsets are relative to the **FCB header**, not the block base: writing the node type at the
+   block base overwrote `DataSectionObject` and the close crashed in `ExDeleteResourceLite`.
+
+Honest limits:
+
+* **Image sections are not measured.**  Mapping a 304 KiB PE reaches the memory manager's image path and
+  trips `ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount` (`mm/ARM3/miarm.h:1730`) on this
+  debug kernel -- a kernel-side finding, recorded in `docs/vm-evidence.md`, not a filesystem behaviour.
+* **A mapped inode's block is leaked on 0.4.16.**  `DataSectionObject` can still be non-null at the last
+  close (measured `section: live-at-close=1`), so the block -- section pointers, FCB header, resource -- is
+  kept rather than freed under the memory manager; the trace says `section: leaked-block`.
+* **No cache manager yet**: `CcInitializeCacheMap`, cached read/write paths, the flush chain
+  (`CcFlushCache` then commit), `FILE_WRITE_THROUGH` as a range flush, and the per-inode stream registry are
+  the remaining Phase C items.
+* **Page-size independence is by construction**: the paging path is a byte range over 4 KiB F2FS blocks, so a
+  host with 16 KiB pages splits a paging request into four block requests (documented in `io.rs`); only the
+  mapping-size arithmetic in the probe is 4 KiB-specific, and it asks the file's size instead.
+* The section block is per **inode**, not per file object: two handles on one file see one set of section
+  pointers, which is what sharing a mapping requires.
 
 ### Fixed, and confirmed on the guest
 

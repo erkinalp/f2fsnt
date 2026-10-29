@@ -797,6 +797,7 @@ pub fn write(
     buffer: &[u8],
     write_through: bool,
 ) -> core::result::Result<usize, i32> {
+    // TEMPORARY DIAGNOSTIC: where a paging write stops.
     // Serialised against every other request on this volume, like the read path.
     let _held = crate::gate::enter();
     // A read-only mount answers like a write-protected volume rather than pretending to write.
@@ -830,9 +831,11 @@ pub fn write(
     // silently -- the write succeeds and the data is in a log.  Measured on a guest: a probe that opened with
     // `NO_BUFFERING|WRITE_THROUGH` still ran at commit-per-write speed, which is what prompted this.
     let durability = if write_through { Durability::Now } else { Durability::Deferred };
-    with_writer(state, durability, |writer| {
-        writer.write_at(ino, offset, buffer).map_err(map_error)
-    })
+    let out = with_writer(state, durability, |writer| {
+        let result = writer.write_at(ino, offset, buffer).map_err(map_error);
+        result
+    });
+    out
 }
 
 /// Sets a file's end of file, extending it with zeros or shrinking it.
@@ -1708,6 +1711,7 @@ mod tests {
             writer: None,
             open_counts: Default::default(),
             locks: Default::default(),
+            inodes: Default::default(),
         };
         state.volume.read_only = true;
 
@@ -2116,6 +2120,7 @@ mod tests {
             writer: None,
             open_counts: Default::default(),
             locks: Default::default(),
+            inodes: Default::default(),
         }
     }
 
@@ -2154,6 +2159,7 @@ mod tests {
                 writer: None,
                 open_counts: Default::default(),
                 locks: Default::default(),
+                inodes: Default::default(),
             },
             ino,
         )

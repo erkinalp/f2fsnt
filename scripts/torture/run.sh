@@ -169,13 +169,18 @@ boot_phase() {
     local phase=$1 token=$2 timeout=$3
     local serial=$RUN/serial-$phase.log
     rm -f "$RUN/mon-$phase.sock" "$serial"
-    log "booting for phase $phase (vnc :23, monitor $RUN/mon-$phase.sock)"
+    # **No VNC port.**  The harness only ever needs screenshots, and it takes those through the QEMU
+    # monitor socket (`screendump`); the fixed `-vnc 127.0.0.1:23` meant that a stale emulator from an
+    # interrupted round made the *next* round fail to start at all -- QEMU exited with "Address already in
+    # use", the serial log stayed empty, and the report read as if the guest had failed.  Measured on
+    # 2026-10-29: one leftover process cost a whole round and produced no evidence.
+    log "booting for phase $phase (monitor $RUN/mon-$phase.sock)"
     qemu-system-i386 "${ACCEL[@]}" -M pc -m 1024 -smp 1 \
         -drive file="$RUN/sys.img",format=raw,if=ide,index=0,media=disk \
         -drive file="$RUN/media/d.img",format=raw,if=ide,index=1,media=disk \
         -drive file="$RUN/media/e.img",format=raw,if=ide,index=2,media=disk \
         -drive file="$RUN/media/src.iso",format=raw,if=ide,index=3,media=cdrom \
-        -boot c -serial "file:$serial" -display none -vnc 127.0.0.1:23 \
+        -boot c -serial "file:$serial" -display none \
         -monitor "unix:$RUN/mon-$phase.sock,server=on,wait=off" -no-reboot \
         > "$RUN/qemu-$phase.out" 2>&1 &
     qemu_pid=$!
@@ -722,13 +727,22 @@ add("  translates each file through it.  The copy-out walk needs no translation.
 add("* The completion line is the guest's own (`TORTURE-DONE token=...`), found by scanning the raw")
 add("  system disk; the guest wrote its log with `FlushFileBuffers` after every line, so the marker")
 add("  appearing means the line was durable.")
+add("* **The disk images are deleted once their digests are recorded** (they are in `hashes.txt` and")
+add("  `facts.tsv`): one run is 4.8 GB of raw images, and a few interrupted rounds filled the host's")
+add("  disk, which made the next round fail with `dd: No space left on device`.  The text evidence --")
+add("  serial logs, guest logs, facts, verify/fsck output and every hash -- is kept.")
 add("")
 open(os.path.join(run, "README.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
 print("\n".join(lines[:40]))
 PY
 
 ( cd "$RUN" && find . -maxdepth 1 -type f ! -name hashes.txt -printf '%P\0' | sort -z | xargs -0 sha256sum > hashes.txt )
-log "done: $RUN (README.md, hashes.txt)"
+# **Bound the run's footprint.**  4.8 GB per run is the raw system disk plus the two volumes extracted
+# twice; keeping a handful of rounds filled the host (measured: `dd: IO error: No space left on device`
+# on the next round).  The hashes above are the record; the bytes are reproducible from the inputs.
+rm -f "$RUN"/sys.img "$RUN"/media/d.img "$RUN"/media/e.img "$RUN"/media/src.iso \
+      "$RUN"/*-after-phase*.img "$RUN"/*-pristine.img "$RUN"/fsck-*.img
+log "done: $RUN (README.md, hashes.txt; disk images removed after hashing)"
 say
 say "verdicts:"
 grep -E '^(verify_|check_|fsck_state_|fsck_not_ok_|fsck_asserts_|fsck_wrong_ext_|completed_|driver_loaded_|clean_shutdown_|assertions_|guest_files_)' "$FACTS" | sed 's/^/  /'

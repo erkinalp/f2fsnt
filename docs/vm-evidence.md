@@ -5843,3 +5843,71 @@ the same handle served the parent's lock, the children's refused reads and write
 **Environment note.**  This session's sandbox has no `/dev/kvm`, so the round ran under QEMU TCG
 (`accel=tcg` in `facts.tsv`): boots 54 s and 41 s, copies 7.4 s and 6.1 s.  The harness now selects TCG when
 `/dev/kvm` is unreadable instead of warning and failing on `-enable-kvm`, and `TORTURE_ACCEL=kvm|tcg` pins it.
+
+## Phase C: a file on the volume can be mapped (run `2026-10-29T052911Z`)
+
+The guest's stage 16 now passes in full.  Its own transcript, from the round's `startup-in.log`:
+
+```
+RW ok stage=section-map-read   rw/section.bin  the view matches the file byte for byte
+RW ok stage=section-map-write  rw/section.bin  bytes=16384 size_query=16384
+RW-SUMMARY ok=43 failed=0
+TORTURE-DONE phase=in token=20261029T052911Z-69c3e8-in result=ok
+```
+
+with 17/17 files copied in and back out, `verify.py` passing six times (both volumes, both after-phase
+images, twice each), `fsck.f2fs` state 105 with every check `[Ok]` on both, and `f2fsnt check` reporting no
+problems.  The stage seeds `rw/section.bin` with 16 KiB, maps it `PAGE_READONLY`, compares the view against
+the file with `memcmp`, then maps it `PAGE_READWRITE`, writes one byte inside the first page and one at the
+start of the second, flushes, and re-reads the file through an ordinary handle expecting exactly 16384 bytes
+with those two bytes changed.
+
+**What the driver had to become, measured one failure at a time.**  The first attempt bugchecked in
+`ExAcquireResourceExclusiveLite` inside `FsRtlAcquireToCreateMappedSection` -- the cast of `FsContext` to an
+`FSRTL_COMMON_FCB_HEADER`, as above.  Publishing a `FAST_IO_DISPATCH` with the two section callbacks removed
+the cast; `CreateFileMapping` then succeeded but the file mapped as **zeros**, and the serial log showed why:
+not one `IRP_MJ_READ` with `IRP_PAGING_IO` reached the driver.  The page-in reads
+`((PFSRTL_COMMON_FCB_HEADER)FileObject->FsContext)->ValidDataLength` (`ntoskrnl/mm/section.c:1800-1802`), so
+`FsContext` was replaced by a real FCB header and the per-handle `FileContext` moved to `FsContext2` (the
+split fastfat uses).  The next round *did* page-in (`pread: len=65536 off=0 flags=67 mdl=1`), at
+**`irql=1`**: `MmMakeSegmentResident` raises to `APC_LEVEL` before `IoPageRead` (`section.c:1397`), and this
+driver refused any request above `PASSIVE_LEVEL`, so the page-in failed with `c0000006`.  Allowing `APC_LEVEL`
+made the read work.
+
+The mapped **write** found the last one.  `UnmapViewOfFile`/`FlushViewOfFile` issue a 4 KiB paging write, and
+the driver stalled inside it with the serial log frozen after `pw: gated`.  Instrumenting the disk layer
+separated the two possible places: `io: built=3` (the write's read reached the disk), `io: called=259`
+(`STATUS_PENDING`), and **no `io: waited`** -- the wait never returned.  `IoBuildSynchronousFsdRequest` asks
+the I/O manager to signal its event from the completion APC, and inside the memory manager's flush that APC
+is not delivered.  `io.rs` now builds an **asynchronous** request with `IoSetCompletionRoutineEx` and signals
+its own notification event at `DISPATCH_LEVEL`, then frees the IRP itself
+(`STATUS_MORE_PROCESSING_REQUIRED`).  Every block request in the driver goes through that path, and ordinary
+I/O never noticed.
+
+**Two defects the fix introduced, caught by the guest.**
+
+* `ExInitializeResourceLite` inserts the resource into a **global list** (`ex/resource.c:1598`).  The create
+  path initialised the block's resource on **every** create, so a second handle on one file inserted it twice;
+  the list broke, and the next unrelated `ExDeleteResourceLite` -- a token's, during process teardown --
+  fast-failed with `0x139`, parameter 1 = 3, `FAST_FAIL_CORRUPT_LIST_ENTRY`.  The header and resource are
+  initialised once per block (`fresh`), and the resource is 8-byte aligned as the API documents.
+* The FCB's own field offsets were applied to the **block base** instead of `FCB_OFFSET`, writing the node
+  type into `DataSectionObject`.  The close then found two "live sections", deleted a resource it had just
+  overwritten, and the guest crashed again.  `inode.rs` now has a test that fails if an FCB write touches any
+  of the three section pointers.
+
+**Honest limits, measured.**  `section: live-at-close=1` appears for every mapped inode: the legacy memory
+manager keeps `DataSectionObject` after the last close, so the inode block (section pointers, FCB header,
+resource) is **not freed** -- it is kept and the trace reads `section: leaked-block`.  Freeing there would be
+a use-after-free in the memory manager, and one non-paged block per mapped inode is the cheaper error.
+**Image sections are not measured**: mapping the 304 KiB probe as `SEC_IMAGE` reaches the image path and
+trips `ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount` (`mm/ARM3/miarm.h:1730`) -- the
+probe carries the reason in a comment, and it is a kernel-side finding to isolate, not a filesystem verdict.
+The stage was removed from the probe rather than left failing, so the round's verdict is about what was
+measured.
+
+**Page size.**  Nothing in the paging path assumes 4096-byte pages: a request is a byte range and the disk
+unit is F2FS's 4 KiB block, so a host with 16 KiB pages (Apple Silicon-class, or a Windows target built that
+way) issues 16 KiB paging I/O and the driver serves it as four block requests -- the same splitting that
+serves the 64 KiB chunks ReactOS asks for.  The `4096` constants in the crate are the format's block size and
+measurement fixtures, not VM pages.

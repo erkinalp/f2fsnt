@@ -338,6 +338,9 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         }
         None => (0, alloc::vec::Vec::new()),
     };
+    // Copied before `facts` moves into the handle's context: the FCB header needs the same numbers,
+    // and a stale header is what makes a mapped read of fresh data return zeros.
+    let (fcb_allocation, fcb_size) = (facts.standard.allocation_size, facts.standard.end_of_file);
     let context = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(FileContext {
         ino: outcome.ino,
         facts,
@@ -361,20 +364,106 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // here that hands the I/O manager a `FileObject` with a context.  Skipped to see whether the stall
     // follows the context or the completion itself.
     if !skip_context {
-        unsafe { (*file).set_fs_context(context.cast()) };
+        // **One non-paged block per inode carries both contracts the memory manager needs.**  Its
+        // `FsContext` must be an `FSRTL_COMMON_FCB_HEADER` -- the page-in path reads
+        // `ValidDataLength` from it (`ntoskrnl/mm/section.c:1800`) -- and its
+        // `SectionObjectPointer` must be a `SECTION_OBJECT_POINTERS`, or `NtCreateSection` refuses the
+        // file.  The per-handle state moves to `FsContext2`, which is the split fastfat uses (FCB in
+        // `FsContext`, CCB in `FsContext2`) and the one the I/O manager never touches.
+        //
+        // Measured, not designed up front: with the per-handle context in `FsContext`, the memory
+        // manager cast it to an FCB header, read a `Vec` pointer as a valid-data length, decided every
+        // page was past the end of valid data, and the guest mapped a file as zeros **without a single
+        // paging read reaching this driver**.
+        let block = {
+            let _held = crate::gate::enter();
+            match state.inodes.pointer(outcome.ino) {
+                Some(pointer) => Some((pointer, false)),
+                None => {
+                    // SAFETY: allocating from non-paged pool at PASSIVE_LEVEL is always legal; the size is
+                    // the block's and the tag is this driver's own.
+                    let allocated = unsafe {
+                        ffi::ExAllocatePoolWithTag(
+                            ffi::NON_PAGED_POOL,
+                            crate::inode::BLOCK_SIZE,
+                            crate::inode::TAG,
+                        )
+                    };
+                    if allocated.is_null() {
+                        None
+                    } else {
+                        // SAFETY: the allocation is `BLOCK_SIZE` bytes and must start zeroed: the memory
+                        // manager reads the three section pointers as section objects, and garbage there
+                        // is a pointer it would dereference.
+                        unsafe {
+                            core::ptr::write_bytes(allocated.cast::<u8>(), 0, crate::inode::BLOCK_SIZE)
+                        };
+                        if let Some(stale) = state.inodes.record(outcome.ino, allocated as usize) {
+                            // SAFETY: `stale` was recorded as a block this driver allocated, and the gate
+                            // means no other create raced; freeing it keeps a disagreement from leaking.
+                            unsafe { ffi::ExFreePoolWithTag(stale as Pvoid, crate::inode::TAG) };
+                        }
+                        Some((allocated as usize, true))
+                    }
+                }
+            }
+        };
+        // One more file object naming the inode, so the block outlives every handle that can map it.
+        state.inodes.object_opened(outcome.ino);
         // One more handle on this inode, so `FILE_DELETE_ON_CLOSE` can tell the last close from the first.
         state.open_counts.opened(outcome.ino);
-        // And one more **file object**, which is a different count: `open_counts` is decremented at
-        // cleanup (that is when a handle is gone), while the inode's `FILE_LOCK` may only be freed at
-        // `IRP_MJ_CLOSE` (that is when the object is deleted, and the I/O manager keeps an object alive
-        // while a request on it is in flight).
+        // And one more **file object**: `open_counts` is decremented at cleanup (a handle is gone),
+        // while the inode's `FILE_LOCK` and block are freed at `IRP_MJ_CLOSE` (the object is deleted,
+        // and the I/O manager keeps an object alive while a request on it is in flight).
         state.locks.object_opened(outcome.ino);
+        let Some((pointer, fresh)) = block else {
+            // No block means no FCB header for the memory manager.  A handle whose section path would
+            // read garbage is worse than a failed create; the file may exist on disk, which the caller
+            // can see and retry, and no crash follows.
+            crate::perform::trace_num("inode: allocate-failed", outcome.ino);
+            unsafe { (*file).set_fs_context2(context.cast()) };
+            return unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) };
+        };
         {
-            use core::fmt::Write;
-            let mut line = crate::allocator::PanicBuffer::new();
-            let _ = write!(line, "f2fs.sys: ctx store file={file:p} context={context:p}\n");
-            // SAFETY: NUL-terminated by `as_c_str`.
-            unsafe { ffi::DbgPrint(line.as_c_str()) };
+            // SAFETY: the block is `BLOCK_SIZE` bytes of non-paged pool this driver owns.
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(pointer as *mut u8, crate::inode::BLOCK_SIZE)
+            };
+            // **The header and the resource are initialised exactly once, on the block's first use.**
+            // `ExInitializeResourceLite` inserts the resource into the kernel's global resource list
+            // (`ntoskrnl/ex/resource.c:1598`), so initialising a block that a previous handle already
+            // linked inserts it twice: the list becomes corrupt and an unrelated
+            // `ExDeleteResourceLite` -- a token's, during process teardown -- fast-fails with
+            // `FAST_FAIL_CORRUPT_LIST_ENTRY`.  That is exactly what the guest did on the second handle
+            // of one file, before this check existed.
+            if fresh {
+                crate::inode::init_block(bytes, outcome.ino);
+            }
+            let size = fcb_size.max(0) as u64;
+            crate::inode::set_sizes(
+                bytes,
+                crate::inode::Sizes {
+                    allocation: fcb_allocation.max(0) as u64,
+                    file_size: size,
+                    valid_data_length: size,
+                },
+            );
+        }
+        if fresh {
+            // SAFETY: the resource lives inside the freshly allocated block at `RESOURCE_OFFSET`, where
+            // the header's `Resource` points; it is 8-byte aligned there (checked by the layout test),
+            // and it has not been initialised before.
+            unsafe {
+                ffi::ExInitializeResourceLite((pointer + crate::inode::RESOURCE_OFFSET) as Pvoid);
+            }
+        }
+        // SAFETY: the file object belongs to this request, and the block is now published: `FsContext`
+        // is its FCB header (what the memory manager reads), `FsContext2` this handle's context, and
+        // the section pointers are the block's first field.
+        unsafe {
+            (*file).set_section_object_pointer(pointer as Pvoid);
+            (*file).set_fs_context((pointer + crate::inode::FCB_OFFSET) as Pvoid);
+            (*file).set_fs_context2(context.cast());
         }
     }
     // `Information` is a `usize`; the action is a `u32` and widens without loss.
@@ -440,6 +529,37 @@ unsafe fn advance_position(stack: &crate::irp::IoStackLocation, irp: &Irp, offse
 unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
     irp::finish(irp, status, 0);
     status
+}
+
+/// Republishes an inode's sizes into its FCB header after an operation that can change them.
+///
+/// **The memory manager reads `ValidDataLength` from this header to decide whether a page is real or a
+/// zero hole** (`ntoskrnl/mm/section.c:1800-1802`), so a stale header makes a mapped read of freshly
+/// written data return zeros -- measured on the guest before the header existed at all.  The facts are
+/// re-read from the volume rather than computed from the request, because a truncation and a write can
+/// both move the size and only the volume knows the result.
+///
+/// # Safety
+/// `state` must be this volume's state; the block, when present, is the non-paged block this driver
+/// allocated for the inode.
+unsafe fn refresh_fcb_sizes(state: &crate::context::DeviceState, ino: u32) {
+    let Some(pointer) = state.inodes.pointer(ino) else {
+        return;
+    };
+    let Ok(facts) = crate::perform::file_facts(state, ino) else {
+        return;
+    };
+    let size = facts.standard.end_of_file.max(0) as u64;
+    // SAFETY: the block is `BLOCK_SIZE` bytes of this driver's non-paged pool.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, crate::inode::BLOCK_SIZE) };
+    crate::inode::set_sizes(
+        bytes,
+        crate::inode::Sizes {
+            allocation: facts.standard.allocation_size.max(0) as u64,
+            file_size: size,
+            valid_data_length: size,
+        },
+    );
 }
 
 /// Completes an IRP **inside** a handler whose major is in [`crate::irp::completes_itself`].
@@ -594,6 +714,8 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    if irp.flags() & crate::measured::IRP_PAGING_IO != 0 {
+    }
         note("read: buffered");
 match crate::perform::read(state, context.ino, offset, buffer) {
         Ok(0) => {
@@ -602,6 +724,9 @@ match crate::perform::read(state, context.ino, offset, buffer) {
             ffi::STATUS_END_OF_FILE
         }
         Ok(read) => {
+            if irp.flags() & crate::measured::IRP_PAGING_IO != 0 {
+                let first = buffer.first().copied().unwrap_or(0);
+            }
             // SAFETY: a live request, and the file object is the one this stack location names.
             unsafe { advance_position(stack, irp, offset, read) };
             irp::finish(irp, ffi::STATUS_SUCCESS, read);
@@ -1028,6 +1153,12 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
     };
     match outcome {
         Ok(()) => {
+            // A successful end-of-file request can move `FileSize` and `ValidDataLength`, and the memory
+            // manager reads the latter from the FCB header; republish it before completing.
+            if class == classes::FILE_END_OF_FILE_INFORMATION {
+                // SAFETY: `state` is this volume's state and the inode block, if any, is this driver's.
+                unsafe { refresh_fcb_sizes(&*state, context.ino) };
+            }
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
         }
@@ -1096,8 +1227,12 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // A paging write is the memory manager flushing a mapped page: it is already the durable layer of the
     // stack, so it commits like a write-through handle even when the volume defers.
     let paging = (irp.flags() & crate::measured::IRP_PAGING_IO != 0) || context.write_through;
+    if irp.flags() & crate::measured::IRP_PAGING_IO != 0 {
+    }
     match crate::perform::write(state, context.ino, offset, buffer, paging) {
         Ok(written) => {
+            // SAFETY: `state` is this volume's state and the inode block, if any, is this driver's.
+            unsafe { refresh_fcb_sizes(&*state, context.ino) };
             // The reference advances the position after a write too (`fastfat/write.c:1122-1126`).
             // SAFETY: as above.
             unsafe { advance_position(stack, irp, offset, written) };
@@ -1198,15 +1333,18 @@ unsafe extern "system" fn lock_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTATU
 /// Serves `IRP_MJ_CLOSE`: the handle is finished, so its context is freed.
 ///
 /// `IRP_MJ_CREATE` allocates a `FileContext` per open handle and gives it to the I/O manager through
-/// `FileObject::FsContext`.  Something has to free it, and this is the last request made for a file
-/// object.  Without it a driver leaks one context per file opened -- a defect that surfaces hours
-/// later as an allocation failure inside a filesystem that has done nothing wrong.
+/// `FileObject::FsContext2` (`FsContext` holds the inode's FCB header, which the memory manager reads).
+/// Something has to free it, and this is the last request made for a file object.  Without it a driver
+/// leaks one context per file opened -- a defect that surfaces hours later as an allocation failure
+/// inside a filesystem that has done nothing wrong.
 ///
 /// The pointer is **cleared** as well as freed, so a second close, or any later request that still
 /// holds the file object, cannot see a freed address.
 ///
-/// This is also where the inode's byte-range lock object is freed, and only when this was the last
-/// file object naming that inode -- see [`crate::locks`] for why that is close and not cleanup.
+/// This is also where the inode's per-inode resources are freed, and only when this was the last file
+/// object naming that inode: the byte-range `FILE_LOCK` (see [`crate::locks`] for why close and not
+/// cleanup) and the non-paged block holding the section pointers and the FCB header (see
+/// [`crate::inode`]).
 ///
 /// # Safety
 /// Called by the I/O manager with a live `IRP` for the handle being closed.
@@ -1217,17 +1355,21 @@ unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     };
     let raw = unsafe { file_context_of(stack) };
     if !raw.is_null() {
-        // The inode is read **before** the context is freed, because the lock table is keyed by it.
-        // SAFETY: `raw` is the `FileContext` this driver boxed in `create` and the I/O manager still
-        // owns it for the duration of this request.
+        // The inode is read **before** the context is freed, because the per-inode tables are keyed by it.
+        // SAFETY: `raw` is the `FileContext` this driver boxed in `create` and the I/O manager still owns
+        // it for the duration of this request.
         let ino = unsafe { (*raw.cast::<FileContext>()).ino };
         let file = stack.file_object();
         if !file.is_null() {
-            // Clear before freeing: nothing may observe the address after this point.
+            // Clear before freeing: nothing may observe the addresses after this point.
             // SAFETY: the I/O manager owns the file object for the request.
-            unsafe { (*file).set_fs_context(core::ptr::null_mut()) };
+            unsafe {
+                (*file).set_fs_context2(core::ptr::null_mut());
+                (*file).set_fs_context(core::ptr::null_mut());
+                (*file).set_section_object_pointer(core::ptr::null_mut());
+            }
         }
-        // SAFETY: `create` boxed this value and stored it in `FsContext`, this is the final request
+        // SAFETY: `create` boxed this value and stored it in `FsContext2`, this is the final request
         // for the file object, and the pointer has just been cleared from it.
         drop(unsafe { alloc::boxed::Box::from_raw(raw.cast::<FileContext>()) });
         // **The inode's `FILE_LOCK` is freed here, when the last file object is deleted.**  Not at
@@ -1236,6 +1378,41 @@ unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // reason (see `LockTable`).
         if let Some(state) = unsafe { device_state_of(device) } {
             let _held = crate::gate::enter();
+            // **The memory manager must have released every section by now.**  A section holds a
+            // reference to its file object, so the file object cannot be deleted while one exists, and
+            // this is the first moment the block is safe to free.  The check is a measurement rather
+            // than an assumption: a non-null entry here would mean that contract does not hold on this
+            // kernel, and the trace says so before the block is freed.
+            let mut sections_live = 0u32;
+            if let Some(pointer) = state.inodes.pointer(ino) {
+                // SAFETY: the block is live and this driver allocated it as three pointer-sized words.
+                for word in 0..3usize {
+                    // SAFETY: `word` stays inside the three words; unaligned because the block is opaque.
+                    if unsafe { core::ptr::read_unaligned((pointer as *const usize).add(word)) } != 0 {
+                        sections_live += 1;
+                    }
+                }
+                if sections_live != 0 {
+                    crate::perform::trace_num("section: live-at-close", sections_live);
+                }
+            }
+            let last_object = state.inodes.object_closed(ino);
+            // **A block the memory manager still has a section pointer into is leaked, not freed.**  A
+            // section holds a reference to its file object, so a live pointer here would mean this
+            // kernel breaks that contract; leaking one non-paged block per such inode costs less than
+            // a use-after-free in the memory manager, and the trace says it happened.
+            if last_object && sections_live == 0 {
+                state.inodes.free(ino, |pointer| {
+                    // SAFETY: the table has forgotten the block, no file object on the inode is left, and
+                    // no section pointer named it; the resource inside the block is part of it.
+                    unsafe {
+                        ffi::ExDeleteResourceLite((pointer + crate::inode::RESOURCE_OFFSET) as Pvoid);
+                        ffi::ExFreePoolWithTag(pointer as Pvoid, crate::inode::TAG);
+                    }
+                });
+            } else if last_object {
+                crate::perform::trace_num("section: leaked-block", ino);
+            }
             if state.locks.object_closed(ino) {
                 state.locks.free(ino, |handle| {
                     // SAFETY: the table has just forgotten this handle and no file object on the inode
@@ -2120,6 +2297,7 @@ unsafe extern "system" fn mount_body(
                 writer: None,
                 open_counts: Default::default(),
                 locks: Default::default(),
+                inodes: Default::default(),
             },
         );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.
@@ -2177,8 +2355,9 @@ unsafe fn file_context_of(stack: &IoStackLocation) -> *mut c_void {
     if file.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: checked non-null; the I/O manager owns the FILE_OBJECT for the request.
-    unsafe { (*file).fs_context() }
+    // SAFETY: checked non-null; the I/O manager owns the FILE_OBJECT for the request.  The per-handle
+    // context is `FsContext2`; `FsContext` holds the inode's FCB header for the memory manager.
+    unsafe { (*file).fs_context2() }
 }
 
 /// The directory a rename or a link targets, and the entry's own name inside it.
@@ -2208,7 +2387,7 @@ unsafe fn rename_target(
         return Err(ffi::STATUS_NOT_IMPLEMENTED);
     }
     // SAFETY: the I/O manager keeps the target file object live for the duration of the request.
-    let context = unsafe { FileContext::from_fs_context((*target).fs_context()) }
+    let context = unsafe { FileContext::from_fs_context((*target).fs_context2()) }
         .ok_or(ffi::STATUS_INVALID_PARAMETER)?;
     // `to_f2fs_path` refuses `..`, `/` and embedded NULs, which is the validation this name needs; the
     // device prefix it leaves in place is harmless because only the last component is used.
@@ -2285,6 +2464,67 @@ unsafe fn volume_context_of(device: Pvoid) -> Option<&'static VolumeContext> {
     Some(unsafe { &(*extension.cast::<crate::context::DeviceState>()).volume })
 }
 
+/// The bytes of a `FAST_IO_DISPATCH`, filled once in `DriverEntry`.
+///
+/// The I/O manager keeps this pointer in `DRIVER_OBJECT::FastIoDispatch` for the driver's lifetime, so the
+/// storage must be a static that outlives `DriverEntry` and never moves.  Only two entries are set; every
+/// other caller checks for null, which is the normal shape for a file system that supports just the fast
+/// paths it implements.
+#[repr(C, align(8))]
+struct FastIoStorage {
+    bytes: core::cell::UnsafeCell<[u8; crate::measured::FASTIO_SIZE]>,
+}
+
+// SAFETY: written once in `DriverEntry`, before any request exists, and read-only afterwards.  That is the
+// same contract as any driver's static dispatch table.
+unsafe impl Sync for FastIoStorage {}
+
+static FAST_IO: FastIoStorage =
+    FastIoStorage { bytes: core::cell::UnsafeCell::new([0; crate::measured::FASTIO_SIZE]) };
+
+/// The section-synchronization acquire callback.
+///
+/// **Doing nothing is the point, and the guest is why.**  `FsRtlAcquireToCreateMappedSection` is called by
+/// `MmCreateSection` before any section is built; when this fast-io entry is absent it falls back to
+/// casting `FileObject->FsContext` to an `FSRTL_COMMON_FCB_HEADER` and calling
+/// `ExAcquireResourceExclusiveLite(FcbHeader->Resource)` (`ntoskrnl/fsrtl/fastio.c:1629`).  This driver's
+/// `FsContext` is a `FileContext`, not an FCB, so that cast read a `Vec` pointer as an `ERESOURCE` and the
+/// guest bugchecked on the first `CreateFileMapping` -- `FsRtlAcquireFileExclusiveCommon` ->
+/// `ExAcquireResourceExclusiveLite` -> page fault.  Publishing this entry is what tells the kernel the
+/// filesystem does not need an FCB lock for section creation.
+///
+/// A real FCB would hold an `ERESOURCE` across the call to keep a size change out of section creation.
+/// This driver has no FCB, and taking the volume gate here would deadlock instead of protecting anything:
+/// the memory manager issues the section's first paging reads (the PE header of an image, the first page of
+/// a data mapping) *inside* the acquire/release window, and the gate is not recursive.  The cost is stated
+/// rather than hidden: a write or truncation racing a section creation on the same inode is not
+/// serialised against it, and a file written while mapped is not supported until the cache path exists.
+unsafe extern "system" fn acquire_for_nt_create_section(_file: Pvoid) {}
+
+/// The section-synchronization release callback: nothing is held, so nothing is released.
+unsafe extern "system" fn release_for_nt_create_section(_file: Pvoid) {}
+
+/// Publishes the `FAST_IO_DISPATCH` on the driver object.
+///
+/// # Safety
+/// Called once from `DriverEntry`, before the driver is registered, with the loader's driver object.
+unsafe fn install_fast_io(driver_object: *mut DriverObject) {
+    // SAFETY: the storage is static and this is its only write; `DriverEntry` runs before any request.
+    let storage = unsafe { &mut *FAST_IO.bytes.get() };
+    // `SizeOfFastIoDispatch` is the table's own size, a `ULONG` first.  Measured, not assumed: the field is
+    // four bytes and the pointers follow at pointer alignment.
+    storage[..4].copy_from_slice(&(crate::measured::FASTIO_SIZE as u32).to_le_bytes());
+    let width = core::mem::size_of::<usize>();
+    for (at, callback) in [
+        (crate::measured::FASTIO_ACQUIRE_SECTION, acquire_for_nt_create_section as usize),
+        (crate::measured::FASTIO_RELEASE_SECTION, release_for_nt_create_section as usize),
+    ] {
+        storage[at..at + width].copy_from_slice(&callback.to_le_bytes());
+    }
+    // SAFETY: the caller passes the live driver object the loader handed to `DriverEntry`.
+    unsafe { (*driver_object).FastIoDispatch = storage.as_mut_ptr().cast() };
+}
+
 /// `DriverEntry`: the kernel's entry point into the driver.
 ///
 /// # Safety
@@ -2305,6 +2545,11 @@ pub unsafe extern "system" fn DriverEntry(
     //
     // SAFETY: this is the single initialisation `init` requires, before any request can be dispatched.
     unsafe { crate::gate::VOLUME.init() };
+    // **The section-synchronization fast-io entries, before anything can open a file.**  Without them the
+    // memory manager dereferences this driver's `FileContext` as an FCB and bugchecks; see
+    // `acquire_for_nt_create_section`.
+    // SAFETY: `driver_object` is the loader's and is live for the whole of `DriverEntry`.
+    unsafe { install_fast_io(driver_object) };
     // **No `&mut` here, deliberately.**  Earlier versions did `let driver = &mut *driver_object;`
     // and filled `MajorFunction` through it.  A `&mut` promises exclusivity (`noalias`), and this
     // function then stores the same raw pointer into a static while that reference is still live --

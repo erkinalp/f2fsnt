@@ -220,6 +220,26 @@ is not**.  What adopting `Cc` changes in write-back is enumerated in `docs/vm-ev
 | paging-I/O reentrancy against the request gate | the cache manager re-enters the driver from inside a handler; the gate is not recursive | a mapped read that misses the cache, under load |
 | a per-inode stream registry | the volume flush at shutdown has to enumerate live streams | shutdown with several files dirty |
 
+**Phase C, data sections: closed 2026-10-29 (`run-20261029T052911Z`).**  A 16 KiB file on the volume is now
+mapped twice on the guest: a read-only view whose `memcmp` against a fresh `ReadFile` says the view matches the
+file byte for byte, and a read-write view whose page is written back by `FlushViewOfFile` and re-read from an
+ordinary handle.  `RW-SUMMARY ok=43 failed=0`, 17/17 files in and out, `fsck.f2fs` state 105 with every check
+`[Ok]`, `f2fsnt check` no problems.  Seven contracts had to be met, each found by a guest failure:
+
+| contract | what the guest did without it |
+| --- | --- |
+| a non-null `SectionObjectPointer` per file object | `NtCreateSection` refuses the file (`ntsection.c:1495`) |
+| `FastIoDispatch` with `AcquireFileForNtCreateSection`/`ReleaseFileForNtCreateSection` | `FsRtlAcquireToCreateMappedSection` casts `FsContext` to an FCB header and bugchecks in `ExAcquireResourceExclusiveLite` (`fastio.c:1629`) |
+| `FsContext` **is** an `FSRTL_COMMON_FCB_HEADER` whose `ValidDataLength` is current; the per-handle context lives in `FsContext2` | the page-in reads a `Vec` pointer as a valid-data length, decides every page is a hole, and maps the file as **zeros** -- no paging read reaches the driver (`mm/section.c:1800-1802`) |
+| paging I/O accepted at `APC_LEVEL` | every page-in fails `STATUS_IN_PAGE_ERROR` (user `c0000006`); the section code raises IRQL before `IoPageRead` (`section.c:1397`) |
+| disk I/O that completes without the I/O manager's APC | the paging **write** deadlocks in `IoBuildSynchronousFsdRequest` (serial: `io: built=3`, `io: called=259`, no `io: waited`); the fix is an asynchronous request whose completion routine signals at `DISPATCH_LEVEL` |
+| the inode block's `ERESOURCE` initialised **once** and 8-byte aligned | `ExInitializeResourceLite` inserts into a global list (`ex/resource.c:1598`); a second insert corrupts it and a token's deletion fast-fails (`0x139`, `FAST_FAIL_CORRUPT_LIST_ENTRY`) |
+| FCB fields written at `FCB_OFFSET + field`, not at the block base | the node type lands in `DataSectionObject` and the close crashes in `ExDeleteResourceLite` |
+
+Honest limits are in `STATUS.md`: image sections are not measured (the image path trips an ARM3 assertion on
+this debug kernel -- see `docs/vm-evidence.md`), a mapped inode's block is leaked rather than freed because
+`DataSectionObject` can still be live at the last close, and the cache manager half of Phase C is untouched.
+
 ## Phase D -- the boot itself
 
 | item | why it blocks a boot | how it is measured |

@@ -140,6 +140,12 @@ pub struct DeviceState {
     /// kernel state.  A lock belongs to one mounted filesystem, so one table per volume is the right
     /// shape.
     pub locks: crate::locks::LockTable,
+    /// One non-paged block per inode: its section pointers and its `FSRTL_COMMON_FCB_HEADER`.
+    ///
+    /// The memory manager needs both at the same `FILE_OBJECT` -- the pointers to create a section,
+    /// and the header's valid-data length to fill a page -- so they share one allocation.  See
+    /// [`crate::inode`].
+    pub inodes: crate::inode::InodeTable,
 }
 
 impl Default for DeviceState {
@@ -149,6 +155,7 @@ impl Default for DeviceState {
             writer: None,
             open_counts: OpenCounts::default(),
             locks: crate::locks::LockTable::new(),
+            inodes: crate::inode::InodeTable::new(),
         }
     }
 }

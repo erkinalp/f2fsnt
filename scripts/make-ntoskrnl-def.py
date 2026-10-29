@@ -23,14 +23,52 @@ CDECL = {'DbgPrint'}
 
 
 def declarations(text):
-    """The `extern` blocks and the functions inside them, in order."""
+    """The `extern` blocks and the functions inside them, in order.
+
+    The parameter list is scanned with **balanced parentheses**.  A plain `[(][^)]*[)]` capture
+    stops at the first `)`, which is fine until a parameter is itself a function pointer:
+    `CompletionRoutine: Option<unsafe extern "system" fn(PVOID, PVOID, PVOID) -> NTSTATUS>` was
+    counted as five arguments instead of seven, the i386 import was written as
+    `IoSetCompletionRoutineEx@20`, and the driver failed to link against a kernel that exports
+    `...@28`.  The link error is what caught it; this comment is why the parser is not simpler
+    again.
+    """
     for block in re.finditer(r'extern\s+"(\w+)"\s*\{(.*?)\n\}', text, re.S):
         convention, body = block.group(1), block.group(2)
-        for fn in re.finditer(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)', body):
-            name, params = fn.group(1), fn.group(2)
+        cursor = 0
+        while True:
+            fn = re.compile(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(').search(body, cursor)
+            if fn is None:
+                break
+            name = fn.group(1)
+            i = fn.end()
+            depth = 1
+            start = i
+            while i < len(body) and depth:
+                char = body[i]
+                if char == '(':
+                    depth += 1
+                elif char == ')':
+                    depth -= 1
+                i += 1
+            params = body[start:i - 1]
+            # Split at depth zero only, so a nested function-pointer parameter stays in one piece.
+            args, piece, depth = [], [], 0
+            for char in params + ',':
+                if char == '(':
+                    depth += 1
+                elif char == ')':
+                    depth -= 1
+                if char == ',' and depth == 0:
+                    if ''.join(piece).strip():
+                        args.append(''.join(piece).strip())
+                    piece = []
+                else:
+                    piece.append(char)
             # `...` is a variadic tail and counts as no fixed argument.
-            args = [p for p in params.split(',') if p.strip() and p.strip() != '...']
+            args = [a for a in args if a != '...']
             yield name, len(args), convention
+            cursor = i
 
 
 def main():

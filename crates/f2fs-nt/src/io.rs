@@ -25,6 +25,15 @@
 //! The event is a `NotificationEvent` initialised fresh per request.  Its argument state does
 //! not have to be cleared because it is never reused, which is also why either event type
 //! would do here.
+//!
+//! ## Page size
+//!
+//! **Nothing here assumes the host's page size.**  A request is a byte range and the on-disk unit is
+//! F2FS's 4 KiB block, so a paging request is served as however many block reads it spans: on a host
+//! with 16 KiB pages (Apple Silicon-class hardware, or a Windows target built that way) the memory
+//! manager issues 16 KiB paging I/O and this layer splits it into four block requests, exactly as it
+//! splits the 64 KiB chunks the legacy ReactOS mm asks for.  The only `4096` in the crate is the
+//! format's block size, not a VM page.
 
 /// Prints every block request, for placing a stall.  One line per read is a lot of console for a
 /// working volume, so it is a switch rather than an edit.
@@ -53,6 +62,41 @@ pub struct IrpBlockDevice {
 // its own threads under the volume's locks.  Stating the invariant is what makes it
 // reviewable.
 unsafe impl Send for IrpBlockDevice {}
+
+/// One block request's completion: the event the waiter sleeps on, and the status the lower driver
+/// reported.
+///
+/// The completion routine runs at DISPATCH_LEVEL, so everything it touches must be non-paged; the frame
+/// that holds this value is a driver stack frame (non-paged) or `bigstack`'s pool allocation.
+#[repr(C)]
+struct BlockCompletion {
+    /// Signalled by the completion routine; a `NotificationEvent`, so it stays signalled.
+    event: ffi::KEvent,
+    /// `Irp->IoStatus.Status`, copied before the I/O manager moves on.
+    status: i32,
+    /// `Irp->IoStatus.Information`, copied with it.
+    information: usize,
+}
+
+/// The completion routine: copy the result out, wake the waiter, and keep the IRP.
+///
+/// Returning `STATUS_MORE_PROCESSING_REQUIRED` is what makes this driver the IRP's owner again, so it is
+/// freed by `issue` after the wait rather than by the I/O manager -- which is what allows the event to be
+/// signalled here, at DISPATCH_LEVEL, instead of from the completion APC that never ran on the guest.
+unsafe extern "system" fn block_completed(_device: *mut c_void, irp_ptr: *mut c_void, context: *mut c_void) -> i32 {
+    if irp_ptr.is_null() || context.is_null() {
+        return status::STATUS_MORE_PROCESSING_REQUIRED;
+    }
+    // SAFETY: the I/O manager passes the IRP it is completing and the context this driver installed.
+    let irp = unsafe { &*(irp_ptr.cast::<crate::irp::Irp>()) };
+    // SAFETY: the context is the `completion` local of the frame that is waiting on it.
+    let done = unsafe { &mut *(context.cast::<BlockCompletion>()) };
+    done.status = irp.status();
+    done.information = irp.information();
+    // SAFETY: the event is a live `KEVENT` in that same frame.
+    unsafe { ffi::KeSetEvent((&raw mut done.event).cast(), ffi::IO_NO_INCREMENT as i32, false) };
+    status::STATUS_MORE_PROCESSING_REQUIRED
+}
 
 impl IrpBlockDevice {
     /// Builds a device over `target`, whose volume is `blocks` blocks long.
@@ -84,17 +128,32 @@ impl IrpBlockDevice {
             // SAFETY: NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
             unsafe { ffi::DbgPrint(line.as_c_str()) };
         }
-        if irql != ffi::PASSIVE_LEVEL {
-            // A wait above PASSIVE_LEVEL faults, so refuse instead.
+        if irql > ffi::APC_LEVEL {
+            // Above APC_LEVEL a blocking wait is illegal, so refuse instead of faulting.  APC_LEVEL
+            // itself is allowed **because paging I/O arrives there**: ReactOS's page-in raises IRQL
+            // before `IoPageRead` (`ntoskrnl/mm/section.c:1397`), and every wait this driver performs --
+            // an event signalled by a completion routine, non-paged pool -- is legal at APC.
             return Err(IoError::other(i64::from(
                 status::STATUS_INVALID_DEVICE_REQUEST as u32,
             )));
         }
 
-        // SAFETY: both are plain structures the kernel fills in; zero is a valid starting
-        // state for each, and the event is initialised before use.
-        let mut event: ffi::KEvent = unsafe { core::mem::zeroed() };
-        let mut iosb: ffi::IoStatusBlock = unsafe { core::mem::zeroed() };
+        // **An asynchronous request with a completion routine, not `IoBuildSynchronousFsdRequest`.**
+        //
+        // The synchronous helper asks the I/O manager to signal the event from its completion APC.  That
+        // is fine for a user request and it is *not* fine inside the memory manager's section flush:
+        // measured on the guest, the paging write's disk read built, `IoCallDriver` answered
+        // `STATUS_PENDING` (0x103), and the wait never returned -- the serial trace read `io: built=3`,
+        // `io: called=259`, and no `io: waited`.  A completion routine runs at DISPATCH_LEVEL inside
+        // `IoCompleteRequest`, so its event signal cannot be deferred by an APC being disabled.
+        //
+        // SAFETY: zero is the documented starting state for a `KEVENT` and it is initialised below; the
+        // other two fields are written by the completion routine before the event is signalled.
+        let mut completion = BlockCompletion {
+            event: unsafe { core::mem::zeroed() },
+            status: status::STATUS_PENDING,
+            information: 0,
+        };
         let mut starting = ffi::LargeInteger { QuadPart: offset.unwrap_or(0) };
         let starting_ptr = if offset.is_some() {
             &mut starting as *mut ffi::LargeInteger
@@ -102,22 +161,23 @@ impl IrpBlockDevice {
             core::ptr::null_mut()
         };
         // SAFETY: the event is ours and outlives the request.
-        unsafe { ffi::KeInitializeEvent(&mut event, ffi::NOTIFICATION_EVENT, false) };
+        unsafe { ffi::KeInitializeEvent(&mut completion.event, ffi::NOTIFICATION_EVENT, false) };
 
-        // SAFETY: all the pointers point at live locals or the caller's buffer, which the
-        // caller guarantees is `length` bytes and, for a read or write, block-aligned.
-        // A length the I/O manager cannot express is refused, not truncated: casting would ask
-        // for the low 32 bits of a larger transfer and be told it succeeded.
+        // A length the I/O manager cannot express is refused, not truncated: casting would ask for the
+        // low 32 bits of a larger transfer and be told it succeeded.
         let length = crate::volume::request_length(length)?;
+        // SAFETY: all the pointers point at live locals or the caller's buffer, which the caller
+        // guarantees is `length` bytes and, for a read or write, block-aligned.  No status block is
+        // passed: the completion routine copies `Irp->IoStatus` into `completion` before the I/O manager
+        // would have written one.
         let irp = unsafe {
-            ffi::IoBuildSynchronousFsdRequest(
+            ffi::IoBuildAsynchronousFsdRequest(
                 major,
                 self.target,
                 buffer,
                 length,
                 starting_ptr,
-                &mut event,
-                &mut iosb,
+                core::ptr::null_mut(),
             )
         };
         if irp.is_null() {
@@ -125,33 +185,53 @@ impl IrpBlockDevice {
                 status::STATUS_INSUFFICIENT_RESOURCES as u32,
             )));
         }
+        // SAFETY: the routine runs either inside `IoCallDriver` below or during the wait, and
+        // `completion` outlives both.  All three invocations are requested: a cancelled request must wake
+        // the waiter too.
+        let set = unsafe {
+            ffi::IoSetCompletionRoutineEx(
+                self.target,
+                irp,
+                Some(block_completed),
+                (&raw mut completion).cast(),
+                true,
+                true,
+                true,
+            )
+        };
+        if set < 0 {
+            // The routine was not installed, so nobody owns the IRP but this frame.
+            // SAFETY: the IRP was just built and no completion routine names it.
+            unsafe { ffi::IoFreeIrp(irp) };
+            return Err(IoError::other(i64::from(set as u32)));
+        }
 
-        // SAFETY: the IRP was just built by the call above and is valid.
+        // SAFETY: the IRP was just built and the completion routine installed.
         let status = unsafe { ffi::IoCallDriver(self.target, irp) };
         if status == ffi::STATUS_PENDING {
-            // The completing driver owns the IRP from here and frees it, so this must not.
-            // SAFETY: the event is live and this is the only waiter.
+            // SAFETY: the event is live, this is the only waiter, and the completion routine signals it at
+            // DISPATCH_LEVEL -- no APC has to be delivered for this wait to end.
             unsafe {
                 ffi::KeWaitForSingleObject(
-                    (&raw mut event).cast::<c_void>(),
+                    (&raw mut completion.event).cast::<c_void>(),
                     ffi::EXECUTIVE,
                     ffi::KERNEL_MODE,
                     false,
                     core::ptr::null(),
                 );
             }
-        } else {
-            // Nobody else will free it: the request completed, or never started.
-            // SAFETY: the IRP is still ours because the call did not return `STATUS_PENDING`.
-            unsafe { ffi::IoFreeIrp(irp) };
         }
+        // **The completion routine returned `STATUS_MORE_PROCESSING_REQUIRED`**, so the I/O manager left
+        // the IRP to this driver; it is freed here, exactly once, on both paths.
+        // SAFETY: `IoSetCompletionRoutineEx` succeeded and the request has completed or been cancelled.
+        unsafe { ffi::IoFreeIrp(irp) };
 
-        // SAFETY: the status block was filled by the completing driver before the event was
-        // signalled, and the wait above established that ordering.
-        if iosb.Status != status::STATUS_SUCCESS {
-            return Err(IoError::other(i64::from(iosb.Status as u32)));
+        // SAFETY: the completion routine wrote these fields before signalling the event, and the wait (or
+        // the synchronous completion inside `IoCallDriver`) established that ordering.
+        if completion.status != status::STATUS_SUCCESS {
+            return Err(IoError::other(i64::from(completion.status as u32)));
         }
-        if length != 0 && iosb.Information != length as usize {
+        if length != 0 && completion.information != length as usize {
             // A short transfer leaves the caller's buffer partly stale; say so rather than
             // return data the device did not write.
             return Err(IoError::other(i64::from(

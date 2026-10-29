@@ -116,3 +116,7 @@ pub const STATUS_NOT_A_DIRECTORY: NTSTATUS = 0xC000_0103u32 as NTSTATUS;
 /// package returns the same status from `FsRtlProcessFileLock` when the range is already locked and
 /// the caller asked not to wait.
 pub const STATUS_FILE_LOCK_CONFLICT: NTSTATUS = 0xC000_0054u32 as NTSTATUS;
+
+/// `STATUS_MORE_PROCESSING_REQUIRED`: a completion routine's answer that tells the I/O manager to stop
+/// processing the IRP, leaving it to the driver that set the routine.
+pub const STATUS_MORE_PROCESSING_REQUIRED: NTSTATUS = 0xC000_0016u32 as NTSTATUS;

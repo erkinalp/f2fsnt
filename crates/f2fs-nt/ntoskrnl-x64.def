@@ -4,7 +4,9 @@ LIBRARY ntoskrnl.exe
 EXPORTS
     DbgPrint
     ExAllocatePoolWithTag
+    ExDeleteResourceLite
     ExFreePoolWithTag
+    ExInitializeResourceLite
     FsRtlAllocateFileLock
     FsRtlFastCheckLockForRead
     FsRtlFastCheckLockForWrite
@@ -12,6 +14,7 @@ EXPORTS
     FsRtlFreeFileLock
     FsRtlProcessFileLock
     FsRtlUninitializeFileLock
+    IoBuildAsynchronousFsdRequest
     IoBuildSynchronousFsdRequest
     IoCallDriver
     IoCompleteRequest
@@ -21,6 +24,7 @@ EXPORTS
     IoGetRequestorProcess
     IoRegisterFileSystem
     IoRegisterShutdownNotification
+    IoSetCompletionRoutineEx
     KeInitializeEvent
     KeQuerySystemTime
     KeSetEvent

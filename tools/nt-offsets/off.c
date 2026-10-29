@@ -52,6 +52,32 @@ EMIT(mount_device, offsetof(IO_STACK_LOCATION, Parameters.MountVolume.DeviceObje
 EMIT(fo_related, offsetof(FILE_OBJECT, RelatedFileObject))
 EMIT(fo_flags, offsetof(FILE_OBJECT, Flags))
 EMIT(fo_cbo, offsetof(FILE_OBJECT, CurrentByteOffset))
+EMIT(fo_section, offsetof(FILE_OBJECT, SectionObjectPointer))
+/* The FastIo dispatch table: a file system that supports memory-mapped sections must either publish an
+ * FCB-shaped FsContext with a real ERESOURCE (FsRtlAcquireFileExclusiveCommon dereferences
+ * FcbHeader->Resource at `fastio.c:1629`) or install the two section-synchronization fast-io entries so that
+ * path is never taken.  This driver has no FCB, so it takes the second route and needs the table's size and
+ * the two entries' offsets. */
+EMIT(fastio_size, sizeof(FAST_IO_DISPATCH))
+EMIT(fastio_sizeof, offsetof(FAST_IO_DISPATCH, SizeOfFastIoDispatch))
+EMIT(fastio_acquire_section, offsetof(FAST_IO_DISPATCH, AcquireFileForNtCreateSection))
+EMIT(fastio_release_section, offsetof(FAST_IO_DISPATCH, ReleaseFileForNtCreateSection))
+/* The FSRTL_COMMON_FCB_HEADER a file object's FsContext must point at when the memory manager reads a
+ * section: `MmMakeSegmentResident` reads `((PFSRTL_COMMON_FCB_HEADER)FileObject->FsContext)->ValidDataLength`
+ * to decide whether a page is readable or is a zero-filled hole (`ntoskrnl/mm/section.c:1802`).  A driver
+ * whose FsContext is not this shape gives the memory manager a garbage VDL, and the guest page-faults in
+ * with zeros without ever asking the filesystem for the bytes. */
+EMIT(fcb_size, sizeof(FSRTL_COMMON_FCB_HEADER))
+EMIT(fcb_nodetype, offsetof(FSRTL_COMMON_FCB_HEADER, NodeTypeCode))
+EMIT(fcb_nodesize, offsetof(FSRTL_COMMON_FCB_HEADER, NodeByteSize))
+EMIT(fcb_flags, offsetof(FSRTL_COMMON_FCB_HEADER, Flags))
+EMIT(fcb_resource, offsetof(FSRTL_COMMON_FCB_HEADER, Resource))
+EMIT(fcb_paging_resource, offsetof(FSRTL_COMMON_FCB_HEADER, PagingIoResource))
+EMIT(fcb_allocation, offsetof(FSRTL_COMMON_FCB_HEADER, AllocationSize))
+EMIT(fcb_filesize, offsetof(FSRTL_COMMON_FCB_HEADER, FileSize))
+EMIT(fcb_vdl, offsetof(FSRTL_COMMON_FCB_HEADER, ValidDataLength))
+EMIT(eresource_size, sizeof(ERESOURCE))
+EMIT(fo_fscontext2, offsetof(FILE_OBJECT, FsContext2))
 EMIT(fo_sync_io, FO_SYNCHRONOUS_IO)
 EMIT(irp_paging_io, IRP_PAGING_IO)
 EMIT(vpb_size, sizeof(VPB))

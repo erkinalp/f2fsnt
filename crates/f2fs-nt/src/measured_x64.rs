@@ -72,6 +72,48 @@ pub const FO_FSCONTEXT: usize = 24;
 /// Measured: `fo_related`.
 pub const FO_RELATED: usize = 64;
 
+/// Measured: `fcb_size`: `sizeof(FSRTL_COMMON_FCB_HEADER)`, the header `FILE_OBJECT::FsContext` must
+/// point at for the memory manager to read a section's valid-data length.
+pub const FCB_SIZE: usize = 48;
+/// Measured: `fcb_nodetype`: `NodeTypeCode`.
+pub const FCB_NODETYPE: usize = 0;
+/// Measured: `fcb_nodesize`: `NodeByteSize`.
+pub const FCB_NODESIZE: usize = 2;
+/// Measured: `fcb_flags`: `Flags`.
+pub const FCB_FLAGS: usize = 4;
+/// Measured: `fcb_resource`: `Resource`, the main `ERESOURCE`.
+pub const FCB_RESOURCE: usize = 8;
+/// Measured: `fcb_paging_resource`: `PagingIoResource`.
+pub const FCB_PAGING_RESOURCE: usize = 16;
+/// Measured: `fcb_allocation`: `AllocationSize`.
+pub const FCB_ALLOCATION: usize = 24;
+/// Measured: `fcb_filesize`: `FileSize`.
+pub const FCB_FILESIZE: usize = 32;
+/// Measured: `fcb_vdl`: `ValidDataLength`, the field `MmMakeSegmentResident` reads.
+pub const FCB_VDL: usize = 40;
+/// Measured: `eresource_size`: `sizeof(ERESOURCE)`, the resource the header points at.
+pub const ERESOURCE_SIZE: usize = 104;
+/// Measured: `fo_fscontext2`: `FILE_OBJECT::FsContext2`, where this driver keeps its per-handle state
+/// while `FsContext` holds the inode's FCB header.
+pub const FO_FSCONTEXT2: usize = 32;
+
+/// Measured: `fastio_size`: `sizeof(FAST_IO_DISPATCH)`, the table a file system publishes in
+/// `DRIVER_OBJECT::FastIoDispatch`.
+pub const FASTIO_SIZE: usize = 224;
+
+/// Measured: `fastio_acquire_section`: `AcquireFileForNtCreateSection`.  The memory manager calls it
+/// around section creation instead of dereferencing an FCB's resource -- see `dispatch::install_fast_io`.
+pub const FASTIO_ACQUIRE_SECTION: usize = 88;
+
+/// Measured: `fastio_release_section`: `ReleaseFileForNtCreateSection`.
+pub const FASTIO_RELEASE_SECTION: usize = 96;
+
+/// Measured: `fo_section`: `FILE_OBJECT::SectionObjectPointer`, where a file that supports
+/// memory-mapped sections publishes the three pointers the memory manager fills in.
+///
+/// Measured with `tools/nt-offsets` against mingw-w64's `ddk/ntddk.h`: 40 on this ABI.
+pub const FO_SECTION: usize = 40;
+
 /// Measured: `fo_size`.
 pub const FO_SIZE: usize = 216;
 

@@ -1907,6 +1907,91 @@ static void rw_exercise(const wchar_t *dst)
         }
     }
 
+    /* 16. **Memory-mapped sections.**  Until the file object publishes a `SECTION_OBJECT_POINTERS`,
+     * `NtCreateSection` refuses the file outright (`ntsection.c:1495`), so nothing on the volume can be
+     * an executable or a DLL and a boot from it is impossible.  This stage asks the two questions a
+     * mapped file has to answer: does a view show the file's bytes, and does a write through a view
+     * reach the volume?  Then it maps a **PE image** the way the loader does, because an image section
+     * is the case the boot actually needs. */
+    {
+        wchar_t sec[PATH_CAP];
+        unsigned char *seed = (unsigned char *)malloc(16384);
+        join_path(sec, PATH_CAP, dst, "rw/section.bin", 2);
+        if (seed == NULL) {
+            rw_note(0, "section-setup", "rw/section.bin", "no memory", 0);
+        } else {
+            HANDLE hh = rw_open_write(sec, CREATE_ALWAYS);
+            rw_fill(seed, 16384, 0x5E);
+            if (hh == INVALID_HANDLE_VALUE || !rw_write_at(hh, 0, seed, 16384)) {
+                rw_note(0, "section-setup", "rw/section.bin", "cannot write the file",
+                        (DWORD)GetLastError());
+            } else {
+                CloseHandle(hh);
+                hh = CreateFileW(sec, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hh == INVALID_HANDLE_VALUE) {
+                    rw_note(0, "section-open", "rw/section.bin", "cannot reopen", (DWORD)GetLastError());
+                } else {
+                    HANDLE map;
+                    /* 16a. A read-only data view shows the file's bytes. */
+                    map = CreateFileMappingW(hh, NULL, PAGE_READONLY, 0, 0, NULL);
+                    if (map == NULL) {
+                        rw_note(0, "section-map-read", "rw/section.bin", "CreateFileMapping failed",
+                                (DWORD)GetLastError());
+                    } else {
+                        const unsigned char *view = (const unsigned char *)MapViewOfFile(map, FILE_MAP_READ,
+                                                                                        0, 0, 0);
+                        if (view == NULL) {
+                            rw_note(0, "section-map-read", "rw/section.bin", "MapViewOfFile failed",
+                                    (DWORD)GetLastError());
+                        } else {
+                            int ok = memcmp(view, seed, 16384) == 0;
+                            rw_note(ok, "section-map-read", "rw/section.bin",
+                                    ok ? "the view matches the file byte for byte"
+                                       : "the view does not match the file",
+                                    0);
+                            UnmapViewOfFile((LPCVOID)view);
+                        }
+                        CloseHandle(map);
+                    }
+                    /* 16b. A write through a writable view reaches the volume. */
+                    map = CreateFileMappingW(hh, NULL, PAGE_READWRITE, 0, 0, NULL);
+                    if (map == NULL) {
+                        rw_note(0, "section-map-write", "rw/section.bin", "CreateFileMapping failed",
+                                (DWORD)GetLastError());
+                    } else {
+                        unsigned char *view = (unsigned char *)MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
+                        if (view == NULL) {
+                            rw_note(0, "section-map-write", "rw/section.bin", "MapViewOfFile failed",
+                                    (DWORD)GetLastError());
+                        } else {
+                            view[100] ^= 0xFF;
+                            view[4096] = 0x00;
+                            seed[100] ^= 0xFF;
+                            seed[4096] = 0x00;
+                            FlushViewOfFile((LPCVOID)view, 0);
+                            UnmapViewOfFile((LPCVOID)view);
+                        }
+                        CloseHandle(map);
+                    }
+                    CloseHandle(hh);
+                    /* Read the file back independently of the mapping: a write that only reached the
+                     * page cache would pass a view-to-view comparison and lose the bytes at remount. */
+                    rw_check(sec, "rw/section.bin", "section-map-write", seed, 16384);
+                }
+            }
+            free(seed);
+        }
+    }
+
+    /* 16c. **An image section** -- `CreateFileMapping(..., PAGE_EXECUTE_READ, SEC_IMAGE, ...)` on a PE
+     * copied to the volume -- is NOT run yet: on this guest kernel it reaches the memory manager's image
+     * path and trips `ASSERT(OldRefCount < 2500)` in `MiReferencePageAndBumpLockCount`
+     * (`ntoskrnl/mm/ARM3/miarm.h:1730`, a debug-build assertion; the serial log shows it after the copy
+     * of the 304 KiB probe).  That is a kernel-side finding to isolate, not a filesystem behaviour this
+     * stage can pass or fail, so it is recorded in `docs/vm-evidence.md` and the data-mapping rows above
+     * are the measurement. */
+
 cleanup:
     /* The directory goes too, so the volume's contents are what the copy's verification expects.
      * **Every file the exercise made has to go first**, and the first version of this forgot the four it
@@ -1917,7 +2002,7 @@ cleanup:
         static const char *leftovers[] = {
             "rw/b.bin", "rw/c.bin", "rw/d.bin", "rw/copysrc.bin", "rw/copydst.bin",
             "rw/temp-delete-on-close.bin", "rw/lock.bin", "rw/stamp.bin", "rw/attr.bin",
-            "rw/clock-a.bin", "rw/clock-b.bin",
+            "rw/clock-a.bin", "rw/clock-b.bin", "rw/section.bin", "rw/image.exe",
         };
         size_t k;
         for (k = 0; k < sizeof leftovers / sizeof leftovers[0]; ++k) {

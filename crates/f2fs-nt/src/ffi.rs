@@ -170,6 +170,37 @@ unsafe extern "system" {
         Event: *mut KEvent,
         IoStatusBlock: *mut IoStatusBlock,
     ) -> PVOID;
+    /// Builds an IRP for a lower driver **without** asking the I/O manager to complete it through a
+    /// thread APC.  Paired with [`IoSetCompletionRoutineEx`], the completion routine signals an event the
+    /// caller waits on, which is the only shape that works when the wait happens with kernel APCs deferred.
+    ///
+    /// Measured, and the reason this driver switched: a paging write from the memory manager's section
+    /// flush issued `IoBuildSynchronousFsdRequest`'s disk read, `IoCallDriver` answered
+    /// `STATUS_PENDING`, and the wait never returned -- the synchronous request's event is signalled from
+    /// the I/O manager's completion APC, which is not delivered in that context.  The serial trace showed
+    /// `io: built=3`, `io: called=259`, and no `io: waited`.
+    pub fn IoBuildAsynchronousFsdRequest(
+        MajorFunction: ULONG,
+        DeviceObject: PVOID,
+        Buffer: PVOID,
+        Length: ULONG,
+        StartingOffset: *mut LargeInteger,
+        IoStatusBlock: *mut IoStatusBlock,
+    ) -> PVOID;
+    /// Sets a completion routine that runs at DISPATCH_LEVEL, inside `IoCompleteRequest`.
+    ///
+    /// Seven arguments, exported by ReactOS (`ntoskrnl.spec:485`) and declared by mingw
+    /// (`ddk/wdm.h:12627`).  The routine must return `STATUS_MORE_PROCESSING_REQUIRED` so the I/O manager
+    /// leaves the IRP to this driver, which frees it after the wait.
+    pub fn IoSetCompletionRoutineEx(
+        DeviceObject: PVOID,
+        Irp: PVOID,
+        CompletionRoutine: Option<unsafe extern "system" fn(PVOID, PVOID, PVOID) -> NTSTATUS>,
+        Context: PVOID,
+        InvokeOnSuccess: bool,
+        InvokeOnError: bool,
+        InvokeOnCancel: bool,
+    ) -> NTSTATUS;
     pub fn IoCallDriver(DeviceObject: PVOID, Irp: PVOID) -> NTSTATUS;
     pub fn IoFreeIrp(Irp: PVOID);
     pub fn KeSetEvent(Event: PVOID, Increment: i32, Wait: bool) -> i32;
@@ -323,6 +354,15 @@ unsafe extern "system" {
     /// Frees a `FILE_LOCK` allocated by [`FsRtlAllocateFileLock`].
     pub fn FsRtlFreeFileLock(FileLock: PVOID);
 
+    /// Initialises an `ERESOURCE` in the caller's storage.
+    ///
+    /// The inode block's `FSRTL_COMMON_FCB_HEADER.Resource` points at one: the memory manager's
+    /// section path reads the header, and any `FsRtl` routine that acquires a file's main resource
+    /// will acquire this.  Exported by ReactOS (`ntoskrnl.spec:98`).
+    pub fn ExInitializeResourceLite(Resource: PVOID) -> NTSTATUS;
+    /// Releases an `ERESOURCE` initialised by [`ExInitializeResourceLite`].
+    pub fn ExDeleteResourceLite(Resource: PVOID) -> NTSTATUS;
+
     /// The process that issued an IRP: the thread's process, or the environment the request was
     /// issued under (`IoGetRequestorProcess`, exported at `ntoskrnl.spec:430`).
     ///
@@ -417,8 +457,17 @@ pub const SYNCHRONIZATION_EVENT: u32 = 1;
 /// waiting on it, which is every query.
 pub const IO_NO_INCREMENT: i8 = 0;
 
-/// `PASSIVE_LEVEL`, the only IRQL at which this crate's blocking waits are legal.
+/// `PASSIVE_LEVEL`, where ordinary requests and all of this driver's own waits run.
 pub const PASSIVE_LEVEL: u8 = 0;
+
+/// `APC_LEVEL`.
+///
+/// **Paging I/O arrives here, not at `PASSIVE_LEVEL`.**  ReactOS's section page-in raises to
+/// `APC_LEVEL` before it calls `IoPageRead` (`ntoskrnl/mm/section.c:1397`, measured as `entry major=3
+/// irql=1` on the guest), and this driver's waits -- `KeWaitForSingleObject` on an event signalled by a
+/// completion routine, pool allocation from non-paged pool -- are legal at this level.  Refusing them
+/// made every mapped read fail its page-in.
+pub const APC_LEVEL: u8 = 1;
 
 /// `IRP_MJ_READ`.
 pub const IRP_MJ_READ: ULONG = 0x03;

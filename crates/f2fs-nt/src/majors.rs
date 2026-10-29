@@ -833,6 +833,99 @@ mod tests {
         );
     }
 
+    /// **Every created file object publishes a `SECTION_OBJECT_POINTERS`, and the last close frees it.**
+    ///
+    /// Same shape as the lock test: the handlers are `#[cfg(windows)]`, so the host can only read the
+    /// source.  What the assertions protect is the pair that makes mapping possible at all -- the
+    /// pointer set on the file object (null means `NtCreateSection` refuses the file) and its block
+    /// allocated from **non-paged** pool and zeroed (the memory manager dereferences those words).
+    #[test]
+    fn every_file_object_publishes_a_section_block() {
+        let source = include_str!("dispatch.rs");
+        assert!(
+            source.contains("(*file).set_section_object_pointer("),
+            "create must publish the section pointers; a null one makes the file unmappable"
+        );
+        assert!(
+            source.contains("ffi::ExAllocatePoolWithTag("),
+            "the block must come from the kernel's pool"
+        );
+        assert!(
+            source.contains("ffi::NON_PAGED_POOL"),
+            "the memory manager writes into the block, so it cannot be pageable"
+        );
+        assert!(
+            source.contains("core::ptr::write_bytes(allocated.cast::<u8>(), 0, crate::inode::BLOCK_SIZE)"),
+            "the block must be zeroed: garbage there is a section object pointer Mm would dereference"
+        );
+        assert!(
+            source.contains("state.inodes.object_opened(outcome.ino)"),
+            "the block must be counted per file object, so the last close can free it"
+        );
+        assert!(
+            source.contains("state.inodes.free(ino,"),
+            "the last close must free the block"
+        );
+        assert!(
+            source.contains("ffi::ExFreePoolWithTag(pointer as Pvoid, crate::inode::TAG)"),
+            "the free must use the allocation's own tag"
+        );
+        // The second half of the block: the FCB header the memory manager reads.  A missing
+        // `FsContext` publication is what made a mapped file read as zeros on the guest.
+        assert!(
+            source.contains("(*file).set_fs_context((pointer + crate::inode::FCB_OFFSET) as Pvoid)"),
+            "FsContext must be the FCB header, not the per-handle context"
+        );
+        assert!(
+            source.contains("(*file).set_fs_context2(context.cast())"),
+            "the per-handle context belongs in FsContext2"
+        );
+        assert!(
+            source.contains("crate::inode::set_sizes("),
+            "the FCB header's sizes must be published at create and refreshed after writes"
+        );
+        assert!(
+            source.contains("ffi::ExInitializeResourceLite("),
+            "the FCB header's Resource must be a real ERESOURCE"
+        );
+    }
+
+    /// **The section-synchronization fast-io entries are published, because the alternative is a bugcheck.**
+    ///
+    /// `FsRtlAcquireToCreateMappedSection` casts `FileObject->FsContext` to an `FSRTL_COMMON_FCB_HEADER`
+    /// and dereferences `FcbHeader->Resource` when the driver has no `AcquireFileForNtCreateSection`
+    /// (`ntoskrnl/fsrtl/fastio.c:1629`).  This driver's FsContext is a `FileContext`, not an FCB, and the
+    /// guest bugchecked exactly there on the first `CreateFileMapping` -- so the table existing, being
+    /// published on the driver object, and naming both callbacks is what keeps the fallback away.
+    #[test]
+    fn the_section_synchronization_fast_io_entries_are_published() {
+        let source = include_str!("dispatch.rs");
+        assert!(
+            source.contains("unsafe { install_fast_io(driver_object) }"),
+            "DriverEntry must publish the fast-io dispatch before anything can open a file"
+        );
+        assert!(
+            source.contains("(*driver_object).FastIoDispatch"),
+            "the table must reach the driver object the I/O manager reads"
+        );
+        for entry in ["FASTIO_ACQUIRE_SECTION", "FASTIO_RELEASE_SECTION"] {
+            assert!(
+                source.contains(entry),
+                "the table must fill the measured offset `{entry}`; a guessed offset points at another callback"
+            );
+        }
+        for callback in ["acquire_for_nt_create_section", "release_for_nt_create_section"] {
+            assert!(
+                source.contains(callback),
+                "the callback `{callback}` must exist and be published; a null entry re-enables the FCB cast"
+            );
+        }
+        assert!(
+            source.contains("SizeOfFastIoDispatch") || source.contains("FASTIO_SIZE as u32"),
+            "the table's own size goes in its first field"
+        );
+    }
+
     /// The volume does not advertise a capability the driver does not honour.
     ///
     /// `FILE_PERSISTENT_ACLS` (0x0000_0008) is Windows' promise that a file system **preserves and
