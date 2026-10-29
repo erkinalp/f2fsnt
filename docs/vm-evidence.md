@@ -6688,3 +6688,46 @@ It stops before linking, in a library the setup pulls in:
 so the path to a patched installer is: fix that (a header/API mismatch in this revision of the fork), then apply
 the three F2FS edits above, rebuild `libernt.exe`, and put it into the live image on the media.  That is
 setup-source work, measured to be buildable, not an unknown.
+
+### Phase E: the CD's installer identified, the rebuilt wizard measured, and why the live session cannot load the driver
+
+**Which binary is the installer.**  On the BootCD `reactos/system32/setup.exe` is a 30 KB launcher, the root
+`setup.exe` is the multi-language "install / explore the CD" app, and the wizard is **`i386/reactos.exe`**
+(1,113,600 bytes, "Welcome to the ReactOS Setup Wizard").  The wizard locates its installation source with
+`GetSourcePaths()` (`base/setup/lib/setuplib.c:363`), which takes its own image path and strips the file name --
+so a patched installer must live in `i386/` next to `txtsetup.sif`.  Replacing `reactos/system32/setup.exe`
+instead makes the wizard report that it cannot find `txtsetup.sif`.
+
+**The rebuilt wizard builds and runs, after three Vista-era dependencies are removed.**  `base/setup/libernt` in
+this tree builds for an NT 5.2 ABI, which hides the shrink API and does not export several APIs the sources use.
+The build fixes, each a one-liner with the reason in a comment: local `SHRINK_VOLUME_INFORMATION` /
+`FSCTL_SHRINK_VOLUME` (Vista-gated in `psdk/winioctl.h`), `#include <winnls.h>` plus a fallback
+`LOCALE_SKEYBOARDSTOINSTALL` (94), `#include <winsock2.h>` before `netiodef.h` in `sdk/lib/uuid/npi_moduleid.c`
+(`u_short`), a statically linked copy of mingw's `libdwmapi.a` replaced by dropping the call (`REACTOS_SETUP_NO_DWM`
+in `frame.c:464`), `TaskDialogIndirect` replaced by a MessageBox fallback (`REACTOS_SETUP_NO_TASKKDIALOG`), and
+`LoadIconWithScaleDown` (comctl32 ordinal 381) replaced by a `LoadImage` helper (`iconcompat.c`).  Without the
+last three the process does not start on the live image at all: "ordinal 381 could not be located in
+comctl32.dll", then "ordinal 345", then "dwmapi.dll was not found".  `ninja base/setup/libernt/libernt.exe`
+produces a 1,778,527-byte binary that starts and shows the LiberNT wizard.
+
+**The rebuilt wizard shows no disk rows**, although the disk APIs work.  A probe added to the disk page measured
+`NtQuerySystemInformation(SystemDeviceInformation)` -> success with **1 disk** (24 bytes returned),
+`NtOpenFile("\Device\Harddisk0\Partition0")` -> success, and the geometry/MBR chain (`IOCTL_DISK_GET_DRIVE_GEOMETRY`,
+`IOCTL_SCSI_GET_ADDRESS`, `NtReadFile`) all succeed -- yet the listview has no visible rows and **Next stays
+disabled**, so the wizard cannot reach its summary page.  The regression is in this revision's UI, not in disk
+enumeration, and it is why the CD keeps the stock wizard.
+
+**The live session cannot load a driver at run time.**  `OpenSCManagerW` fails with
+`ERROR_PATH_NOT_FOUND` (3) -- there is no service control manager in the live image -- and `NtLoadDriver`,
+called with a service key created in the in-RAM registry, answers **0x61** for every image path tried
+(`\??\D:\i386\system32\drivers\f2fs.sys`, `\??\E:\...`, `\SystemRoot\system32\drivers\f2fs.sys`,
+`\??\C:\reactos\system32\drivers\f2fs.sys`).  So an installer cannot bring F2FS up in the live session by
+itself; F2FS must be loaded at boot (a live-hive `Services\f2fs` entry) or written offline by a user-mode
+writer.
+
+**The medium that ships with this round** is `ros-f2fs-medium.iso` (461,991,936 bytes): the stock wizard plus
+`f2fs.sys` under `i386/system32/drivers/` and `reactos/system32/drivers/`, `uf2fs.dll` under `i386/system32/`
+and `reactos/system32/`, a `txtsetup.sif` with `f2fs.sys = 1,,,,,,x,4,,,,1,4` and
+`uf2fs.dll = 1,,,,,,,2,,,,1,2`, and the rebuilt `reactos.cab`.  It boots to the ReactOS LiveCD window
+(`livee/p0_livecd.png`), and the earlier experiments that replaced the wizard are preserved as separate ISOs
+and documented above.
