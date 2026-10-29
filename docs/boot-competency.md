@@ -263,12 +263,20 @@ cache today).
 Honest limits are in `STATUS.md`: a mapped inode's block is leaked rather than freed because `DataSectionObject`
 can still be live at the last close.
 
+## Phase C is closed
+
+Every item in the table above is measured: sections (data and image), the cache manager on every handle of
+a file with content, cached reads and writes (a write is visible through an existing mapping), the non-cached
+path, the flush chain on cleanup, write-through and shutdown, `FILE_WRITE_THROUGH` as a range flush,
+paging-I/O reentrancy, and the per-inode stream registry.  The one deliberate gap is an optimisation: the
+fast-io entries are published but return FALSE, so the IRP path is the measured cache path.
+
 ## Phase D -- the boot itself
 
 | item | why it blocks a boot | how it is measured |
 | --- | --- | --- |
 | `f2fs.sys` loaded as a **boot driver** from the volume | the loader maps boot drivers itself (`peloader.c:407`), so this works without sections -- and it is what makes the rest possible | the guest's serial log showing `f2fs.sys: registered as a filesystem` before `smss` |
-| a real image boots from the volume | everything above is a prerequisite, not a substitute | `scripts/e2e/f2fs-boot.sh all --boot-files ...`, reaching a user session |
+| a real image boots from the volume | everything above is a prerequisite, not a substitute | `scripts/e2e/f2fs-boot.sh all --boot-files ...` reaches the payload on f2fs today (10 journeys passed, 0 pending); the system-root boot to `smss` is the remaining step |
 | crash consistency on a boot volume | a power cut must not make the machine unbootable | kill the VM mid-write, reboot, `fsck` clean and the system starts |
 
 ## What this plan does not claim

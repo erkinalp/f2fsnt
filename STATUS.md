@@ -34,7 +34,7 @@ The last ReactOS round (2026-10-28) found and fixed four driver defects and one 
 listed with the commit and the measurement that closed it, because a fix without a failing case in front of
 it is a claim.
 
-### Phase C: sections closed, the cache manager attached
+### Phase C: closed
 
 A file on the volume can now be **mapped** and read and written through the view (row above).  Seven
 measured contracts had to be met, each found by a guest failure rather than by reading:
@@ -102,8 +102,21 @@ Honest limits:
   the probe's round: `shutdown: flushed streams=0`, because every handle was closed first and cleanup had
   already flushed its section; the zero is the evidence that the cleanup chain did its job, and the code
   covers the case where it has not.
-* **Still missing from the cache manager**: the fast-io read/write entries are published but still return
-  FALSE (the IRP path serves the cache); the two paths would agree, but only the IRP one is measured.  `CcInitializeCacheMap` is called on
+* **Phase C's list is now closed**, item by item: sections (data and image), a `SectionObjectPointer` and
+  `CcInitializeCacheMap` on every handle of a file with content, the cached read and write paths, the
+  non-cached path kept alive (the probe still exercises it on files with no cache map), the flush chain
+  (`CcFlushCache` then commit on cleanup, write-through and shutdown), `FILE_WRITE_THROUGH` as a range
+  flush, paging-I/O reentrancy against the non-recursive gate (paging paths take the gate themselves and
+  the Cc callbacks take the *paging* resource, never the gate), and the per-inode stream registry the
+  shutdown flush enumerates.
+* **The one remaining cache-manager item is an optimisation, not a capability**: the fast-io read/write
+  entries are published (the kernel asserts they exist for a cached handle) but return FALSE, so the IRP
+  path serves the cache.  Only that path is measured.
+* **Next frontier: Phase D, the boot.**  The loader side is already green -- `contrib/freeldr-f2fs/` reads
+  F2FS and the harness's Phase-2 journeys 09, 10, 11, 12, 13, 14, 15 and 17 all pass (10 passed, 0 pending
+  when rebuilt from the PR branch).  With sections in place the reason a system root could not live on F2FS
+  is gone: `smss.exe` is an image section, and image sections now load from the volume.  What is left is to
+  install a ReactOS system root onto an F2FS volume, boot `f2fs.sys` as a boot driver, and reach `smss`.  `CcInitializeCacheMap` is called on
   every handle of a file that has content (a zero-length file is skipped: ReactOS's section code refuses
   a zero-size file with `STATUS_MAPPED_FILE_SIZE_ZERO` and the cache manager has no status return -- it
   raises), with the four `CACHE_MANAGER_CALLBACKS` taking the header's **paging** resource shared and
