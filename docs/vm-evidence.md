@@ -6795,3 +6795,22 @@ DLL) that exports `WaitOnAddress`, `WakeByAddressSingle` and `WakeByAddressAll` 
 implementation (a table of waiters keyed by address, woken by the corresponding wake calls), so that
 `uf2fs.dll` -- and any other Rust component on the medium -- can load.  Alternatively the DLL can be built
 without Rust's synchronisation paths, which means revisiting its use of `std`.
+
+### Phase E: the shim cannot shadow an apiset name -- the fix has to be on the import side
+
+Placing a real `api-ms-win-core-synch-l1-2-0.dll` (a 85 KB DLL exporting `WaitOnAddress`, `WakeByAddressSingle`
+and `WakeByAddressAll` over an address-keyed waiter table, built with mingw) into `reactos/system32/` does **not**
+help: the loader still reports the missing entry point, because ReactOS resolves `api-ms-win-core-*` names
+through its **apiset schema** rather than a file of that name in `system32`.  Measured on a medium carrying the
+shim: the same "procedure entry point WaitOnAddress could not be located" dialog, and the probe never runs.
+
+So the remaining options are all on the import side:
+
+* build `uf2fs.dll` without Rust's synchronisation paths (the `WaitOnAddress` import comes from Rust's standard
+  library, which uses it for `Once`/`Condvar`), or
+* teach the medium's apiset schema about a provider DLL (a registry change in the live hive), or
+* rewrite the provider's import to point at a DLL that ships with it.
+
+None of those is a small change, and the medium shipped in this round deliberately keeps the stock wizard and no
+shim, so the artefacts stay coherent: `ros-f2fs-medium.iso`, stock wizard plus `f2fs.sys`/`uf2fs.dll` and the
+`txtsetup.sif` entries, which boots to the LiveCD GUI.
