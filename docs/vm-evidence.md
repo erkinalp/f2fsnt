@@ -6414,3 +6414,28 @@ DACL for SYSTEM and Administrators) and for the create's `AllocationSize`.
 
 That is the named next step, together with the `OldRefCount < 2500` assertion (`mm/ARM3/miarm.h:1730`) that
 follows it.
+
+### The paging file is created; the boot now dies while writing it
+
+Three defects in this driver's handling of the first `SET_SECURITY` a boot sends -- the two-SID DACL
+`NtCreatePagingFile` attaches to `pagefile.sys` -- and each was measured, in order:
+
+1. **`STATUS_INVALID_SECURITY_DESCR` had the wrong number** (`0xC000007A`, which is
+   `STATUS_PROCEDURE_NOT_FOUND`; the real code is `0xC0000079`), so the guest reported a status that sent the
+   search in the wrong direction.
+2. **A zero owner/group offset meant "read the header as a SID".**  The pagefile descriptor is built with
+   `RtlCreateSecurityDescriptor` + `RtlSetDaclSecurityDescriptor` only, so both offsets are zero; the parser
+   read the descriptor's own first bytes as a SID and refused with `BadOffset`.  Measured with a probe:
+   `sec: parse-failed=72` -- 72 bytes, the exact shape.
+3. **The DACL names only SYSTEM and Administrators**, which a POSIX mode cannot express.  Refusing broke the
+   create; mapping them into a class would have widened the file.  The parser now counts them
+   (`Parsed::ignored`, `Parsed::mapped`) and the writer applies the mode **only when at least one ACE mapped**,
+   so a descriptor the mode cannot represent leaves the mode alone instead of turning the file into
+   `----------`.  With that, a second failure showed up: `NtCreatePagingFile ... failed with C0000022`
+   (`STATUS_ACCESS_DENIED`) on the reopen, because the first pass had written mode 0.
+
+Result (`serial64.log`): `sec: ok=1771`, **no `NtCreatePagingFile` failure at all**, and the boot proceeds to
+write the paging file -- where it now stops with `ASSERT(OldRefCount < 2500)`
+(`ntoskrnl/mm/ARM3/miarm.h:1730`) after a run of block writes.  That assertion is the memory manager's
+page-lock counter, the same class of imbalance Phase C measured when a paging read left the tail of a chunk
+uninitialised; the next measurement is our paging **write** completion while the paging file is being filled.

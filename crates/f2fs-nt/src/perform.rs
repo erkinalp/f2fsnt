@@ -140,6 +140,7 @@ pub fn resolve(volume: &VolumeContext, path: &str) -> core::result::Result<(Pres
     let _held = crate::gate::enter();
 
     let Some(mount) = volume.mount.as_ref() else {
+        trace_num("sec: no-mount", 0);
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
     let fs = mount.open()?;
@@ -484,12 +485,27 @@ pub fn set_security(
     // writers would each checkpoint a state that omits the other's entries.
     commit_pending(state)?;
     let volume = &state.volume;
-    let parsed = crate::security::parse(descriptor).map_err(|_| status::STATUS_INVALID_SECURITY_DESCR)?;
+    let parsed = match crate::security::parse(descriptor) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            trace_num("sec: parse-failed", descriptor.len() as u32);
+            return Err(status::STATUS_INVALID_SECURITY_DESCR);
+        }
+    };
+    trace_num("sec: parsed-len", descriptor.len() as u32);
     let Some(mount) = volume.mount.as_ref() else {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
-    // The parts to write, each only when the mask names it.
-    let mode = (information & DACL_SECURITY_INFORMATION != 0).then_some(parsed.mode);
+    // The parts to write, each only when the mask names it -- and the **mode only when some ACE could
+    // decide it**.  Measured: the DACL `NtCreatePagingFile` attaches names only SYSTEM and
+    // Administrators, so nothing maps; writing `mode = 0` from it turned `pagefile.sys` into
+    // `----------` and the next open was denied (`NtCreatePagingFile ... failed with C0000022`,
+    // STATUS_ACCESS_DENIED) instead of proceeding.
+    let mode = (information & DACL_SECURITY_INFORMATION != 0 && parsed.mapped > 0)
+        .then_some(parsed.mode);
+    if parsed.ignored > 0 {
+        trace_num("sec: ignored-aces", u32::from(parsed.ignored));
+    }
     let owner = if information & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION) != 0 {
         // A mask that names only one of the two leaves the other as it is, so the current value is read
         // first rather than invented.

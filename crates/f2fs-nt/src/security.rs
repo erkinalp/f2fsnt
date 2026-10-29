@@ -315,6 +315,21 @@ pub struct Parsed {
     pub uid: Option<u32>,
     /// The group's gid, when the SID uses the Unix convention.
     pub gid: Option<u32>,
+    /// How many allow-ACEs landed in a POSIX class, i.e. how many actually decided `mode`.
+    ///
+    /// When this is zero, `mode` is zero because **nothing was representable**, not because the caller
+    /// asked for no access; a caller must then leave the file's mode alone instead of overwriting it
+    /// with `----------`.
+    pub mapped: u8,
+    /// How many allow-ACEs named a trustee with no POSIX class (SYSTEM, Administrators, ...).
+    ///
+    /// Those grants are **not** applied: a POSIX mode has three classes and inventing a fourth would
+    /// be a lie.  They are counted rather than refused because refusing the whole request is worse --
+    /// measured: the very first `SET_SECURITY` a boot sends is the one `NtCreatePagingFile` attaches
+    /// to `pagefile.sys`, a two-ACE DACL for SYSTEM and Administrators, and refusing it makes
+    /// `NtCreatePagingFile` fail and the boot stop (a `0xC000007A` the guest reported, which was also
+    /// this driver's mis-numbered `STATUS_INVALID_SECURITY_DESCR` -- the real code is 0xC0000079).
+    pub ignored: u8,
 }
 
 /// Why a descriptor was refused.
@@ -354,14 +369,20 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, Refusal> {
     if dacl_at == 0 || control & SE_DACL_PRESENT == 0 {
         return Err(Refusal::Unsupported);
     }
-    let owner = Sid::read(bytes, owner_at).ok_or(Refusal::BadOffset)?;
-    let group = Sid::read(bytes, group_at).ok_or(Refusal::BadOffset)?;
+    // **A zero offset means "this part is absent", not "read the header as a SID".**  Measured: the
+    // DACL `NtCreatePagingFile` attaches to `pagefile.sys` has no owner and no group
+    // (`RtlCreateSecurityDescriptor` + `RtlSetDaclSecurityDescriptor` only), and reading the header
+    // as a SID made every such descriptor `BadOffset` -- which refused the create.
+    let owner = if owner_at == 0 { None } else { Some(Sid::read(bytes, owner_at).ok_or(Refusal::BadOffset)?) };
+    let group = if group_at == 0 { None } else { Some(Sid::read(bytes, group_at).ok_or(Refusal::BadOffset)?) };
     let acl = bytes.get(dacl_at..).ok_or(Refusal::BadOffset)?;
     if acl.len() < ACL_HEADER {
         return Err(Refusal::Truncated);
     }
     let count = u16::from_le_bytes([acl[4], acl[5]]) as usize;
     let mut classes = [0u8; 3];
+    let mut ignored = 0u8;
+    let mut mapped = 0u8;
     let mut at = ACL_HEADER;
     for _ in 0..count {
         let ace = acl.get(at..at + 4).ok_or(Refusal::BadOffset)?;
@@ -376,25 +397,38 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, Refusal> {
         }
         let mask = u32::from_le_bytes([acl[at + 4], acl[at + 5], acl[at + 6], acl[at + 7]]);
         let sid = Sid::read(acl, at + ACE_HEADER).ok_or(Refusal::BadOffset)?;
-        let class = if sid == owner {
+        let class = if owner == Some(sid) {
             Class::Owner
-        } else if sid == group {
+        } else if group == Some(sid) {
             Class::Group
         } else if sid.is_world() {
             Class::Other
         } else {
             // A trustee that is neither the owner, the group nor Everyone has no POSIX class to land
-            // in, and dropping it would silently widen the file.
-            return Err(Refusal::UnrepresentableAce);
+            // in.  It is **counted and skipped**, not widened into a class: mapping SYSTEM to the
+            // owner would grant the owner what SYSTEM was granted, which is a different file.  See
+            // `Parsed::ignored` for why the request is accepted rather than refused.
+            ignored = ignored.saturating_add(1);
+            at += size;
+            continue;
         };
         classes[class.shift() as usize / 3] |= mask_to_bits(mask);
+        mapped = mapped.saturating_add(1);
         at += size;
     }
     let mode = (u16::from(classes[2]) << 6) | (u16::from(classes[1]) << 3) | u16::from(classes[0]);
     Ok(Parsed {
         mode,
-        uid: owner.unix_id().filter(|(kind, _)| *kind == 1).map(|(_, id)| id),
-        gid: group.unix_id().filter(|(kind, _)| *kind == 2).map(|(_, id)| id),
+        uid: owner
+            .and_then(|sid| sid.unix_id())
+            .filter(|(kind, _)| *kind == 1)
+            .map(|(_, id)| id),
+        gid: group
+            .and_then(|sid| sid.unix_id())
+            .filter(|(kind, _)| *kind == 2)
+            .map(|(_, id)| id),
+        mapped,
+        ignored,
     })
 }
 
@@ -414,6 +448,63 @@ mod tests {
                 assert_eq!(back.gid, Some(1000));
             }
         }
+    }
+
+    /// A descriptor with **no owner and no group**, whose ACEs name trustees outside the three POSIX
+    /// classes, parses -- and grants nothing through them.
+    ///
+    /// This is the exact shape `NtCreatePagingFile` attaches to `pagefile.sys`: a DACL with two
+    /// allow-ACEs, one for SYSTEM (S-1-5-18) and one for Administrators (S-1-5-32-544).  Measured:
+    /// refusing it made `NtCreatePagingFile` fail on the guest and the boot stopped there.
+    #[test]
+    fn a_two_sid_dacl_with_no_owner_or_group_parses_and_counts_what_it_cannot_represent() {
+        fn sid(ident: u8, sub: &[u32]) -> Vec<u8> {
+            let mut out = vec![1u8, sub.len() as u8];
+            match ident {
+                5 => out.extend_from_slice(&[0, 0, 0, 0, 0, 5]),
+                18 => out.extend_from_slice(&[0, 0, 0, 0, 0, 0]),
+                _ => out.extend_from_slice(&[0, 0, 0, 0, 0, 0]),
+            }
+            for word in sub {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            out
+        }
+        fn ace(sid_bytes: &[u8]) -> Vec<u8> {
+            let size = 8 + sid_bytes.len();
+            let mut out = vec![0u8, 0, (size & 0xff) as u8, (size >> 8) as u8];
+            out.extend_from_slice(&0x001F_01FFu32.to_le_bytes());
+            out.extend_from_slice(sid_bytes);
+            out
+        }
+        let system = sid(18, &[18]);
+        let admins = sid(5, &[32, 544]);
+        let aces = [ace(&system), ace(&admins)];
+        let acl_len = 8 + aces[0].len() + aces[1].len();
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&[1, 0]); // revision 1, sbz1 0
+        bytes.extend_from_slice(&0x8004u16.to_le_bytes()); // self-relative | DACL present
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // owner: absent
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // group: absent
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // sacl: absent
+        // The DACL offset field itself occupies 16..20, so the ACL starts at 20.  (`bytes.len()`
+        // here would be 16 -- the field's own position -- and the ACL would be read from inside
+        // the header, which is how this test first failed with `BadOffset`.)
+        let dacl_at = 20u32;
+        bytes.extend_from_slice(&dacl_at.to_le_bytes());
+        // ACL header: revision 2, sbz1, size, ace count, sbz2
+        bytes.extend_from_slice(&[2, 0]);
+        bytes.extend_from_slice(&(acl_len as u16).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        for one in &aces {
+            bytes.extend_from_slice(one);
+        }
+        let parsed = parse(&bytes).expect("the pagefile DACL parses");
+        assert_eq!(parsed.ignored, 2, "SYSTEM and Administrators have no POSIX class");
+        assert_eq!(parsed.mode, 0, "and grant nothing through a mode");
+        assert_eq!(parsed.uid, None, "the descriptor names no owner");
+        assert_eq!(parsed.gid, None);
     }
 
     /// The encoded length is what the builder promises, so a caller can size a buffer once.

@@ -523,6 +523,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // SAFETY: the file object is live and the block was just published on it.
         unsafe { initialize_cache(file, pointer) };
     }
+    crate::perform::trace_num("create: ok", outcome.ino);
     // `Information` is a `usize`; the action is a `u32` and widens without loss.
     irp::finish(irp, ffi::STATUS_SUCCESS, outcome.action as usize);
     {
@@ -1399,6 +1400,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
     };
     let length = stack.set_information_length() as usize;
     let class = stack.set_information_class();
+    crate::perform::trace_num("setinfo: class", class);
     let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
@@ -2113,6 +2115,7 @@ unsafe extern "system" fn set_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTATU
     } {
         return unsafe { fail(irp, status) };
     }
+    crate::perform::trace_num("sec: mask", information);
     let Some(raw) = stack_pointer(stack, majors::SET_SECURITY_DESCRIPTOR) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
@@ -2129,10 +2132,14 @@ unsafe extern "system" fn set_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTATU
     };
     match crate::perform::set_security(state, context.ino, information, descriptor) {
         Ok(()) => {
+            crate::perform::trace_num("sec: ok", context.ino);
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
         }
-        Err(status) => unsafe { fail(irp, status) },
+        Err(status) => {
+            crate::perform::trace_num("sec: fail", status as u32);
+            unsafe { fail(irp, status) }
+        }
     }
 }
 

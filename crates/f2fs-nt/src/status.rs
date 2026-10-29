@@ -85,7 +85,7 @@ pub const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022u32 as NTSTATUS;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034u32 as NTSTATUS;
 /// `STATUS_INVALID_SECURITY_DESCR`: the descriptor could not be parsed, or says something a POSIX mode
 /// cannot represent.
-pub const STATUS_INVALID_SECURITY_DESCR: NTSTATUS = 0xC000_007Au32 as NTSTATUS;
+pub const STATUS_INVALID_SECURITY_DESCR: NTSTATUS = 0xC000_0079u32 as NTSTATUS;
 /// `STATUS_BUFFER_TOO_SMALL`: the buffer was smaller than the result, and the byte count says how big
 /// it needed to be.
 pub const STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC000_0023u32 as NTSTATUS;
