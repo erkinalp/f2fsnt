@@ -6310,3 +6310,35 @@ own trace says `ino=765`, and `f2fsnt cat` returns `MZ\x90\x00` -- so the file w
 the volume holds the right bytes; the header the memory manager read through the section did not.  The next
 measurement is that read: the paging path's bytes for ino 765 offset 0 (the driver logs the request but not
 its content), and whether the read-only mount or the cache map's `ValidDataLength` zeroes the prototype page.
+
+### Why the volume mounts read-only: a full segment's summaries do not fit our writer's one block
+
+The boot report `f2fs: volume could not be repaired; mounting READ-ONLY` is not a damaged volume.  On the host:
+
+```
+$ f2fsnt check ros-f2fs.img
+checked 1259 inodes, 379971492 bytes, 94512 live blocks in 502 segments
+no problems found
+
+$ f2fsnt repair ros-f2fs.img
+was_dirty=false journal_segments=0 valid_blocks=94512->94512 free_segments=310->310
+f2fsnt: unsupported: compacted summaries do not fit in one block
+```
+
+The volume is clean, but `mount_and_repair` opens a writer (`Writer::open_repairing`) on **every** mount to mark
+the volume in use, and that open compacts each segment's summaries into **one** block
+(`format.rs::compact_data_summary`: two journals then entries while `off + 8 <= SUM_FOOTER_OFF`).  A full
+segment has 512 blocks, and 512 entries plus the journals cannot fit one summary block -- so a volume written by
+`sload.f2fs` (whose segments are full) cannot be opened for writing by this implementation at all, and the
+mount falls back to read-only.  That is a real core defect, not a boot artefact: the SSA of a full segment
+spans more than one block, and this writer only ever emits one.
+
+It also gives the next two experiments, in order of cost:
+
+1. **A root built by our own writer** (the e2e harness's `f2fsnt install` extracts an installer-made F2FS
+   partition) mounts read-write, which isolates whether the read-only mount is what stops ntdll's image
+   section (`STATUS_INVALID_IMAGE_NOT_MZ` even though the driver returns `MZ` on every zero-offset read of
+   ino 765 -- measured with a temporary read probe that printed `first=4d5a` for the paging reads and was
+   removed afterwards).
+2. **Multi-block summary packing** in the writer, which is what a real F2FS volume needs anyway (a full
+   segment's SSA is the normal case, not an edge case).
