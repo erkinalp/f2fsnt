@@ -6731,3 +6731,38 @@ and `reactos/system32/`, a `txtsetup.sif` with `f2fs.sys = 1,,,,,,x,4,,,,1,4` an
 `uf2fs.dll = 1,,,,,,,2,,,,1,2`, and the rebuilt `reactos.cab`.  It boots to the ReactOS LiveCD window
 (`livee/p0_livecd.png`), and the earlier experiments that replaced the wizard are preserved as separate ISOs
 and documented above.
+
+### Phase E: why the installer never formatted anything -- `fmifs.dll` cannot load on this image
+
+Every attempt to make the setup format a partition ended with the partition still `New (Unformatted)`, on the
+stock BootCD as well as on this project's rebuilds.  The cause is measured: **`fmifs.dll` fails to load in the
+live session**, because the version on the image imports `WaitOnAddress` from
+`api-ms-win-core-synch-l1-2-0.dll`, which does not export it there:
+
+```
+reactos.exe - Entry Point Not Found
+The procedure entry point WaitOnAddress could not be located in the dynamic link library
+    api-ms-win-core-synch-l1-2-0.dll.
+```
+
+Measured by adding a probe to the rebuilt setup that registers the F2FS provider and then asks fmifs for its
+file-system list (`LoadLibraryW(L"fmifs.dll")` + `QueryAvailableFileSystemFormat`); the loader dialog above
+appears before any of that runs.  Since the setup's Format button, its "Create and Format Partition" dialog and
+its unattended `FormatPartition` path all go through `fmifs.dll`, no format can happen on this image -- which is
+exactly the symptom recorded in the previous section (the dialog appears, OK closes it, the partition stays
+unformatted and Next stays disabled).
+
+Two consequences, both actionable:
+
+* a medium that wants the installer to format **anything** has to carry a working `fmifs.dll` (or the missing
+  apiset export) -- that is an image-level defect, not a property of F2FS;
+* a medium that wants the installer to format **F2FS** can bypass fmifs entirely: `uf2fs.dll` already
+  implements the provider shape `Format` (`nt-shim/src/entry.rs:230`, `PULIB_FORMAT`, which calls
+  `format_cmd::run_format`), so the caller that needs F2FS can `LoadLibraryW(L"uf2fs.dll")` and
+  `GetProcAddress(..., "Format")` itself instead of going through fmifs.
+
+The registry contract for the provider list is also now written down: fmifs reads
+`HKLM\SOFTWARE\ReactOS\ReactOS\CurrentVersion\IFS` (`dll/win32/fmifs/init.c:97-150`), where each value's **name**
+is the file-system name and its **data** is the provider DLL (`FAT` -> `ufat.dll`).  Registering F2FS is a
+`RegSetValueExW(..., L"F2FS", REG_SZ, L"uf2fs.dll", ...)` away; the wizard build in `libernt.c` now does that at
+startup (`RegisterF2fsProvider`).
