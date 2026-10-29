@@ -1286,9 +1286,11 @@ static void rw_check(const wchar_t *path, const char *rel, const char *stage,
         {
             char detail[200];
             _snprintf(detail, sizeof detail,
-                      "content differs at byte %lu (read %lu of %lu, size_query=%lld)",
+                      "content differs at byte %lu (read %lu of %lu, size_query=%lld, "
+                      "got=%02x%02x%02x%02x want=%02x%02x%02x%02x)",
                       (unsigned long)k, (unsigned long)n, (unsigned long)want_len,
-                      (long long)reported);
+                      (long long)reported,
+                      got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
             rw_note(0, stage, rel, detail, 0);
         }
     } else {

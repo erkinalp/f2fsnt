@@ -247,9 +247,12 @@ the four callbacks taking the paging resource and setting `FSRTL_CACHE_TOP_LEVEL
 measured getting there -- ReactOS asserts `FastIoRead`/`FastIoWrite` exist once a handle is cached, the fast
 path owns `CurrentByteOffset`, `CcCopyRead` does not clamp to end-of-file, and `CcInitializeCacheMap` holds a
 file-object reference so the map must be dropped in **cleanup** (close is not delivered until then).  What is
-**not** done: no I/O is served from the cache yet (the entries return FALSE), so the IRP path must be routed
-through `CcCopyRead`/`CcCopyWrite` first; `FILE_WRITE_THROUGH` as a range flush and the per-inode stream
-registry remain.
+**not** done: no I/O is served from the cache yet (the entries return FALSE).  Serving reads through
+`CcCopyRead` was tried and measured to break on two kernel facts: one `IRP_MJ_CLOSE` per inode never arrives
+(the cache manager's file-object reference), so the per-inode object count cannot decide block reuse, and a
+reused block hands the new file the previous file's `DataSectionObject` -- five rows came back as the same
+dentry bytes.  The next step is a block identity (fingerprint) and a teardown protocol that guarantees the
+close; `FILE_WRITE_THROUGH` as a range flush and the per-inode stream registry remain.
 
 Honest limits are in `STATUS.md`: a mapped inode's block is leaked rather than freed because `DataSectionObject`
 can still be live at the last close.

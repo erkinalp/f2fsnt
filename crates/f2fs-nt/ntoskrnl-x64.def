@@ -6,6 +6,7 @@ EXPORTS
     CcCopyWrite
     CcFlushCache
     CcInitializeCacheMap
+    CcPurgeCacheSection
     CcSetFileSizes
     CcUninitializeCacheMap
     DbgPrint

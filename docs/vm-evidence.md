@@ -5952,3 +5952,34 @@ a read after a write (append, truncate, rename, CopyFile) -- because the cache h
 raw write that followed never told it.  The fix is to route the **IRP path** through `CcCopyWrite`/`CcCopyRead`
 for files that have a cache map (fastfat's cached path), republishing sizes on growth; until then
 `SERVE_FROM_CACHE` is false and the entries only satisfy the kernel's assert by returning FALSE.
+
+
+## Cached serving: the two blockers the guest measured
+
+Serving reads through `CcCopyRead` was tried, failed, and turned off with the reasons recorded rather than
+guessed.  The probe rows it broke are useful evidence, so they are kept as a regression case.
+
+* **One close per inode never arrives.**  Counting `create completing ino=N` against the close handler's
+  `close-ino=N` for the probe's working file gave 35 creates and 34 closes, run after run.  The missing one
+  is the handle whose cache map was created: `CcInitializeCacheMap` holds an
+  `ObReferenceObjectByPointer` on the file object (`cc/view.c:1334`), and `IRP_MJ_CLOSE` is only delivered
+  once that reference is gone.  Teardown was moved to cleanup (after a whole-file `CcFlushCache`) and then
+  made unconditional -- `CcUninitializeCacheMap` is a no-op for a handle that never had a map -- and the
+  count still does not balance, so the protocol needs a design of its own.  The observable damage is that a
+  per-inode **file-object count** (the thing that decides whether an inode's block may be reused) is not
+  trustworthy.
+* **A reused block carries the previous file's section.**  When an inode number is handed to a new file
+  while the old block survives (its `DataSectionObject` lingers, which is why the block is leaked rather
+  than freed), `CcInitializeCacheMap` finds the block's existing `DataSectionObject` and the new file's
+  cache maps the **old** file's pages.  Measured: five read-after-write rows returned the same four bytes
+  -- `59 35 93 34`, the start of a directory entry -- for files as different as a 50-byte append and a
+  3000-byte copy.  The fix is to identify a block by more than its inode number (a fingerprint of the inode
+  stored in the block) or to guarantee the block is gone before reuse.
+* **`CcPurgeCacheSection` does not purge a partial range** on this kernel: it walks the VACB list and breaks
+  at the first VACB whose *end* reaches the range's end (`cc/fs.c:230-244`), so a write at byte 100 purges
+  nothing.  A raw write against a cached file therefore purges the **whole file**, which works and costs a
+  re-page-in.
+
+With serving gated off, the same round is 44/44 again (`RW-SUMMARY ok=44 failed=0`, run
+`2026-10-29T073842Z`): the cache manager is attached, flushed and torn down, and the raw path moves the
+bytes.

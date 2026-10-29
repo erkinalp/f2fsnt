@@ -394,6 +394,18 @@ unsafe extern "system" {
         Wait: bool,
         Buffer: PVOID,
     ) -> u8;
+    /// Drops the cached pages of a range (or of the whole file when the offset is null).
+    ///
+    /// Used after a write that went to the volume **without** the cache manager's knowledge: the raw
+    /// write path.  Without it a later cached read serves the previous contents, which is exactly what
+    /// eleven rows measured when the fast path was first enabled.
+    pub fn CcPurgeCacheSection(
+        SectionObjectPointer: PVOID,
+        FileOffset: *mut LargeInteger,
+        Length: ULONG,
+        Flags: ULONG,
+    ) -> u8;
+
     /// Writes the dirty part of a range back to the file, through this driver's paging write path.
     pub fn CcFlushCache(
         SectionObjectPointer: PVOID,

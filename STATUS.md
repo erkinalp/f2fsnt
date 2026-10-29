@@ -82,8 +82,13 @@ Honest limits:
   `CcCopyRead` does not clamp to end-of-file, and `CcInitializeCacheMap` takes a reference on the file
   object so **`IRP_MJ_CLOSE` is not delivered until the map is dropped** -- which is why the map is
   uninitialised in cleanup, not close.  Routing the IRP path through `CcCopyRead`/`CcCopyWrite` (and then
-  enabling the fast path) is the next step; serving reads from the cache while the IRP path writes raw
-  was measured to return stale data on eleven rows.
+  enabling the fast path) is the next step, and two blockers were measured while trying it: **one close per
+  inode never arrives** (35 creates / 34 closes on a probe file), so the per-inode object count cannot be
+  trusted to decide whether a block may be reused -- and a reused block hands the new file the previous
+  file's `DataSectionObject`, whose cached pages then come back as its contents (five rows returned the same
+  four bytes, `59 35 93 34`, a dentry, for every file).  Also, partial-range `CcPurgeCacheSection` is a
+  no-op on 0.4.16 -- its VACB loop breaks before any range that starts inside a VACB (`cc/fs.c:230-244`) --
+  so a raw write needs a whole-file purge, which the driver now does.
 * **Page-size independence is by construction**: the paging path is a byte range over 4 KiB F2FS blocks, so a
   host with 16 KiB pages splits a paging request into four block requests (documented in `io.rs`); only the
   mapping-size arithmetic in the probe is 4 KiB-specific, and it asks the file's size instead.
