@@ -36,7 +36,9 @@
 
 use core::ffi::c_int;
 
-pub mod fmifs;
+pub mod synch;
+
+mod fmifs;
 mod chkdsk_cmd;
 mod entry;
 mod format_cmd;

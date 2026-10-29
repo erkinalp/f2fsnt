@@ -16,3 +16,12 @@
 # of `_atexit`, which is the whole `undefined reference to atexit` story).
 [target.i686-pc-windows-gnu]
 linker = "./link-user-mode.sh"
+
+# Rust's prebuilt std for this target carries *import thunks* for WaitOnAddress / WakeByAddressSingle /
+# WakeByAddressAll (the `api-ms-win-core-synch-l1-2-0.dlls0000N.o` members of libstd's rlib), and the
+# ReactOS 0.4.16 image does not provide those entry points, so importing them makes the whole DLL fail to
+# load there.  `src/synch.rs` defines them locally instead; this flag lets those definitions win over std's
+# thunks instead of colliding with them.  ld keeps the first definition, and this crate's object files come
+# before the std rlib on the link line.
+[build]
+rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition"]

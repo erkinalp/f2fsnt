@@ -81,4 +81,8 @@ if [[ ${UF2FS_LINK_VERBOSE:-0} == 1 ]]; then
     printf 'uf2fs-link: exec %s with %d args\n' "$gcc" "${#kept[@]}" >&2
 fi
 
-exec "$gcc" "${kept[@]}"
+# The DLL defines WaitOnAddress / WakeByAddressSingle / WakeByAddressAll itself (src/synch.rs), because
+# the ReactOS 0.4.16 image does not provide them and importing them makes the DLL unloadable there.
+# Rust's prebuilt std carries import thunks for the same three symbols, so the definitions collide; this
+# lets ours (first on the link line) win and drops the thunks, which is what removes the import.
+exec "$gcc" "${kept[@]}" -Wl,--allow-multiple-definition

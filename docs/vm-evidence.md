@@ -6838,3 +6838,26 @@ the apiset entry points, so the loader has nothing to fail on.  The semantics ar
 the value at the address with the comparand (1/2/4/8 bytes), return immediately if it already differs, otherwise
 block on an event keyed by the address until a wake call or the timeout.  That is exactly what the mingw shim in
 `/home/erkinalp/.cache/dsh-tmp/synchshim/synch.c` implements, so its body can be transliterated.
+
+### Phase E: making the provider load -- what is implemented, and what is still owed
+
+`nt-shim/src/synch.rs` now defines the three import pointers Rust's standard library would otherwise take from
+the apiset (`__imp__WaitOnAddress@16`, `__imp__WakeByAddressSingle@4`, `__imp__WakeByAddressAll@4`, pointed at
+local implementations over an address-keyed table of manual-reset events, with the documented compare/return
+semantics).  The i686 ABI PREPENDS an underscore to `#[export_name]`, so the attribute says
+`_imp__WaitOnAddress@16` and the emitted symbol is the `__imp__...` the linker looks for -- measured with `nm`.
+
+That alone does **not** remove the import: Rust's prebuilt std also carries *import thunks* for the same three
+symbols, and they keep `api-ms-win-core-synch-l1-2-0.dll` in the import table.  Satisfying both the pointer
+symbols and the plain names means emitting the plain entry points too, and that collides with std's thunks:
+
+```
+libstd-*.rlib(api-ms-win-core-synch-l1-2-0.dlls00002.o):(.text+0x0):
+    multiple definition of `WakeByAddressSingle'; <crate>.o:(.text): first defined here
+```
+
+so the link has to pass `-Wl,--allow-multiple-definition` for the crate's (first) definitions to win;
+`nt-shim/link-user-mode.sh` now appends it.  What is still owed is the verification that the resulting import
+table no longer lists the apiset DLL, plus a boot test of the provider -- the last attempt could not force a
+relink in this tree (cargo reported a cached artefact), so neither check is claimed.  The medium is unchanged by
+this work: `ros-f2fs-medium.iso` still carries the earlier `uf2fs.dll`.
