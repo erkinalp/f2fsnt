@@ -6586,3 +6586,26 @@ there and not here, the cabinet rebuild is the defect, and the fix is either to 
 untouched and add `f2fs.sys`/`uf2fs.dll` as loose files with `txtsetup.sif` entries (setup resolves loose files
 for the 54 entries that carry no cabinet), or to rebuild the cabinet while preserving whatever fdi/DLL
 attribute the extractor expects.
+
+### Phase E: where the GUI install stalls, and why the format button does nothing
+
+Four measured attempts to run the GUI install, and each names a concrete obstacle rather than a mystery:
+
+1. **On a blank disk** the wizard creates `Partition (C:)` but leaves it `New (Unformatted)`, and **Next stays
+   disabled** -- so the flow cannot reach Installation Summary on an unformatted partition (the earlier run that
+   did reach it had pressed Install but never formatted either).  The Format button opens a **Format Partition**
+   dialog (File System: FAT, Quick format, OK/Cancel, `livee/k2_format_dialog.png`), and pressing OK closes it
+   while the list still says `New (Unformatted)` (`livee/k3_after_format.png`).
+2. **The same happens on the original, unmodified BootCD** (`livee/c3_after_format.png`, byte-identical
+   screenshot) -- so the format behaviour is not caused by this project's modified medium, and the earlier
+   suspicion of the rebuilt `reactos.cab` is withdrawn.
+3. **A host-formatted FAT32 partition does not rescue it**: `fdisk` + `mkfs.vfat --offset 2048 -F 32` on the
+   target disk is correct (the boot sector has `FAT32   ` at offset 82 and the `55 aa` signature), but with a
+   partitioned disk present the CD's FreeLoader now stops at **"Press any key to boot from the ReactOS
+   medium...."** and does not accept keys sent through the QEMU monitor (`sendkey ret` at 15 s and 17 s, screen
+   unchanged 700 s later), so the wizard never starts.
+
+Both are input/flow problems, not filesystem problems: the medium still boots to the live GUI and the partition
+manager still works when the disk is blank (Phase E steps 1 and 2 are measured).  The remaining work for the
+two-step flow is to satisfy FreeLoader's medium prompt (a key that reaches it) or to keep the target disk off
+the first IDE channel, then format-and-install and convert the installed tree to F2FS.
