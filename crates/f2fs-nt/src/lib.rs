@@ -133,6 +133,7 @@ compile_error!(
 
 pub mod pool;
 pub mod query;
+pub mod cache;
 pub mod inode;
 pub mod serve;
 #[cfg(windows)]

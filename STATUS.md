@@ -34,7 +34,7 @@ The last ReactOS round (2026-10-28) found and fixed four driver defects and one 
 listed with the commit and the measurement that closed it, because a fix without a failing case in front of
 it is a claim.
 
-### Phase C: data sections closed, the rest open
+### Phase C: sections closed, the cache manager attached
 
 A file on the volume can now be **mapped** and read and written through the view (row above).  Seven
 measured contracts had to be met, each found by a guest failure rather than by reading:
@@ -70,9 +70,20 @@ Honest limits:
 * **A mapped inode's block is leaked on 0.4.16.**  `DataSectionObject` can still be non-null at the last
   close (measured `section: live-at-close=1`), so the block -- section pointers, FCB header, resource -- is
   kept rather than freed under the memory manager; the trace says `section: leaked-block`.
-* **No cache manager yet**: `CcInitializeCacheMap`, cached read/write paths, the flush chain
-  (`CcFlushCache` then commit), `FILE_WRITE_THROUGH` as a range flush, and the per-inode stream registry are
-  the remaining Phase C items.
+* **The cache manager is attached, and does not serve I/O yet.**  `CcInitializeCacheMap` is called on
+  every handle of a file that has content (a zero-length file is skipped: ReactOS's section code refuses
+  a zero-size file with `STATUS_MAPPED_FILE_SIZE_ZERO` and the cache manager has no status return -- it
+  raises), with the four `CACHE_MANAGER_CALLBACKS` taking the header's **paging** resource shared and
+  setting `FSRTL_CACHE_TOP_LEVEL_IRP` as fastfat does.  On cleanup the range is flushed
+  (`CcFlushCache`) and the map dropped; the IRP path's writes still commit block by block, so the flush
+  chain is real end to end.  Four contracts were measured getting there, each by a guest failure:
+  ReactOS asserts `FastIoRead`/`FastIoWrite` non-null for a cached handle (`io/iomgr/iofunc.c:2884,3957`),
+  the fast path **owns** `FileObject->CurrentByteOffset` (the I/O manager returns without advancing it),
+  `CcCopyRead` does not clamp to end-of-file, and `CcInitializeCacheMap` takes a reference on the file
+  object so **`IRP_MJ_CLOSE` is not delivered until the map is dropped** -- which is why the map is
+  uninitialised in cleanup, not close.  Routing the IRP path through `CcCopyRead`/`CcCopyWrite` (and then
+  enabling the fast path) is the next step; serving reads from the cache while the IRP path writes raw
+  was measured to return stale data on eleven rows.
 * **Page-size independence is by construction**: the paging path is a byte range over 4 KiB F2FS blocks, so a
   host with 16 KiB pages splits a paging request into four block requests (documented in `io.rs`); only the
   mapping-size arithmetic in the probe is 4 KiB-specific, and it asks the file's size instead.

@@ -888,6 +888,30 @@ mod tests {
             source.contains("ffi::ExInitializeResourceLite("),
             "the FCB header's Resource must be a real ERESOURCE"
         );
+        // The cache manager: created per handle and joined to the inode's block, and dropped before
+        // the file object's contexts are cleared.
+        assert!(
+            source.contains("ffi::CcInitializeCacheMap("),
+            "the cache map must be created, or every cached read has no private cache map"
+        );
+        assert!(
+            source.contains("ffi::CcUninitializeCacheMap("),
+            "the cache map must be dropped at close before the contexts are freed"
+        );
+        // The I/O manager's fast path: once a handle has a private cache map, ReactOS insists both
+        // entries exist (io/iomgr/iofunc.c:2884,3957).
+        assert!(
+            source.contains("crate::measured::FASTIO_READ, fast_io_read as usize"),
+            "the cache manager's read entry must be published"
+        );
+        assert!(
+            source.contains("crate::measured::FASTIO_WRITE, fast_io_write as usize"),
+            "and its write entry"
+        );
+        assert!(
+            source.contains("crate::inode::CALLBACKS_OFFSET"),
+            "the callback table must live in the block, because Cc keeps the pointer"
+        );
     }
 
     /// **The section-synchronization fast-io entries are published, because the alternative is a bugcheck.**

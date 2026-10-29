@@ -5917,3 +5917,38 @@ unit is F2FS's 4 KiB block, so a host with 16 KiB pages (Apple Silicon-class, or
 way) issues 16 KiB paging I/O and the driver serves it as four block requests -- the same splitting that
 serves the 64 KiB chunks ReactOS asks for.  The `4096` constants in the crate are the format's block size and
 measurement fixtures, not VM pages.
+
+
+## Phase C: the cache manager attached (run `2026-10-29T065147Z`)
+
+44/44 guest rows pass, 17/17 files in and out, `verify.py` six times, `fsck.f2fs` state 105 with every
+check `[Ok]`, `f2fsnt check` no problems -- with `CcInitializeCacheMap` called on every handle of a file that
+has content, the four `CACHE_MANAGER_CALLBACKS` installed, and a `CcFlushCache` + `CcUninitializeCacheMap`
+cleanup.  **No I/O is served from the cache yet**: the fast-io read/write entries exist and return FALSE, and
+the IRP path still moves bytes directly.  That is deliberate; the next section explains what turned it off.
+
+**Four contracts measured on the way, each by a failure.**
+
+* **A cache map obliges the fast-io entries.**  The first round that created one bugchecked with
+  `ASSERT(FastIoDispatch != NULL && FastIoDispatch->FastIoRead != NULL)` at `io/iomgr/iofunc.c:2884`; the
+  write path has the same assert at `:3957`.  ReactOS does not fall back when the entry is missing, so both
+  are published (measured offsets 8/12 on i386, 16/24 on x86-64).
+* **The fast path owns the file position.**  ReactOS's `NtReadFile` returns as soon as the fast routine
+  answers (`iofunc.c:2896-2930`) without touching `FileObject->CurrentByteOffset`; a driver that does not
+  advance it hands the caller the same bytes forever.  Measured: a copy loop read offset 0 and 65536 bytes,
+  "successfully", until the phase timed out; the fast path now advances the position.
+* **`CcCopyRead` does not enforce end-of-file.**  A read at an offset megabytes past a small file came back
+  TRUE with `Information = Length`, so the copy loop walked a 973 MB file that does not exist.  Reading at or
+  past the end is `STATUS_END_OF_FILE` with zero bytes; a read that straddles it is shortened.
+* **`CcInitializeCacheMap` takes a reference on the file object, so the map must go in cleanup.**  The map
+  is reference-counted (`cc/view.c:1334`, `ObReferenceObjectByPointer`), and NT delivers `IRP_MJ_CLOSE` only
+  after the last reference is gone.  Uninitialising in close therefore never ran: cleanup arrived, close did
+  not, the inode's file-object count leaked, and `lock-close-releases` failed with the holder's range still
+  held (`cleanup-objects` grew from 1 to 2 to 3 across the stage).  fastfat uninitialises in `FatCleanup`
+  (`cleanup.c:1028`) for the same reason; this driver now does too, after a whole-file `CcFlushCache`.
+
+**Why serving reads from the cache was turned off.**  With the fast path on, eleven rows failed -- every one
+a read after a write (append, truncate, rename, CopyFile) -- because the cache had paged a region in and the
+raw write that followed never told it.  The fix is to route the **IRP path** through `CcCopyWrite`/`CcCopyRead`
+for files that have a cache map (fastfat's cached path), republishing sizes on growth; until then
+`SERVE_FROM_CACHE` is false and the entries only satisfy the kernel's assert by returning FALSE.

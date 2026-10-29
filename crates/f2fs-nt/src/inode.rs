@@ -46,8 +46,24 @@ pub const FCB_OFFSET: usize = SECTION_SIZE;
 /// list the whole kernel walks is not something to leave to the allocator's alignment.
 pub const RESOURCE_OFFSET: usize = (FCB_OFFSET + crate::measured::FCB_SIZE + 7) & !7;
 
+/// Where the `PagingIoResource` that the header's second resource pointer points at starts.
+///
+/// A second resource, not the main one: the cache manager's lazy writer acquires **this** one shared
+/// while it writes a page (`fastfat/resrcsup.c:443-451`), and paging I/O must not contend with the
+/// resource a future cached `CcCopyWrite` holds.  Sharing one resource would work on this kernel but
+/// would make two different contracts (mutation and paging) share a lock the kernel documents apart.
+pub const PAGING_RESOURCE_OFFSET: usize =
+    (RESOURCE_OFFSET + crate::measured::ERESOURCE_SIZE + 7) & !7;
+
+/// Where the `CACHE_MANAGER_CALLBACKS` table lives.
+///
+/// `CcInitializeCacheMap` keeps the pointer it is given, so the table has to outlive the cache map;
+/// it lives in the block, whose last release is the last close on the inode.
+pub const CALLBACKS_OFFSET: usize =
+    (PAGING_RESOURCE_OFFSET + crate::measured::ERESOURCE_SIZE + 7) & !7;
+
 /// Where the inode number is kept, so a block can be identified from a debugger dump.
-pub const INO_OFFSET: usize = RESOURCE_OFFSET + crate::measured::ERESOURCE_SIZE;
+pub const INO_OFFSET: usize = (CALLBACKS_OFFSET + crate::measured::CC_CALLBACKS_SIZE + 7) & !7;
 
 /// The whole block, rounded up so a pointer access at the end stays inside it.
 pub const BLOCK_SIZE: usize = (INO_OFFSET + 4 + 7) & !7;
@@ -104,7 +120,7 @@ pub fn init_block(bytes: &mut [u8], ino: u32) {
     bytes[at(crate::measured::FCB_NODESIZE)..at(crate::measured::FCB_NODESIZE) + 2]
         .copy_from_slice(&(crate::measured::FCB_SIZE as u16).to_le_bytes());
     put_usize(bytes, at(crate::measured::FCB_RESOURCE), RESOURCE_OFFSET);
-    put_usize(bytes, at(crate::measured::FCB_PAGING_RESOURCE), 0);
+    put_usize(bytes, at(crate::measured::FCB_PAGING_RESOURCE), PAGING_RESOURCE_OFFSET);
     bytes[INO_OFFSET..INO_OFFSET + 4].copy_from_slice(&ino.to_le_bytes());
 }
 
@@ -218,7 +234,12 @@ mod tests {
         assert_eq!(FCB_OFFSET, SECTION_SIZE);
         assert!(RESOURCE_OFFSET >= FCB_OFFSET + crate::measured::FCB_SIZE);
         assert_eq!(RESOURCE_OFFSET % 8, 0, "ExInitializeResourceLite requires 8-byte alignment");
-        assert_eq!(INO_OFFSET, RESOURCE_OFFSET + crate::measured::ERESOURCE_SIZE);
+        assert!(PAGING_RESOURCE_OFFSET >= RESOURCE_OFFSET + crate::measured::ERESOURCE_SIZE);
+        assert_eq!(PAGING_RESOURCE_OFFSET % 8, 0, "the paging resource is a resource too");
+        assert!(CALLBACKS_OFFSET >= PAGING_RESOURCE_OFFSET + crate::measured::ERESOURCE_SIZE);
+        assert_eq!(CALLBACKS_OFFSET % 8, 0, "the callback table is handed to the kernel by address");
+        assert!(INO_OFFSET >= CALLBACKS_OFFSET + crate::measured::CC_CALLBACKS_SIZE);
+
         assert!(BLOCK_SIZE >= INO_OFFSET + 4);
         // The FCB fields the memory manager reads are inside the header, in increasing order.
         let fcb = crate::measured::FCB_SIZE;
@@ -271,6 +292,13 @@ mod tests {
                 .expect("a pointer-sized slice"),
         );
         assert_eq!(resource, RESOURCE_OFFSET, "the header points at the block's own ERESOURCE");
+        let paging_at = FCB_OFFSET + crate::measured::FCB_PAGING_RESOURCE;
+        let paging = usize::from_le_bytes(
+            bytes[paging_at..paging_at + core::mem::size_of::<usize>()]
+                .try_into()
+                .expect("a pointer-sized slice"),
+        );
+        assert_eq!(paging, PAGING_RESOURCE_OFFSET, "and at its own paging resource");
 
         set_sizes(
             &mut bytes,

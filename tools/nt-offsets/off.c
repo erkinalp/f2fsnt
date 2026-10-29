@@ -62,6 +62,15 @@ EMIT(fastio_size, sizeof(FAST_IO_DISPATCH))
 EMIT(fastio_sizeof, offsetof(FAST_IO_DISPATCH, SizeOfFastIoDispatch))
 EMIT(fastio_acquire_section, offsetof(FAST_IO_DISPATCH, AcquireFileForNtCreateSection))
 EMIT(fastio_release_section, offsetof(FAST_IO_DISPATCH, ReleaseFileForNtCreateSection))
+/* The cache manager's fast-I/O entries.  Once a file object has a private cache map, ReactOS's
+ * NtReadFile/NtWriteFile insist on these being non-null (io/iomgr/iofunc.c:2884 asserts
+ * FastIoRead != NULL), so a driver that creates a cache map owes the I/O manager both. */
+EMIT(fastio_read, offsetof(FAST_IO_DISPATCH, FastIoRead))
+EMIT(fastio_write, offsetof(FAST_IO_DISPATCH, FastIoWrite))
+/* The status block a fast-I/O routine fills in. */
+EMIT(iosb_size, sizeof(IO_STATUS_BLOCK))
+EMIT(iosb_status, offsetof(IO_STATUS_BLOCK, Status))
+EMIT(iosb_information, offsetof(IO_STATUS_BLOCK, Information))
 /* The FSRTL_COMMON_FCB_HEADER a file object's FsContext must point at when the memory manager reads a
  * section: `MmMakeSegmentResident` reads `((PFSRTL_COMMON_FCB_HEADER)FileObject->FsContext)->ValidDataLength`
  * to decide whether a page is readable or is a zero-filled hole (`ntoskrnl/mm/section.c:1802`).  A driver
@@ -78,6 +87,19 @@ EMIT(fcb_filesize, offsetof(FSRTL_COMMON_FCB_HEADER, FileSize))
 EMIT(fcb_vdl, offsetof(FSRTL_COMMON_FCB_HEADER, ValidDataLength))
 EMIT(eresource_size, sizeof(ERESOURCE))
 EMIT(fo_fscontext2, offsetof(FILE_OBJECT, FsContext2))
+/* The cache manager's two structures.  `CcInitializeCacheMap` reads a CC_FILE_SIZES -- three
+ * LARGE_INTEGERs, in this order -- and a CACHE_MANAGER_CALLBACKS table of four function pointers;
+ * both are passed by address and laid out by the caller, so their offsets are measured rather than
+ * assumed like every other structure this driver hands the kernel. */
+EMIT(cc_file_sizes_size, sizeof(CC_FILE_SIZES))
+EMIT(cc_fs_allocation, offsetof(CC_FILE_SIZES, AllocationSize))
+EMIT(cc_fs_size, offsetof(CC_FILE_SIZES, FileSize))
+EMIT(cc_fs_vdl, offsetof(CC_FILE_SIZES, ValidDataLength))
+EMIT(cc_callbacks_size, sizeof(CACHE_MANAGER_CALLBACKS))
+EMIT(cc_cb_lazy_acquire, offsetof(CACHE_MANAGER_CALLBACKS, AcquireForLazyWrite))
+EMIT(cc_cb_lazy_release, offsetof(CACHE_MANAGER_CALLBACKS, ReleaseFromLazyWrite))
+EMIT(cc_cb_ahead_acquire, offsetof(CACHE_MANAGER_CALLBACKS, AcquireForReadAhead))
+EMIT(cc_cb_ahead_release, offsetof(CACHE_MANAGER_CALLBACKS, ReleaseFromReadAhead))
 EMIT(fo_sync_io, FO_SYNCHRONOUS_IO)
 EMIT(irp_paging_io, IRP_PAGING_IO)
 EMIT(vpb_size, sizeof(VPB))

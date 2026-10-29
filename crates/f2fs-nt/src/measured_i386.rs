@@ -93,6 +93,25 @@ pub const FCB_FILESIZE: usize = 24;
 pub const FCB_VDL: usize = 32;
 /// Measured: `eresource_size`: `sizeof(ERESOURCE)`, the resource the header points at.
 pub const ERESOURCE_SIZE: usize = 56;
+/// Measured: `sizeof(CC_FILE_SIZES)`: three `LARGE_INTEGER`s the cache manager reads by address.
+pub const CC_FILE_SIZES_SIZE: usize = 24;
+/// Measured: `offsetof(CC_FILE_SIZES, AllocationSize)`.
+pub const CC_FS_ALLOCATION: usize = 0;
+/// Measured: `offsetof(CC_FILE_SIZES, FileSize)`.
+pub const CC_FS_SIZE: usize = 8;
+/// Measured: `offsetof(CC_FILE_SIZES, ValidDataLength)`.
+pub const CC_FS_VDL: usize = 16;
+/// Measured: `sizeof(CACHE_MANAGER_CALLBACKS)`: four function pointers.
+pub const CC_CALLBACKS_SIZE: usize = 16;
+/// Measured: `offsetof(CACHE_MANAGER_CALLBACKS, AcquireForLazyWrite)`.
+pub const CC_CB_LAZY_ACQUIRE: usize = 0;
+/// Measured: `offsetof(CACHE_MANAGER_CALLBACKS, ReleaseFromLazyWrite)`.
+pub const CC_CB_LAZY_RELEASE: usize = 4;
+/// Measured: `offsetof(CACHE_MANAGER_CALLBACKS, AcquireForReadAhead)`.
+pub const CC_CB_AHEAD_ACQUIRE: usize = 8;
+/// Measured: `offsetof(CACHE_MANAGER_CALLBACKS, ReleaseFromReadAhead)`.
+pub const CC_CB_AHEAD_RELEASE: usize = 12;
+
 /// Measured: `fo_fscontext2`: `FILE_OBJECT::FsContext2`, where this driver keeps its per-handle state
 /// while `FsContext` holds the inode's FCB header.
 pub const FO_FSCONTEXT2: usize = 16;
@@ -104,6 +123,20 @@ pub const FASTIO_SIZE: usize = 112;
 /// Measured: `fastio_acquire_section`: `AcquireFileForNtCreateSection`.  The memory manager calls it
 /// around section creation instead of dereferencing an FCB's resource -- see `dispatch::install_fast_io`.
 pub const FASTIO_ACQUIRE_SECTION: usize = 44;
+
+/// Measured: `fastio_read`: `offsetof(FAST_IO_DISPATCH, FastIoRead)`.  Once a file object has a
+/// private cache map, ReactOS's `NtReadFile` asserts this entry is non-null
+/// (`io/iomgr/iofunc.c:2884`), so creating a cache map obliges the driver to publish it.
+pub const FASTIO_READ: usize = 8;
+/// Measured: `fastio_write`: `offsetof(FAST_IO_DISPATCH, FastIoWrite)`; the same assert on the write
+/// path (`iofunc.c:3957`).
+pub const FASTIO_WRITE: usize = 12;
+/// Measured: `sizeof(IO_STATUS_BLOCK)`.
+pub const IOSB_SIZE: usize = 8;
+/// Measured: `offsetof(IO_STATUS_BLOCK, Status)`.
+pub const IOSB_STATUS: usize = 0;
+/// Measured: `offsetof(IO_STATUS_BLOCK, Information)`.
+pub const IOSB_INFORMATION: usize = 4;
 
 /// Measured: `fastio_release_section`: `ReleaseFileForNtCreateSection`.
 pub const FASTIO_RELEASE_SECTION: usize = 48;

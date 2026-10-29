@@ -2,11 +2,20 @@
 ; A driver imports the kernel; it does not link it.
 LIBRARY ntoskrnl.exe
 EXPORTS
+    CcCopyRead
+    CcCopyWrite
+    CcFlushCache
+    CcInitializeCacheMap
+    CcSetFileSizes
+    CcUninitializeCacheMap
     DbgPrint
+    ExAcquireResourceExclusiveLite
+    ExAcquireResourceSharedLite
     ExAllocatePoolWithTag
     ExDeleteResourceLite
     ExFreePoolWithTag
     ExInitializeResourceLite
+    ExReleaseResourceForThreadLite
     FsRtlAllocateFileLock
     FsRtlFastCheckLockForRead
     FsRtlFastCheckLockForWrite
@@ -22,9 +31,12 @@ EXPORTS
     IoFreeIrp
     IoGetFileObjectGenericMapping
     IoGetRequestorProcess
+    IoGetTopLevelIrp
     IoRegisterFileSystem
     IoRegisterShutdownNotification
     IoSetCompletionRoutineEx
+    IoSetTopLevelIrp
+    KeGetCurrentThread
     KeInitializeEvent
     KeQuerySystemTime
     KeSetEvent

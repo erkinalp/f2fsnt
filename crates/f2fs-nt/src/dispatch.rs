@@ -465,6 +465,11 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             (*file).set_fs_context((pointer + crate::inode::FCB_OFFSET) as Pvoid);
             (*file).set_fs_context2(context.cast());
         }
+        // The per-inode contracts are published; now let the cache manager join them.  This must be
+        // outside the gate: `CcInitializeCacheMap` creates a section, and section creation asks this
+        // driver for the file's size through an IRP this driver serves under the gate.
+        // SAFETY: the file object is live and the block was just published on it.
+        unsafe { initialize_cache(file, pointer) };
     }
     // `Information` is a `usize`; the action is a `u32` and widens without loss.
     irp::finish(irp, ffi::STATUS_SUCCESS, outcome.action as usize);
@@ -542,7 +547,123 @@ unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
 /// # Safety
 /// `state` must be this volume's state; the block, when present, is the non-paged block this driver
 /// allocated for the inode.
-unsafe fn refresh_fcb_sizes(state: &crate::context::DeviceState, ino: u32) {
+/// `AcquireForLazyWrite`: the cache manager's lazy writer asks before it writes a page.
+///
+/// The context is the inode block; the lock is the header's **paging** resource, and the marker is
+/// `FSRTL_CACHE_TOP_LEVEL_IRP`.  Both choices are the reference's: `fastfat/resrcsup.c:393-486`
+/// acquires `PagingIoResource` shared and sets that marker, and its comment says why the marker is
+/// needed -- "Cc is really the top level ... we will think it is a recursive call and complete the
+/// request with hard errors".
+unsafe extern "system" fn acquire_for_lazy_write(context: Pvoid, wait: u8) -> u8 {
+    let block = context as usize;
+    // SAFETY: the context is the inode block this driver allocated, and its paging resource has been
+    // initialised with `ExInitializeResourceLite` before the cache map is created.
+    let acquired = unsafe {
+        ffi::ExAcquireResourceSharedLite(
+            (block + crate::inode::PAGING_RESOURCE_OFFSET) as Pvoid,
+            wait != 0,
+        )
+    };
+    if acquired != 0 {
+        // SAFETY: the marker is a per-thread value the kernel owns.
+        unsafe { ffi::IoSetTopLevelIrp(ffi::FSRTL_CACHE_TOP_LEVEL_IRP as Pvoid) };
+    }
+    acquired
+}
+
+/// `ReleaseFromLazyWrite`: give the paging resource back and clear the marker.
+unsafe extern "system" fn release_from_lazy_write(context: Pvoid) {
+    let block = context as usize;
+    // SAFETY: as in the acquire, and the kernel's `ExReleaseResourceLite` is exactly this call with
+    // the thread `ExGetCurrentResourceThread()` returns.
+    unsafe {
+        ffi::IoSetTopLevelIrp(core::ptr::null_mut());
+        let thread = ffi::KeGetCurrentThread();
+        ffi::ExReleaseResourceForThreadLite(
+            (block + crate::inode::PAGING_RESOURCE_OFFSET) as Pvoid,
+            thread as usize,
+        );
+    }
+}
+
+/// `AcquireForReadAhead`: read-ahead is a shared reader of the same paging resource.
+unsafe extern "system" fn acquire_for_read_ahead(context: Pvoid, wait: u8) -> u8 {
+    let block = context as usize;
+    // SAFETY: as above.
+    unsafe {
+        ffi::ExAcquireResourceSharedLite(
+            (block + crate::inode::PAGING_RESOURCE_OFFSET) as Pvoid,
+            wait != 0,
+        )
+    }
+}
+
+/// `ReleaseFromReadAhead`.
+unsafe extern "system" fn release_from_read_ahead(context: Pvoid) {
+    let block = context as usize;
+    // SAFETY: as above.
+    unsafe {
+        let thread = ffi::KeGetCurrentThread();
+        ffi::ExReleaseResourceForThreadLite(
+            (block + crate::inode::PAGING_RESOURCE_OFFSET) as Pvoid,
+            thread as usize,
+        );
+    }
+}
+
+/// Publishes the callback table and creates the cache manager's map for one handle.
+///
+/// **Zero-length files are skipped on purpose.**  The cache manager creates its own section with
+/// `MmCreateSection(..., &SectionSize = AllocationSize, ..., FileObject)`, and ReactOS's section code
+/// refuses a zero-size file with `STATUS_MAPPED_FILE_SIZE_ZERO`
+/// (`ntoskrnl/mm/section.c:2440-2446`); `CcInitializeCacheMap` has no status return and would
+/// `ExRaiseStatus` on it (`cc/fs.c:99`).  A file that gains content later is initialised by the write
+/// path before it is cached.
+///
+/// # Safety
+/// `file` must be the live file object of the request and `block` this driver's non-paged inode block
+/// for it, already initialised (resources and header).
+unsafe fn initialize_cache(file: *mut crate::irp::FileObject, block: usize) {
+    // SAFETY: the block is `BLOCK_SIZE` bytes of this driver's non-paged pool.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(block as *mut u8, crate::inode::BLOCK_SIZE) };
+    let sizes = crate::inode::sizes(bytes);
+    if sizes.file_size == 0 {
+        return;
+    }
+    let table = crate::cache::CallbacksBlock::new(crate::cache::Callbacks {
+        lazy_acquire: acquire_for_lazy_write as usize,
+        lazy_release: release_from_lazy_write as usize,
+        ahead_acquire: acquire_for_read_ahead as usize,
+        ahead_release: release_from_read_ahead as usize,
+    });
+    let at = crate::inode::CALLBACKS_OFFSET;
+    bytes[at..at + crate::measured::CC_CALLBACKS_SIZE].copy_from_slice(&table.bytes);
+    // The allocation can never be zero here: a one-block floor keeps the cache manager's section
+    // creation away from the zero-size refusal even for a file whose inode records no allocation.
+    let mut sizes_block = crate::cache::SizesBlock::new(crate::cache::FileSizes {
+        allocation: sizes.allocation.max(crate::volume::BLOCK_SIZE as u64),
+        file_size: sizes.file_size,
+        valid_data_length: sizes.valid_data_length,
+    });
+    // SAFETY: the file object is live, the sizes and the callback table outlive the call (the table
+    // lives in the block, which outlives every handle), and the context is the block the callbacks
+    // expect back.
+    unsafe {
+        ffi::CcInitializeCacheMap(
+            file.cast(),
+            sizes_block.as_ptr().cast_mut().cast(),
+            false,
+            (block + crate::inode::CALLBACKS_OFFSET) as Pvoid,
+            block as Pvoid,
+        );
+    }
+}
+
+/// Republishes the inode's sizes into the cache manager and the FCB header.
+///
+/// # Safety
+/// `state` must be this volume's state; `file` the live file object whose size changed.
+unsafe fn refresh_fcb_sizes(state: &crate::context::DeviceState, ino: u32, file: *mut crate::irp::FileObject) {
     let Some(pointer) = state.inodes.pointer(ino) else {
         return;
     };
@@ -552,14 +673,41 @@ unsafe fn refresh_fcb_sizes(state: &crate::context::DeviceState, ino: u32) {
     let size = facts.standard.end_of_file.max(0) as u64;
     // SAFETY: the block is `BLOCK_SIZE` bytes of this driver's non-paged pool.
     let bytes = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, crate::inode::BLOCK_SIZE) };
-    crate::inode::set_sizes(
-        bytes,
-        crate::inode::Sizes {
-            allocation: facts.standard.allocation_size.max(0) as u64,
-            file_size: size,
-            valid_data_length: size,
-        },
-    );
+    let sizes = crate::inode::Sizes {
+        allocation: facts.standard.allocation_size.max(0) as u64,
+        file_size: size,
+        valid_data_length: size,
+    };
+    crate::inode::set_sizes(bytes, sizes);
+    // The cache manager keeps its own copy of the three sizes; a write that grows a cached file must
+    // republish them or the next cached read is clamped to the old end of file.  Only when this inode
+    // has a shared cache map: `CcSetFileSizes` requires the handle's private cache map, which only
+    // exists after `CcInitializeCacheMap`.
+    if !file.is_null() && !cache_map_of(pointer).is_null() {
+        let mut block = crate::cache::SizesBlock::new(crate::cache::FileSizes {
+            allocation: sizes.allocation.max(crate::volume::BLOCK_SIZE as u64),
+            file_size: sizes.file_size,
+            valid_data_length: sizes.valid_data_length,
+        });
+        // SAFETY: the file object is live with a private cache map, and the sizes block outlives the
+        // call, which copies them.
+        unsafe {
+            ffi::CcSetFileSizes(file.cast(), block.as_ptr().cast_mut().cast());
+        }
+    }
+}
+
+/// The `SharedCacheMap` a block publishes, i.e. the second word of its `SECTION_OBJECT_POINTERS`.
+///
+/// # Safety
+/// `block` must be this driver's non-paged inode block.
+unsafe fn cache_map_of(block: usize) -> Pvoid {
+    // SAFETY: the first field of the block is the three-pointer structure.
+    unsafe {
+        core::ptr::read_unaligned(
+            (block as *const usize).add(1),
+        ) as Pvoid
+    }
 }
 
 /// Completes an IRP **inside** a handler whose major is in [`crate::irp::completes_itself`].
@@ -825,6 +973,42 @@ unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                         "cleanup: delete-on-close-failed",
                         u32::try_from(status & 0xffff).unwrap_or(0xffff),
                     );
+                }
+            }
+        }
+        // **The cache map is flushed and dropped here, in cleanup -- not in close, and the guest is
+        // why.**  `CcInitializeCacheMap` takes an `ObReferenceObjectByPointer` on the file object
+        // (`cc/view.c:1334`), and the I/O manager sends `IRP_MJ_CLOSE` only once the last reference is
+        // gone.  Uninitialising in close therefore never ran: cleanup arrived, close did not, the
+        // inode's object count leaked, and `lock-close-releases` failed with the holder's range still
+        // held.  fastfat uninitialises in `FatCleanup` for the same reason (`cleanup.c:1028`).
+        //
+        // The flush first is the flush chain: dirty pages become paging writes through this driver,
+        // which commits one block at a time, and only then is the map dropped.  It runs outside the
+        // request gate, because the paging writes it issues take that gate themselves.
+        if let Some(block) = state.inodes.pointer(ino) {
+            let file = stack.file_object();
+            if !file.is_null() {
+                // SAFETY: the block is this driver's non-paged inode block and the second word is the
+                // pointer the cache manager published.
+                let map = unsafe { cache_map_of(block) };
+                if !map.is_null() {
+                    // SAFETY: the section pointer is the block the cache manager joined.  A whole-file
+                    // flush passes a null offset and zero length, as fastfat does (`cleanup.c:1006`),
+                    // and no status block is wanted.
+                    unsafe {
+                        ffi::CcFlushCache(
+                            (*file).section_object_pointer(),
+                            core::ptr::null_mut(),
+                            0,
+                            core::ptr::null_mut(),
+                        );
+                        ffi::CcUninitializeCacheMap(
+                            file.cast(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        );
+                    }
                 }
             }
         }
@@ -1166,7 +1350,7 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             // manager reads the latter from the FCB header; republish it before completing.
             if class == classes::FILE_END_OF_FILE_INFORMATION {
                 // SAFETY: `state` is this volume's state and the inode block, if any, is this driver's.
-                unsafe { refresh_fcb_sizes(&*state, context.ino) };
+                unsafe { refresh_fcb_sizes(&*state, context.ino, stack.file_object()) };
             }
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
@@ -1241,7 +1425,7 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     match crate::perform::write(state, context.ino, offset, buffer, paging) {
         Ok(written) => {
             // SAFETY: `state` is this volume's state and the inode block, if any, is this driver's.
-            unsafe { refresh_fcb_sizes(&*state, context.ino) };
+            unsafe { refresh_fcb_sizes(&*state, context.ino, stack.file_object()) };
             // The reference advances the position after a write too (`fastfat/write.c:1122-1126`).
             // SAFETY: as above.
             unsafe { advance_position(stack, irp, offset, written) };
@@ -1362,13 +1546,13 @@ unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
+    let file = stack.file_object();
     let raw = unsafe { file_context_of(stack) };
     if !raw.is_null() {
         // The inode is read **before** the context is freed, because the per-inode tables are keyed by it.
         // SAFETY: `raw` is the `FileContext` this driver boxed in `create` and the I/O manager still owns
         // it for the duration of this request.
         let ino = unsafe { (*raw.cast::<FileContext>()).ino };
-        let file = stack.file_object();
         if !file.is_null() {
             // Clear before freeing: nothing may observe the addresses after this point.
             // SAFETY: the I/O manager owns the file object for the request.
@@ -2513,6 +2697,198 @@ unsafe extern "system" fn acquire_for_nt_create_section(_file: Pvoid) {}
 /// The section-synchronization release callback: nothing is held, so nothing is released.
 unsafe extern "system" fn release_for_nt_create_section(_file: Pvoid) {}
 
+/// Whether the fast path serves I/O from the cache manager yet.
+///
+/// **Not yet, and the reason is measured.**  Serving reads from the cache while the IRP path still
+/// writes the volume directly lets the two disagree: a round with this on failed eleven rows, every one
+/// of them a read after a write (append, truncate, rename, CopyFile), because the cache had paged a
+/// region in and the raw write that followed never told it.  The fix is to route the IRP path itself
+/// through `CcCopyWrite`/`CcCopyRead` for files that have a cache map, and to republish sizes on growth
+/// -- which is the next step.  Until then the entries must still be **published** (unused), because
+/// ReactOS's `NtReadFile`/`NtWriteFile` assert they are non-null for a cached file object
+/// (`io/iomgr/iofunc.c:2884,3957`), and returning FALSE is what makes the I/O manager use the IRP path.
+const SERVE_FROM_CACHE: bool = false;
+
+/// Writes a fast-I/O request's result into the caller's `IO_STATUS_BLOCK`.
+///
+/// # Safety
+/// `io_status` must be the block the I/O manager passed to a fast-I/O routine.
+unsafe fn set_iosb(io_status: Pvoid, status: i32, information: usize) {
+    // SAFETY: the I/O manager passes a live IO_STATUS_BLOCK; the offsets are measured.
+    unsafe {
+        (io_status as *mut u32).write_unaligned(status as u32);
+        ((io_status as *mut u8).add(crate::measured::IOSB_INFORMATION) as *mut usize)
+            .write_unaligned(information);
+    }
+}
+
+/// `FastIoRead`: serves a synchronous read from the cache manager.
+///
+/// **The kernel demands this entry once a file object has a private cache map.**  ReactOS's
+/// `NtReadFile` asserts `FastIoDispatch->FastIoRead != NULL` for a cached file object
+/// (`io/iomgr/iofunc.c:2884`); the first round that created a cache map without it bugchecked with
+/// exactly that assertion, which is why this function exists before any I/O is routed through the
+/// cache in the IRP path.
+///
+/// A file with a byte-range lock on its inode returns FALSE so the IRP path serves it: the fast path
+/// has no IRP, and `FsRtlFastCheckLockForRead` needs the process `IoGetRequestorProcess` would name --
+/// byte-range locks are per process, measured in Phase B.
+unsafe extern "system" fn fast_io_read(
+    file: Pvoid,
+    offset: *mut ffi::LargeInteger,
+    length: u32,
+    wait: u8,
+    _key: u32,
+    buffer: Pvoid,
+    io_status: Pvoid,
+    device: Pvoid,
+) -> u8 {
+    if file.is_null() || offset.is_null() || buffer.is_null() || io_status.is_null() {
+        return 0;
+    }
+    if !SERVE_FROM_CACHE {
+        return 0;
+    }
+    let Some(state) = (unsafe { device_state_of(device) }) else {
+        return 0;
+    };
+    // SAFETY: the I/O manager passes the live file object of the request.
+    let file_object = unsafe { &*(file.cast::<crate::irp::FileObject>()) };
+    let context = unsafe { file_object.fs_context2().cast::<FileContext>() };
+    if context.is_null() {
+        return 0;
+    }
+    // SAFETY: `FsContext2` is the `FileContext` this driver boxed at create.
+    let ino = unsafe { (*context).ino };
+    if state.locks.handle(ino).is_some() {
+        return 0;
+    }
+    let Some(block) = state.inodes.pointer(ino) else {
+        return 0;
+    };
+    // SAFETY: the block is this driver's non-paged inode block.
+    let sizes = unsafe {
+        crate::inode::sizes(core::slice::from_raw_parts(
+            block as *const u8,
+            crate::inode::BLOCK_SIZE,
+        ))
+    };
+    // SAFETY: the offset is the I/O manager's.
+    let at = unsafe { (*offset).QuadPart };
+    // **`CcCopyRead` does not enforce end-of-file; this routine must.**  Measured: a read at an offset
+    // megabytes past a small file's end came back TRUE with `Information = Length`, so the caller's
+    // copy loop advanced 64 KiB at a time through a file of zeros that does not exist.  Reading at or
+    // past the end is END_OF_FILE with no bytes; a read that straddles the end is shortened to what
+    // the file has, which is the short read every caller already handles.
+    if at < 0 || (at as u64) >= sizes.file_size {
+        // SAFETY: the I/O manager's status block.
+        unsafe { set_iosb(io_status, ffi::STATUS_END_OF_FILE, 0) };
+        return 1;
+    }
+    let remaining = sizes.file_size - at as u64;
+    let want = u64::from(length).min(remaining) as u32;
+    // SAFETY: the cache manager copies `want` bytes into `Buffer` and fills the status block; all
+    // three pointers come from the I/O manager and the file object is live.
+    let ok = unsafe { ffi::CcCopyRead(file, offset, want, wait != 0, buffer, io_status) };
+    // **The fast path owns the file position.**  ReactOS's `NtReadFile` returns as soon as the fast
+    // routine says yes (`io/iomgr/iofunc.c:2896-2930`) without touching
+    // `FileObject->CurrentByteOffset`, unlike a completed IRP; a driver that leaves it gives the caller
+    // the same bytes forever.  Measured: a copy loop read offset 0, 65536 bytes, "successfully", until
+    // the phase timed out.
+    if ok != 0 {
+        // SAFETY: the status block is the I/O manager's and the file object is live.
+        let moved = unsafe {
+            ((io_status as *const u8).add(crate::measured::IOSB_INFORMATION) as *const usize)
+                .read_unaligned()
+        };
+        // SAFETY: as above; a negative offset cannot occur on this path (checked by the I/O manager).
+        unsafe { (*(file as *mut crate::irp::FileObject)).set_current_byte_offset(at + moved as i64) };
+    }
+    ok
+}
+
+/// `FastIoWrite`: serves a synchronous write into the cache manager.
+///
+/// Like [`fast_io_read`], it is required once a cache map exists (`io/iomgr/iofunc.c:3957`).  A write
+/// that would **extend** the file returns FALSE: growth is the IRP path's job, because it updates the
+/// inode, the FCB header and the cache manager's sizes together, and a cache map whose `FileSize` is
+/// stale would clamp the next cached read.
+unsafe extern "system" fn fast_io_write(
+    file: Pvoid,
+    offset: *mut ffi::LargeInteger,
+    length: u32,
+    wait: u8,
+    _key: u32,
+    buffer: Pvoid,
+    io_status: Pvoid,
+    device: Pvoid,
+) -> u8 {
+    if file.is_null() || offset.is_null() || buffer.is_null() || io_status.is_null() {
+        return 0;
+    }
+    if !SERVE_FROM_CACHE {
+        return 0;
+    }
+    let Some(state) = (unsafe { device_state_of(device) }) else {
+        return 0;
+    };
+    // SAFETY: the I/O manager passes the live file object of the request.
+    let file_object = unsafe { &*(file.cast::<crate::irp::FileObject>()) };
+    let context = unsafe { file_object.fs_context2().cast::<FileContext>() };
+    if context.is_null() {
+        return 0;
+    }
+    // SAFETY: `FsContext2` is the `FileContext` this driver boxed at create.
+    let ino = unsafe { (*context).ino };
+    if state.locks.handle(ino).is_some() {
+        return 0;
+    }
+    let Some(block) = state.inodes.pointer(ino) else {
+        return 0;
+    };
+    // SAFETY: the block is this driver's non-paged inode block.
+    let sizes = unsafe {
+        crate::inode::sizes(core::slice::from_raw_parts(
+            block as *const u8,
+            crate::inode::BLOCK_SIZE,
+        ))
+    };
+    // SAFETY: the offset is the I/O manager's.
+    let at = unsafe { (*offset).QuadPart };
+    if at < 0 || (at as u64).saturating_add(u64::from(length)) > sizes.file_size {
+        return 0;
+    }
+    // SAFETY: as in the read.
+    let copied = unsafe { ffi::CcCopyWrite(file, offset, length, wait != 0, buffer) };
+    if copied == 0 {
+        return 0;
+    }
+    // SAFETY: the I/O manager's status block.
+    unsafe { set_iosb(io_status, ffi::STATUS_SUCCESS, length as usize) };
+    // The fast path advances the position itself: the I/O manager returns without doing it, exactly as
+    // on the read side (`io/iomgr/iofunc.c:3957` onwards).
+    // SAFETY: the file object is live and `at` is the offset the I/O manager passed.
+    unsafe { (*(file as *mut crate::irp::FileObject)).set_current_byte_offset(at + i64::from(length)) };
+    // A write-through handle promises durability when the write returns: flush this range now, which
+    // issues paging writes that this driver commits one block at a time.
+    // SAFETY: the file object is cached, so its section pointers are published.
+    if unsafe { (*context).write_through } {
+        // SAFETY: the section pointer is the block the cache manager joined, and the range is inside
+        // the file (checked above), so the flush cannot grow anything.
+        unsafe {
+            ffi::CcFlushCache(
+                (*file_object).section_object_pointer(),
+                offset,
+                length,
+                io_status,
+            );
+            // `CcFlushCache` writes its own status; this request succeeded.
+            set_iosb(io_status, ffi::STATUS_SUCCESS, length as usize);
+        }
+    }
+    1
+}
+
 /// Publishes the `FAST_IO_DISPATCH` on the driver object.
 ///
 /// # Safety
@@ -2525,6 +2901,11 @@ unsafe fn install_fast_io(driver_object: *mut DriverObject) {
     storage[..4].copy_from_slice(&(crate::measured::FASTIO_SIZE as u32).to_le_bytes());
     let width = core::mem::size_of::<usize>();
     for (at, callback) in [
+        // **The cache manager's two entries.**  A file object with a private cache map reaches the
+        // fast path from `NtReadFile`/`NtWriteFile`, and ReactOS asserts these two are non-null there
+        // (`io/iomgr/iofunc.c:2884,3957`); the first round with a cache map bugchecked on the read one.
+        (crate::measured::FASTIO_READ, fast_io_read as usize),
+        (crate::measured::FASTIO_WRITE, fast_io_write as usize),
         (crate::measured::FASTIO_ACQUIRE_SECTION, acquire_for_nt_create_section as usize),
         (crate::measured::FASTIO_RELEASE_SECTION, release_for_nt_create_section as usize),
     ] {

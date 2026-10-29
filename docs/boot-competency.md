@@ -241,9 +241,18 @@ view's `MZ` header (`ok=44`).  The assertion that path first hit turned out to b
 left the tail of the memory manager's page-aligned chunk uninitialised and it re-locked pages until
 `ASSERT(OldRefCount < 2500)` fired, so a paging read is now satisfied in full with zeros past end-of-file.
 
+The cache manager is now attached on top of that: `CcInitializeCacheMap` per handle of a file with content,
+the four callbacks taking the paging resource and setting `FSRTL_CACHE_TOP_LEVEL_IRP`, a whole-file
+`CcFlushCache` then `CcUninitializeCacheMap` in cleanup, and `CcSetFileSizes` on growth.  Four contracts were
+measured getting there -- ReactOS asserts `FastIoRead`/`FastIoWrite` exist once a handle is cached, the fast
+path owns `CurrentByteOffset`, `CcCopyRead` does not clamp to end-of-file, and `CcInitializeCacheMap` holds a
+file-object reference so the map must be dropped in **cleanup** (close is not delivered until then).  What is
+**not** done: no I/O is served from the cache yet (the entries return FALSE), so the IRP path must be routed
+through `CcCopyRead`/`CcCopyWrite` first; `FILE_WRITE_THROUGH` as a range flush and the per-inode stream
+registry remain.
+
 Honest limits are in `STATUS.md`: a mapped inode's block is leaked rather than freed because `DataSectionObject`
-can still be live at the last close, and the cache manager half of Phase C (`CcInitializeCacheMap`, cached
-paths, the flush chain, `FILE_WRITE_THROUGH` as a range flush, the stream registry) is untouched.
+can still be live at the last close.
 
 ## Phase D -- the boot itself
 

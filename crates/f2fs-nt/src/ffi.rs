@@ -354,6 +354,73 @@ unsafe extern "system" {
     /// Frees a `FILE_LOCK` allocated by [`FsRtlAllocateFileLock`].
     pub fn FsRtlFreeFileLock(FileLock: PVOID);
 
+    /// Creates (or joins) the cache manager's shared cache map for a file object and gives the
+    /// handle its private cache map.
+    ///
+    /// ReactOS 0.4.16 (`ntoskrnl/cc/fs.c:78` -> `cc/view.c:1286`) stores the sizes and callbacks in a
+    /// `SharedCacheMap` published through `SectionObjectPointer->SharedCacheMap`, allocates a
+    /// `PrivateCacheMap` per file object, and -- for the first handle -- creates the cache's own
+    /// section over this driver's file object with `MmCreateSection(PAGE_READWRITE, SEC_RESERVE)`.
+    ///
+    /// **It returns `void` and raises on failure** (`ExRaiseStatus` in `cc/fs.c:99`), so the caller
+    /// must hand it inputs that cannot fail: a non-null section pointer (this driver's per-inode
+    /// block), sizes whose allocation is not zero (a zero-size section is refused with
+    /// `STATUS_MAPPED_FILE_SIZE_ZERO`), and a live callback table.
+    pub fn CcInitializeCacheMap(
+        FileObject: PVOID,
+        FileSizes: PVOID,
+        PinAccess: bool,
+        Callbacks: PVOID,
+        LazyWriterContext: PVOID,
+    );
+    /// Drops this handle's private cache map; the last handle deletes the shared one.
+    pub fn CcUninitializeCacheMap(FileObject: PVOID, TruncateSize: PVOID, UninitializeEvent: PVOID);
+    /// Republishes a file's sizes into its shared cache map after a write or a truncation.
+    pub fn CcSetFileSizes(FileObject: PVOID, FileSizes: PVOID);
+    /// Copies `Length` bytes out of the cache into `Buffer`, paging them in if needed.
+    pub fn CcCopyRead(
+        FileObject: PVOID,
+        FileOffset: *mut LargeInteger,
+        Length: ULONG,
+        Wait: bool,
+        Buffer: PVOID,
+        IoStatus: PVOID,
+    ) -> u8;
+    /// Copies `Length` bytes into the cache, marking them dirty.
+    pub fn CcCopyWrite(
+        FileObject: PVOID,
+        FileOffset: *mut LargeInteger,
+        Length: ULONG,
+        Wait: bool,
+        Buffer: PVOID,
+    ) -> u8;
+    /// Writes the dirty part of a range back to the file, through this driver's paging write path.
+    pub fn CcFlushCache(
+        SectionObjectPointer: PVOID,
+        FileOffset: *mut LargeInteger,
+        Length: ULONG,
+        IoStatus: PVOID,
+    ) -> u8;
+
+    /// Takes an `ERESOURCE` exclusively; FALSE when `Wait` is FALSE and it would block.
+    pub fn ExAcquireResourceExclusiveLite(Resource: PVOID, Wait: bool) -> u8;
+    /// Takes an `ERESOURCE` shared; what the cache manager's lazy-write callback takes.
+    pub fn ExAcquireResourceSharedLite(Resource: PVOID, Wait: bool) -> u8;
+    /// Releases an `ERESOURCE` for a thread.
+    ///
+    /// **`ExReleaseResourceLite` is `FASTCALL` in ReactOS 0.4.16** (`ex/resource.c:1820-1826`), which
+    /// an `extern "system"` declaration would call with the wrong stack layout; the kernel's own Lite
+    /// wrapper is literally this call with `ExGetCurrentResourceThread()`, and
+    /// `ExGetCurrentResourceThread()` is `(ULONG_PTR)PsGetCurrentThread()` (mingw `ddk/wdm.h:13610`).
+    /// So this driver calls the stdcall function the wrapper calls, with the thread it computes.
+    pub fn ExReleaseResourceForThreadLite(Resource: PVOID, ThreadId: usize);
+    /// The current thread object, which is the value a resource records as its owner.
+    pub fn KeGetCurrentThread() -> PVOID;
+    /// Sets the top-level IRP marker; the cache manager's callbacks set `FSRTL_CACHE_TOP_LEVEL_IRP`.
+    pub fn IoSetTopLevelIrp(Irp: PVOID) -> PVOID;
+    /// Reads the top-level IRP marker.
+    pub fn IoGetTopLevelIrp() -> PVOID;
+
     /// Initialises an `ERESOURCE` in the caller's storage.
     ///
     /// The inode block's `FSRTL_COMMON_FCB_HEADER.Resource` points at one: the memory manager's
@@ -449,6 +516,11 @@ pub const DO_BUFFERED_IO: u32 = 4;
 unsafe extern "C" {
     pub fn DbgPrint(Format: *const u8, ...) -> ULONG;
 }
+
+/// `FSRTL_CACHE_TOP_LEVEL_IRP`: the `IoSetTopLevelIrp` marker fastfat sets while the cache manager is
+/// the top level (`fastfat/resrcsup.c:479-486`), so a re-entered request is not mistaken for a
+/// recursive one.
+pub const FSRTL_CACHE_TOP_LEVEL_IRP: usize = 0x02;
 
 /// `SynchronizationEvent`, measured: 1.  An auto-resetting event, which is a binary gate.
 pub const SYNCHRONIZATION_EVENT: u32 = 1;
