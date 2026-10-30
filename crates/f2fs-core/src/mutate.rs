@@ -165,6 +165,14 @@ pub struct Counters {
 /// and half the main area.
 pub const SESSION_BLOCK_BUDGET: u64 = 1024;
 
+/// How long a dirty write-back session may stay unpublished, in milliseconds.
+///
+/// The block budget alone would never fire on a session that mutates slowly -- one file an hour would sit in
+/// memory for hours.  NT's lazy writer publishes within about five seconds whatever the application does, and this
+/// is the same idea applied at a request boundary: the driver cannot run a timer at DISPATCH_LEVEL for this, but
+/// the *next* request after the interval publishes, so the window is "one request plus five seconds".
+pub const SESSION_TIME_BUDGET_MS: u64 = 5_000;
+
 /// A writable volume.
 ///
 /// Not `Debug`: it holds a `&dyn BlockDevice`, which is a trait object and
@@ -201,6 +209,8 @@ pub struct Writer<'d> {
     /// goes down, which is the difference between "an aborted install leaves an empty volume" and "it leaves
     /// what had been copied so far".
     session_blocks: u64,
+    /// When the current unpublished session started, in `(seconds, milliseconds)`; `None` while nothing changed.
+    session_started: Option<(u64, u32)>,
     /// The timestamp this session stamps on every mutation, and its nanoseconds.
     ///
     /// Defaults to [`CREATE_TIMESTAMP`] with zero nanoseconds so a host test's output is deterministic; a driver
@@ -468,6 +478,7 @@ impl<'d> Writer<'d> {
             },
             next_ver: ck.raw.checkpoint_ver + 1,
             session_blocks: 0,
+            session_started: None,
             counters,
             next_free_nid: ck.raw.next_free_nid,
             cur_node_segno,
@@ -939,6 +950,7 @@ impl<'d> Writer<'d> {
         let addr = self.geo.main_block(self.cur_data_segno[0], u32::from(blkoff));
         self.cur_data_blkoff[0] = blkoff + 1;
         self.session_blocks = self.session_blocks.saturating_add(1);
+        self.session_started.get_or_insert((self.now, self.now_nsec / 1_000_000));
         Ok((addr, blkoff))
     }
 
@@ -2640,8 +2652,9 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// I/O errors, or corruption if the in-memory state is inconsistent.
     pub fn commit(&mut self) -> Result<()> {
-        // The session's work is about to be published, so the counter that bounds its granularity starts again.
+        // The session's work is about to be published, so the two bounds on its granularity start again.
         self.session_blocks = 0;
+        self.session_started = None;
         // **Stop claiming the NAT integrity bitmap.**  `CP_NAT_BITS_FLAG` tells `fsck.f2fs` it may trust
         // `nat_bits` instead of re-deriving them from the SIT, and this writer never rewrites them: it
         // flips NAT copy bits and writes NAT and SIT blocks directly.  Leaving the flag set means a volume
@@ -2846,7 +2859,10 @@ impl<'d> Writer<'d> {
         half_main.min(SESSION_BLOCK_BUDGET)
     }
 
-    /// Whether this session has reached its budget and should be published by the caller.
+    /// Whether this session has reached its budget -- in blocks **or in time** -- and should be published.
+    ///
+    /// The time half is what bounds a session that mutates slowly: the block budget would never fire on one file
+    /// an hour, and NT's lazy writer would still have published it within seconds.
     ///
     /// **The caller asks this only between requests, never inside one.**  A request is the transactional unit:
     /// it runs to completion and is then published in a single [`commit`](Self::commit) whatever its size -- a
@@ -2860,7 +2876,15 @@ impl<'d> Writer<'d> {
     /// request still gets its own commit immediately after it.
     #[must_use]
     pub fn session_should_publish(&self) -> bool {
-        self.session_blocks >= self.session_budget()
+        if self.session_blocks >= self.session_budget() {
+            return true;
+        }
+        let Some((started_s, started_ms)) = self.session_started else {
+            return false; // nothing has changed, so there is nothing to publish
+        };
+        let started = started_s.saturating_mul(1_000).saturating_add(u64::from(started_ms));
+        let now = self.now.saturating_mul(1_000).saturating_add(u64::from(self.now_nsec / 1_000_000));
+        now.saturating_sub(started) >= SESSION_TIME_BUDGET_MS
     }
 
     /// The inode as **this session** sees it: buffered NAT entries first, the device second.
@@ -3095,6 +3119,7 @@ impl<'d> Writer<'d> {
         let addr = self.geo.main_block(self.cur_node_segno[0], u32::from(blkoff));
         self.cur_node_blkoff[0] = blkoff + 1;
         self.session_blocks = self.session_blocks.saturating_add(1);
+        self.session_started.get_or_insert((self.now, self.now_nsec / 1_000_000));
         Ok((addr, blkoff))
     }
 
@@ -4815,6 +4840,32 @@ mod tests {
     /// Measured on the guest before this test existed: the setup renamed `SYSTEM` onto `SYSTEM.old` in
     /// a directory whose entry is stored as `system`, the exact search answered `NotFound`, and the
     /// install stopped at the registry hives with `0x00000018`.
+    /// **A slow session publishes on time, not only on size.**
+    ///
+    /// One file an hour would never reach the block budget, and NT's lazy writer would have published it within
+    /// seconds; the time half of the budget is what bounds that window.
+    #[test]
+    fn a_slow_session_publishes_on_time_not_only_on_size() {
+        let dev = VecDevice::zeroed(65536);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        w.set_now(1_000, 0);
+        w.create_file(3, b"slow.bin", b"payload").unwrap();
+        assert!(!w.session_should_publish(), "neither bound is reached yet");
+        // Four seconds later: still inside the window.
+        w.set_now(1_004, 0);
+        w.create_file(3, b"slow2.bin", b"payload").unwrap();
+        assert!(!w.session_should_publish(), "four seconds is inside the five-second window");
+        // Past the window: the next request boundary publishes.
+        w.set_now(1_006, 0);
+        assert!(w.session_should_publish(), "six seconds past the first change is the time bound");
+        w.commit().unwrap();
+        assert!(!w.session_should_publish(), "a published session has nothing pending");
+        // And the clock restarts for the next session.
+        w.set_now(1_020, 0);
+        assert!(!w.session_should_publish(), "a fresh session is not immediately due");
+    }
+
     /// **Small operations accumulate into one commit until the budget is reached.**
     ///
     /// Each of these requests is far smaller than the budget, so none of them is published on its own: the

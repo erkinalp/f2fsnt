@@ -7511,8 +7511,12 @@ because nothing had been committed yet.
 
 ### The rules
 
-1. **The session publishes itself when it reaches its budget.**  `Writer::session_budget` is the smaller of a
-   fixed allowance (4 MiB of appended blocks) and **half of the main area**; the second is the safety valve --
+1. **The session publishes itself when it reaches its budget, in time as well as in blocks.**  The *time* bound is
+   five seconds of an unpublished session, applied at the next request boundary: the driver cannot run a timer at
+   DISPATCH_LEVEL for this, so the window is "one request plus five seconds", which is the same order as NT's lazy
+   writer and is what bounds a session that mutates slowly -- one file an hour would never reach 4 MiB.  The *size*
+   bound, `Writer::session_budget`, is the smaller of a fixed allowance (4 MiB of appended blocks) and **half of
+   the main area**; the second is the safety valve --
    a session must flip before it has affected half of all segments, or the allocator is left without a free pool.
 2. **The budget is consulted only between requests, never inside one.**  A request is the transactional unit:
    it runs to completion and is then published by a single commit whatever its size.  Splitting it to stay under
