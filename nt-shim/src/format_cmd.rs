@@ -50,38 +50,6 @@ pub fn run_format(
     media: Option<MediaParam>,
     cb: &Callback,
 ) -> FormatOutcome {
-    // 0. Diagnostic: prove the call was entered, before any callback runs.  A callback that blocks (the
-    //    setup calls it from its worker thread) would otherwise look exactly like a format that never
-    //    started, since nothing else happens first.
-    /*
-     * Diagnostic, before anything else: the same raw open+write the setup performs successfully, so that a
-     * provider which never runs, and one that runs and fails later, are told apart by the device itself
-     * (sector 5 of the target).  The status is left in the sector too, for the host to read.
-     */
-    if let Some(ref p) = target
-    {
-        let mut marker = [0u8; 512];
-        let text = b"F2FSPROBE: entered, writing sector 5";
-        marker[..text.len()].copy_from_slice(text);
-        let status = f2fs_winvol::probe_write_sector(p, 5 * 512, &marker);
-        let mut second = [0u8; 512];
-        let line = format!("F2FSPROBE: raw open+write -> {status:#010x}");
-        second[..line.len().min(500)].copy_from_slice(&line.as_bytes()[..line.len().min(500)]);
-        let _ = f2fs_winvol::probe_write_sector(p, 6 * 512, &second);
-    }
-
-    if let Some(ref p) = target
-    {
-        use f2fs_core::BlockDevice as _;
-        if let Ok(probe_dev) = FileDevice::open(p, true)
-        {
-            let mut marker = [0u8; 4096];
-            let text = b"F2FSPROBE: format_cmd entered";
-            marker[..text.len()].copy_from_slice(text);
-            let _ = probe_dev.write_block(3, &marker);
-        }
-    }
-
     // 1. The file-system name.  `fmifs.dll` passes the name the caller chose (`format.com`'s
     //    argument), and a provider that formats regardless of it is the exact lie `README.md` argues
     //    against.  Refused through FSNOTSUPPORTED, which is the command the header dedicates to it
@@ -163,13 +131,6 @@ pub fn run_format(
         cb.output("format: the target path is null or not valid UTF-16; refusing");
         return FormatOutcome { status: 1, success: false };
     };
-    {
-        let mut marker = [0u8; 512];
-        let text = b"F2FSPROBE: about to open through FileDevice";
-        marker[..text.len()].copy_from_slice(text);
-        let _ = f2fs_winvol::probe_write_sector(&path, 7 * 512, &marker);
-    }
-
     cb.progress(0);
     if cb.stopped() {
         return FormatOutcome { status: 2, success: false };
@@ -181,24 +142,6 @@ pub fn run_format(
             return FormatOutcome { status: 2, success: false };
         }
     };
-
-    // 4b. A marker in an otherwise unused block, so that a run which never reaches the formatter is
-    //     distinguishable on the raw device from one that reaches it and fails.  Block 2 stays untouched by
-    //     the metadata write, and the value is harmless if left behind.
-    {
-        use f2fs_core::BlockDevice as _;
-        let mut marker = [0u8; 4096];
-        let text = b"F2FSPROBE: the device opened";
-        marker[..text.len()].copy_from_slice(text);
-        let _ = dev.write_block(2, &marker);
-    }
-
-    {
-        let mut marker = [0u8; 512];
-        let line = format!("F2FSPROBE: FileDevice blocks={}", dev.block_count());
-        marker[..line.len().min(500)].copy_from_slice(&line.as_bytes()[..line.len().min(500)]);
-        let _ = f2fs_winvol::probe_write_sector(&path, 8 * 512, &marker);
-    }
 
     // 5. The formatter, exactly as the CLI runs it.  `force` is set because a format request *is*
     //    permission to replace the volume: the question "may I destroy what is there" was answered by
