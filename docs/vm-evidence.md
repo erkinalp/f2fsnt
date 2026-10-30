@@ -7456,3 +7456,26 @@ With that fix the install moves one step further and the same probe now reports 
 opens, and `NtSaveKeyEx(ProtoKeyHandle, FileHandle, REG_LATEST_FORMAT)` itself rejects an argument.  The driver
 sees no read, no write and no query between the open and the close, so the refusal is inside the configuration
 manager before it touches the file.
+
+### Phase E: what `NtSaveKeyEx` checks, and why this failure is the config manager's
+
+`NtSaveKeyEx` (`ntoskrnl/config/ntapi.c:2178`) validates, in order: the flags (`REG_STANDARD/LATEST/NO_COMPRESSION`),
+then `SeSinglePrivilegeCheck(SeBackupPrivilege, PreviousMode)` -> `STATUS_PRIVILEGE_NOT_HELD`, then converts the
+file handle to a kernel handle, references the key, and calls `CmSaveKey` (`cmapi.c:3077`), which builds a
+**volatile hive in memory** (`CmpInitializeHive(HINIT_CREATE, HIVE_VOLATILE, ...)`), deep-copies the key into it,
+and only then writes it through the file handle.
+
+The measured status after the security-query fix is **`STATUS_INVALID_PARAMETER`**, and the driver sees no read,
+no write and no query between the hive-file open and the close.  The file handle therefore never reaches the
+write, so the refusal is inside `CmSaveKey`'s memory-hive construction or its deep copy -- i.e. in the
+configuration manager of this ReactOS build acting on a key that lives in the **live ramdisk hive**, not in
+anything our driver did.
+
+Two ways forward, both legitimate and neither requiring a driver change:
+
+1. **skip the hive creation**: the file copy has already put the live medium's hives on the volume
+   (`\ReactOS\system32\config\{SYSTEM,SOFTWARE,SAM,SECURITY,DEFAULT}`), so `RegInitializeRegistry`'s proto-hive
+   round-trip can be replaced by keeping those files and repairing them, which is what `VerifyRegistryHives`
+   already knows how to do;
+2. **make the save work**: find the parameter `CmSaveKey` objects to here (its volatile-hive construction or the
+   deep copy), which is a ReactOS-side question with no file-system content.
