@@ -7288,3 +7288,16 @@ either `SetupCreateSingleDirectory` is failing before any I/O (its `Status` is o
 `DPRINT` does not reach the kernel debug log) or `DoesPathExist_UStr` is answering "exists" for paths that do not.
 A `trace` in `SetupCreateSingleDirectory` that prints `Status` answers which, and the same trace tells us whether
 the empty `TargetDirectory` field of our `[SystemTrees]` entry is what leaves the copy without directories.
+
+The measurement is now unambiguous from the trace alone: `SetupCreateSingleDirectory` opens with
+`FILE_OPEN_IF | FILE_OPEN_FOR_BACKUP_INTENT | FILE_DIRECTORY_FILE`, i.e. `disposition=3`, `options=0x41`.  No
+`IRP_MJ_CREATE` with those values ever reaches the driver -- the only creates are `disposition=1 options=16/16/32`
+(the existence probes on the volume root).  So `SetupCreateDirectory`'s search for "the deepest directory that
+already exists" answers yes for `/ReactOS`, `/ReactOS/System32` and `/ReactOS/System32/config`, and it never asks
+for any of them to be created.
+
+That search is `DoesPathExist_UStr(NULL, &PathNameU, TRUE)` in `base/setup/lib/utils/filesup.c:101`, and the
+question it asks the file system is an *attribute* question about a name that does not exist.  Whatever it does
+next depends on the answer, so the next probe is on the driver side: what `IRP_MJ_QUERY_INFORMATION` /
+`FileBasicInformation` returns for a name that is not there, and whether an open of a missing name can come back
+with the root's attributes.
