@@ -7359,3 +7359,22 @@ The remaining failure is in the registry phase and is not (yet) attributable to 
 no directory query, no write and no rename after the last hive create, so the step is failing on the setup's own
 inputs -- the live medium's `txtsetup.sif` has none of the `[AddReg]` material that phase processes (LiberNT's
 own generated `boot/bootdata/txtsetup.sif` does, and is the medium this flow was written for).
+
+### Phase E: the number behind the message, and where the install now stops
+
+`The step failed with status 0x00000018` is **not** a Win32 error: `0x18` is 24, and 24 in
+`base/setup/lib/errorcode.h`'s `ERROR_NUMBER` enum is **`ERROR_CREATE_HIVE`**.  So the step that fails is
+`UpdateRegistry` (`setuplib.c:1133-1182`):
+
+```c
+Status = RegInitializeRegistry(&pSetupData->DestinationPath);
+if (!NT_SUCCESS(Status)) { ... return ERROR_CREATE_HIVE; }
+```
+
+with `DestinationPath` = `\Device\HarddiskVolume1\ReactOS` (device path, no drive letter) -- i.e. it is creating
+the hives **on the F2FS volume**, after the copy already wrote `system32\config\{default,sam,security,software,
+system}` there successfully.
+
+The driver sees nothing after the last hive create (`major=20` query-security, cleanup, close), so the failure is
+in what `RegInitializeRegistry` does to the hive files that are already on the volume -- the hive code maps them
+(`NtCreateSection`) rather than streaming them, which is the next thing to check on the driver side.
