@@ -7378,3 +7378,15 @@ system}` there successfully.
 The driver sees nothing after the last hive create (`major=20` query-security, cleanup, close), so the failure is
 in what `RegInitializeRegistry` does to the hive files that are already on the volume -- the hive code maps them
 (`NtCreateSection`) rather than streaming them, which is the next thing to check on the driver side.
+
+`RegInitializeRegistry` (`base/setup/lib/registry.c:676`) has two failure points before it touches a hive file,
+and both are worth checking before the file system is suspected again:
+
+1. `RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE)` then `SE_BACKUP_PRIVILEGE` -- a live session that was not started
+   with those privileges in the setup's token fails here and returns `ERROR_CREATE_HIVE`;
+2. `NtCreateKey(L"\\Registry\\Machine\\SYSTEM\\$$$PROTO.HIV", KEY_ALL_ACCESS, ...)` -- the **proto-hive**: the
+   live environment's SYSTEM hive has to be writable for this to succeed, and a live medium that mounts its
+   registry read-only fails here.
+
+Neither is the file system, and both are measurable with the same marker technique this round used: a marker
+written into the target volume between the two calls says which one returned.
