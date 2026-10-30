@@ -7071,3 +7071,21 @@ Five separate defects had to be cleared, and each was found by a marker rather t
 The wizard's own diagnostics were what made this tractable: `setuplib` writes the sector-0 stage marker,
 `run_format` writes "entered" to sector 5 and the raw status to sector 6, and the open/length stages to sectors
 7-11, so every run answers "how far did it get" from the host image alone.
+
+### Phase E: after the format, the call does not return
+
+The format writes a valid volume (superblock `10 20 f5 f2`, `fsck.f2fs` all `[Ok..]`), and then the setup stops
+on the same "Formatting volume C: ... in F2FS..." line.  Two things were ruled out by measurement rather than
+argument:
+
+* **not the tail callbacks**: with the provider's post-format `PROGRESS`/`OUTPUT` calls compiled out, the screen
+  is unchanged;
+* **not the return to `setuplib`**: a probe placed **after** the formatter call (writing the results of three
+  opens to sector 12 of the partition) never runs, so `ProviderFormat` has not returned.
+
+That points inside the formatter's own completion path.  The one thing it does after writing is the read-back
+that decides between success and `CLI_UNVERIFIED` (`f2fs_cli::format::run` verifies the volume reads back as
+F2FS), and that read now goes through `NtDevice::read_at` -- a `NtReadFile` on a handle opened
+`FILE_SYNCHRONOUS_IO_ALERT`, from the volume-operation queue's worker thread.  The next measurement is a marker
+between the write and the verify, and then one inside the verify; the shape of the answer (blocked vs. error)
+decides whether the fix is the read itself or the threading.

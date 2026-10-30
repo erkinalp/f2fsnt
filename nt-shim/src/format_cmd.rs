@@ -174,29 +174,6 @@ pub fn run_format(
     if cb.stopped() {
         return FormatOutcome { status: 2, success: false };
     }
-    /* Stage probe: which part of the device open blocks.  Markers go to the device through a separate handle,
-     * so they arrive even if the open being measured never returns. */
-    {
-        let mut m = [0u8; 512];
-        let t = b"stage: calling NtDevice::open";
-        m[..t.len()].copy_from_slice(t);
-        let _ = f2fs_winvol::probe_write_sector(&path, 9 * 512, &m);
-    }
-    {
-        let opened = f2fs_winvol::NtDevice::open(&path);
-        let mut m = [0u8; 512];
-        let line = format!("stage: NtDevice::open -> {}", if opened.is_some() { "Some" } else { "None" });
-        m[..line.len().min(500)].copy_from_slice(&line.as_bytes()[..line.len().min(500)]);
-        let _ = f2fs_winvol::probe_write_sector(&path, 10 * 512, &m);
-        if let Some(device) = opened {
-            let len = device.length();
-            let mut m2 = [0u8; 512];
-            let line2 = format!("stage: length() -> {len:?}");
-            m2[..line2.len().min(500)].copy_from_slice(&line2.as_bytes()[..line2.len().min(500)]);
-            let _ = f2fs_winvol::probe_write_sector(&path, 11 * 512, &m2);
-        }
-    }
-
     let dev = match FileDevice::open(&path, true) {
         Ok(dev) => dev,
         Err(e) => {
