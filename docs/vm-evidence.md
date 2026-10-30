@@ -7301,3 +7301,30 @@ question it asks the file system is an *attribute* question about a name that do
 next depends on the answer, so the next probe is on the driver side: what `IRP_MJ_QUERY_INFORMATION` /
 `FileBasicInformation` returns for a name that is not there, and whether an open of a missing name can come back
 with the root's attributes.
+
+### Phase E: the copy plan's canonical form, and the first directory created on F2FS
+
+The entry that works is the one the feature was written for -- `MediaDirectory = "Target"`, exactly as in the
+LiberNT tree's own `boot/bootdata/txtsetup.sif`:
+
+```ini
+[SystemTrees]
+..\reactos = "\"
+```
+
+(the earlier `..\reactos,,` left the target field empty, and `SetupCreateDirectory` was then given the volume
+root).  With the canonical form the driver finally sees the sequence the copy plan describes:
+
+```
+create options=16  resolved '/'          ok=3      <- existence probe, volume root
+create options=16  resolved '/'          ok=3
+create options=32  resolved '/'          ok=3
+create options=33  resolved '/ReactOS'   (failed: not there)   <- DoesPathExist(IsDirectory=TRUE)
+create options=33  resolved '/'          ok=3
+create options=1   resolved '/ReactOS' disposition=3  ok=4     <- FILE_OPEN_IF|FILE_DIRECTORY_FILE: CREATED
+```
+
+`ok=4` is a **new inode**: the driver created a directory on the F2FS volume, through the setup's own
+`SetupCreateSingleDirectory`, exactly as it creates one on FAT.  The step then fails further on with
+`0xC0000001`, but the directory-creation question this round was chasing is answered: it works, and what was
+broken was the copy plan's target field.
