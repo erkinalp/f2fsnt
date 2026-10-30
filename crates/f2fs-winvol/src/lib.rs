@@ -123,52 +123,112 @@ pub fn effective_path(path: &Path) -> std::path::PathBuf {
 #[cfg(windows)]
 pub fn volume_length(file: &std::fs::File) -> Option<u64> {
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    #[repr(C)]
-    struct LengthInfo {
-        length: i64,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn DeviceIoControl(
-            device: *mut core::ffi::c_void,
-            code: u32,
-            in_buffer: *mut core::ffi::c_void,
-            in_size: u32,
-            out_buffer: *mut core::ffi::c_void,
-            out_size: u32,
-            returned: *mut u32,
-            overlapped: *mut core::ffi::c_void,
-        ) -> i32;
-    }
-
-    /// `CTL_CODE(IOCTL_DISK_BASE, 0x0017, METHOD_BUFFERED, FILE_ANY_ACCESS)` (`winioctl.h`).
+    /// `CTL_CODE(IOCTL_DISK_BASE, 0x0017, METHOD_BUFFERED, FILE_ANY_ACCESS)` (`winioctl.h`); the Win32
+    /// bindings do not carry the disk IOCTLs, so the value is spelled out with its derivation.
     const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
 
-    let mut info = LengthInfo { length: 0 };
-    let mut returned = 0u32;
-    // SAFETY: the handle comes from an open `File` that outlives the call, the output buffer is ours for
-    // `size_of::<LengthInfo>()` bytes, and the kernel writes at most that many.
+    let mut length: i64 = 0;
+    let mut returned: u32 = 0;
+    // SAFETY: the handle belongs to a live `File`, and the output buffer is a live `i64` of the size passed.
     let ok = unsafe {
         DeviceIoControl(
-            file.as_raw_handle().cast(),
+            file.as_raw_handle(),
             IOCTL_DISK_GET_LENGTH_INFO,
-            core::ptr::null_mut(),
+            core::ptr::null(),
             0,
-            core::ptr::addr_of_mut!(info).cast(),
-            core::mem::size_of::<LengthInfo>() as u32,
+            core::ptr::addr_of_mut!(length).cast(),
+            core::mem::size_of::<i64>() as u32,
             &mut returned,
             core::ptr::null_mut(),
         )
     };
-    if ok != 0 && info.length > 0 { Some(info.length as u64) } else { None }
+    if ok != 0 && length > 0 { Some(length as u64) } else { None }
 }
 
 /// No volume length to ask for on this platform.
 #[must_use]
 #[cfg(not(windows))]
 pub fn volume_length(_file: &std::fs::File) -> Option<u64> {
+    None
+}
+
+
+/// The NT device name of a partition, from the setup's own disk and partition numbers.
+///
+/// This is the name the storage stack actually uses (`\Device\Harddisk0\Partition1`) and the only one that
+/// does not go through the mount manager: opening a *volume* (`C:` or `\Device\HarddiskVolume1`) for raw
+/// writes makes ReactOS try to mount it first, and while the setup holds the volume that open blocks forever
+/// (measured: the installer's format step froze with nothing written).  The partition object has no such
+/// entanglement.
+#[must_use]
+pub fn partition_device_path(disk: u32, partition: u32) -> String {
+    format!(r"\Device\Harddisk{disk}\Partition{partition}")
+}
+
+/// Opens an NT device (`\Device\...`) for positioned reads and writes.
+///
+/// `NtOpenFile` is used directly: `CreateFileW` cannot name these paths, and its `\\?\GLOBALROOT` spelling
+/// blocks on ReactOS.  The returned `File` is an ordinary handle to the same object, so `read_at`/`write_at`
+/// work on it; a volume or partition reports a size of zero through the file APIs, which is why
+/// [`volume_length`] exists.
+///
+/// The declarations come from Microsoft's `windows-sys` (windows-rs) rather than from hand-written blocks:
+/// the struct layouts (`OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`) and the flag values are the
+/// documented ones, which is exactly what hand-rolling got wrong here before.
+#[must_use]
+#[cfg(windows)]
+pub fn open_nt_device(path: &str) -> Option<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Win32::System::Kernel::OBJ_CASE_INSENSITIVE;
+
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    let mut name = UNICODE_STRING {
+        Length: (wide.len() * 2) as u16,
+        MaximumLength: (wide.len() * 2 + 2) as u16,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let mut attributes = OBJECT_ATTRIBUTES {
+        Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &mut name,
+        Attributes: OBJ_CASE_INSENSITIVE as u32,
+        SecurityDescriptor: core::ptr::null(),
+        SecurityQualityOfService: core::ptr::null(),
+    };
+    let mut iosb = IO_STATUS_BLOCK {
+        Anonymous: windows_sys::Win32::System::IO::IO_STATUS_BLOCK_0 { Status: 0 },
+        Information: 0,
+    };
+    let mut handle: HANDLE = core::ptr::null_mut();
+    // SAFETY: every pointer above refers to a live local; the handle is checked before it is wrapped.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+            &mut attributes,
+            &mut iosb,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        )
+    };
+    if status < 0 || handle.is_null() {
+        return None;
+    }
+    // SAFETY: `handle` is an open handle owned by the caller from here on.
+    Some(unsafe { std::fs::File::from_raw_handle(handle as std::os::windows::raw::HANDLE) })
+}
+
+/// No NT device to open on this platform.
+#[must_use]
+#[cfg(not(windows))]
+pub fn open_nt_device(_path: &str) -> Option<std::fs::File> {
     None
 }
 
@@ -194,6 +254,13 @@ mod tests {
                    Some(r"\\?\GLOBALROOT\Device\HarddiskVolume1"));
         assert!(device_path_candidates("C:").is_empty());
         assert!(device_path_candidates(r"C:\images\vol.img").is_empty());
+    }
+
+    #[test]
+    fn partition_paths_name_the_partition_object() {
+        use super::partition_device_path;
+        assert_eq!(partition_device_path(0, 1), r"\Device\Harddisk0\Partition1");
+        assert_eq!(partition_device_path(2, 4), r"\Device\Harddisk2\Partition4");
     }
 
     #[test]

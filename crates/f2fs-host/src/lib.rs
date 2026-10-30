@@ -65,6 +65,10 @@ impl FileDevice {
         // blocks the caller forever -- so the candidates are tried in the order the platform has been measured
         // to answer, and the first that opens wins.
         let requested = path.as_ref();
+        // An NT device (`\Device\Harddisk0\Partition1`) is opened through `NtCreateFile` first: it is the
+        // one spelling the storage stack always answers, and the only one that does not make ReactOS try to
+        // mount the volume first.
+        let nt_device = requested.to_str().and_then(f2fs_winvol::open_nt_device);
         let candidates = requested.to_str().map(f2fs_winvol::device_path_candidates).unwrap_or_default();
         let mut opened = None;
         let mut last_error: Option<std::io::Error> = None;
@@ -77,7 +81,7 @@ impl FileDevice {
                 Err(e) => last_error = Some(e),
             }
         }
-        let file = match opened {
+        let file = match opened.or(nt_device) {
             Some(file) => file,
             None => {
                 let effective = f2fs_winvol::effective_path(requested);

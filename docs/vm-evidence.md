@@ -6973,3 +6973,52 @@ wizard's callback is even on that path**. The status text "Formatting volume ...
 formatting queue is driven by `setuplib`'s own callback rather than the wizard's. Instrument that call
 (`DoFormatting` in `base/setup/lib/fsutil.c` calls `FormatPartition`) the way the disk page was instrumented --
 an exported accessor the UI prints -- and the answer will be a number, not another hypothesis.
+
+### Phase E: why the format step wrote nothing -- a NULL `ActionInfo`, and the mount question
+
+Two findings, both measured, and one of them explains every earlier "the format step hangs".
+
+**The installer was crashing, not hanging.** With the format queue running, the wizard died with
+`The instruction at 0x0040ca63 referenced memory at 0x00000000`, which resolves to
+`FormatCallback` -> `*(PULONG)Argument` on the `PROGRESS` message.  The provider sent `PROGRESS` with a NULL
+`ActionInfo` (the header defines no structure for that command, so the field was left null and the percentage
+went in `SubAction`).  The ReactOS setup reads the pointer unconditionally.  `Callback::progress` now passes a
+pointer to the percentage *and* the percentage in `SubAction`; the crash dialog is gone from the next run, which
+is how the fix was verified.
+
+**The stage markers.** `setuplib`'s F2FS branch writes `F2FSSTAGE: entering the provider` into sector 0 of the
+partition before it calls the formatter, so the host image can say where the work stopped:
+
+| marker in sector 0 | provider marker in block 3 | meaning |
+|---|---|---|
+| present | absent | the branch runs; the provider never gets its device open |
+| present | present | the provider opened the volume and started writing |
+
+Measured: **present / absent** -- so the provider is called and its first device open does not succeed, on a
+partition the setup itself wrote to a moment earlier.  That is the mount question: a bare partition object is
+not a volume the Win32/NT file APIs can be pointed at, which is what "you have to mount the disk" means here.
+
+**The driver is now registered in the hive, from source.** `boot/bootdata/hivesys.inf` gains the service entry
+(`ErrorControl`, `Group = "Boot File System"`, `ImagePath = system32\drivers\f2fs.sys`, `Start = 1`,
+`Type = 2` -- the shape `ntfs.sys` uses), the hive is rebuilt from that source with `mkhive`, and `hivexsh`
+confirms the key:
+
+```
+\ControlSet001\Services\f2fs
+"ErrorControl"=dword:00000001
+"Group"="Boot File System"
+"ImagePath"=str(2):"system32\\drivers\\f2fs.sys"
+"Start"=dword:00000001
+"Type"=dword:00000002
+```
+
+That is the release-quality route (the entry is part of the image's hive, not patched into a built one).  The
+medium used for the last measurements still carries the **original** hive: the manual `mkhive` run could not use
+the generated `registry.inf`/`comreg.inf` inputs that `ninja livecd_hives` produces, and the resulting hive made
+FreeLoader stop on missing boot drivers, so the tree was restored from a working ISO.  Rebuilding the real hive
+needs the full `livecd_hives` target, which currently pulls a 7,000-target rebuild that fails elsewhere.
+
+**Also landed this round**: `crates/f2fs-winvol` now uses Microsoft's `windows-sys` for `NtOpenFile` (through
+`windows-link`/`windows-targets`) and `DeviceIoControl`, instead of hand-written `extern` blocks; `FormatOptions::
+zero_whole_device` gives the installer a quick format; and `scripts/phase-e/pe-rename-imports.py` rewrites the
+provider's import descriptors by reading the PE's descriptor table rather than by searching for strings.

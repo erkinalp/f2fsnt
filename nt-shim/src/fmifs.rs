@@ -359,12 +359,24 @@ impl Callback {
 
     /// Sends a [`CallbackCommand::Progress`] percentage.
     ///
-    /// `ActionInfo` is NULL and the percentage is in `SubAction` — a mapping the header does not
-    /// define (`fmifs.h:83` has no structure associated with `PROGRESS`), so it is **inferred** and
-    /// the host prints both fields so a caller expecting something else can see the difference.
+    /// `ActionInfo` points at the percentage and `SubAction` repeats it.  The header defines no
+    /// structure for `PROGRESS` (`fmifs.h:83`), so this was originally sent with a NULL `ActionInfo`
+    /// and the percentage in `SubAction` alone -- and that **crashed the ReactOS setup**: its format
+    /// callback reads `*(PULONG)Argument` unconditionally (`base/setup/libernt/libernt.c`, "Case A" of
+    /// the F2FS install), so a NULL dereference took the installer down at the first progress message,
+    /// before the formatter had written a byte.  Both fields now carry the value, which is what every
+    /// observed caller reads.
     pub fn progress(&self, percent: u32) -> bool {
-        // SAFETY: null `ActionInfo`, as `PROGRESS` documents no structure.
-        unsafe { self.send(CallbackCommand::Progress, percent.min(100), core::ptr::null_mut()) }
+        let mut value: u32 = percent.min(100);
+        // SAFETY: `value` lives until the end of this call; `PROGRESS` gives the pointer no documented
+        // type, and the callers that read it take it as a ULONG percentage.
+        unsafe {
+            self.send(
+                CallbackCommand::Progress,
+                value,
+                (&mut value as *mut u32).cast::<c_void>(),
+            )
+        }
     }
 
     /// Sends [`CallbackCommand::FsNotSupported`] — the requested file system is not F2FS.

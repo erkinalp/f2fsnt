@@ -85,4 +85,24 @@ fi
 # the ReactOS 0.4.16 image does not provide them and importing them makes the DLL unloadable there.
 # Rust's prebuilt std carries import thunks for the same three symbols, so the definitions collide; this
 # lets ours (first on the link line) win and drops the thunks, which is what removes the import.
-exec "$gcc" "${kept[@]}" -Wl,--allow-multiple-definition
+# The shims: import libraries generated from the shim DLLs' export lists, named so that the PE records
+# `k32f2fs.dll` / `ws2f2fs.dll` / `f2fsshim.dll` instead of the names the image lacks.  Listing them before the
+# rest resolves the symbols against these first, which is what makes the rename part of the build instead of a
+# post-link byte patch (that patch is what emptied two import descriptors once Rust emitted both `KERNEL32.dll`
+# and `kernel32.dll`).  SHIM_IMPORT_LIBS
+shim_libs=()
+if [[ -d ${F2FS_SHIM_IMPORT_DIR:-} ]]; then
+    shim_libs=(-L"$F2FS_SHIM_IMPORT_DIR"
+               -lk32f2fs -lws2f2fs -lf2fsshim
+               -lapi-ms-win-core-synch-l1-2-0)
+fi
+
+# The group goes *after* the objects: a library must follow the references it satisfies, and grouping lets the
+# shim libraries be rescanned so every reference resolves there instead of falling through to the system
+# imports (which is what named `kernel32.dll` in the PE and made the image reject the DLL).
+# One group over everything: within a group the linker rescans left to right, so a symbol is satisfied by the
+# first library that defines it -- ours -- no matter whether the reference came from an object after them or
+# from rustc's own `-l` list.  A group that holds only the shims is not enough: the system import libraries on
+# rustc's line are searched first for the symbols they also define.
+exec "$gcc" -Wl,--start-group "${shim_libs[@]}" "${kept[@]}" -Wl,--end-group \
+    -Wl,--allow-multiple-definition

@@ -14,3 +14,18 @@ description = "Windows volume plumbing for f2fs-host: device paths and volume si
 unsafe_code = "allow"
 
 [dependencies]
+
+# Microsoft's own bindings (windows-rs), Windows targets only.  This crate exists to hold the Win32/NT calls
+# the host layer needs, and hand-written `extern` blocks were exactly where the bugs were: a NULL
+# `ActionInfo` no caller expects and an `NtCreateFile` flag set that blocks.  The official bindings give the
+# correct signatures, the correct struct layouts and the documented constants, and they cost nothing at
+# runtime.  `windows-sys` (not `windows`) because this layer wants the raw ABI, not the safe wrappers.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+] }
