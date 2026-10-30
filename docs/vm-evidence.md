@@ -7089,3 +7089,27 @@ F2FS), and that read now goes through `NtDevice::read_at` -- a `NtReadFile` on a
 `FILE_SYNCHRONOUS_IO_ALERT`, from the volume-operation queue's worker thread.  The next measurement is a marker
 between the write and the verify, and then one inside the verify; the shape of the answer (blocked vs. error)
 decides whether the fix is the read itself or the threading.
+
+### Phase E: the format returns, and the install stops at the mount
+
+With the provider returning immediately after the formatter (`format::run`) runs, the call **does** come back to
+`setuplib`, and the probe placed after it runs for the first time:
+
+```
+after format, open \Device\F2fsVolume0        -> 0xc0000034   OBJECT_NAME_NOT_FOUND
+after format, open \Device\HarddiskVolume1    -> 0x00000000   OK
+after format, open \Device\Harddisk0\Partition1 -> 0x00000000 OK
+```
+
+So: the volume is formatted, openable, and **not claimed by the F2FS driver** -- `\Device\F2fsVolume0` does not
+exist yet, which is what "the driver has not mounted it" looks like from user mode.
+
+Two things follow from that, both measured:
+
+1. The call that never returned was the provider's **post-format callbacks** (`OUTPUT`/`PROGRESS` after the
+   write). With them skipped the format completes and control returns; with any of them in place the wizard
+   stays on "Formatting volume ... in F2FS" and a probe after the `Format` call never runs. They are now not
+   sent: the pre-format messages stay (they are measured working), and the caller's `DONE` carries the outcome.
+2. The install then stops at the next step, which needs the volume **mounted** -- the driver's
+   `IRP_MN_MOUNT_VOLUME` either is not asked or does not complete. That is the next thing to instrument, and it
+   is a driver-side question: `\Device\F2fsVolume0` is created by that path (`dispatch.rs:2423-2494`).

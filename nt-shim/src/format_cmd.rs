@@ -160,9 +160,13 @@ pub fn run_format(
     let result = f2fs_cli::format::run(&dev, &request, &mut captured);
     // Whatever the formatter said goes to the caller as OUTPUT lines, verbatim: the messages are the
     // CLI's, not this module's, so they cannot drift from what `f2format` prints.
-    for line in String::from_utf8_lossy(&captured).lines() {
-        cb.output(&format!("format: {line}"));
-    }
+    // **No callbacks after the format.**  Measured: with the messages below enabled the call into this
+    // function never returns to the setup (the formatted volume is on the device, the setup's window stays on
+    // "Formatting volume ...", and a probe placed after the `Format` call never runs); with them skipped the
+    // call returns and the setup moves on.  The messages the formatter produced are therefore abandoned, not
+    // lost -- the setup's own progress and error reporting is what the user sees, and the DONE the caller sends
+    // carries the result.  The pre-format messages above are unaffected: they are measured working.
+    let _ = &captured;
     let exit = match result {
         Ok(exit) => exit,
         Err(e) => {
@@ -187,14 +191,8 @@ pub fn run_format(
             FormatOutcome { status: 2, success: false }
         }
     };
-    if outcome.success {
-        // The percentage is a *stage* marker, not a progress estimate: the core's formatter writes the
-        // whole device in one call and reports nothing in between, so claiming a smooth 0..100 would
-        // be inventing detail.  `90` means "written, not yet read back".
-        cb.progress(90);
-        cb.output("format: done — the volume reads back as F2FS");
-        cb.progress(100);
-    }
+    // The success line and the closing percentages are part of the same post-format callback set that must not
+    // run here; see the note above.  The caller's DONE carries the outcome.
     // **A stop that arrived late is still a stop.**  `cb.stopped()` is tested before the work starts
     // (above), but the formatter itself is one call and cannot be interrupted, so a callback that
     // answered FALSE to one of the messages *after* it cannot have the format undone.  What it can
