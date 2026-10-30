@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+f2fs-winvol = { path = "../f2fs-winvol" }
 f2fs-core = { path = "../f2fs-core" }
 
 [features]

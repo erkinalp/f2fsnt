@@ -1,0 +1,28 @@
+LIBRARY ws2f2fs.dll
+EXPORTS
+    GetHostNameW
+    WSACleanup = WS2_32.WSACleanup
+    WSADuplicateSocketW = WS2_32.WSADuplicateSocketW
+    WSAGetLastError = WS2_32.WSAGetLastError
+    WSARecv = WS2_32.WSARecv
+    WSASend = WS2_32.WSASend
+    WSASocketW = WS2_32.WSASocketW
+    WSAStartup = WS2_32.WSAStartup
+    accept = WS2_32.accept
+    bind = WS2_32.bind
+    closesocket = WS2_32.closesocket
+    connect = WS2_32.connect
+    freeaddrinfo = WS2_32.freeaddrinfo
+    getaddrinfo = WS2_32.getaddrinfo
+    getpeername = WS2_32.getpeername
+    getsockname = WS2_32.getsockname
+    getsockopt = WS2_32.getsockopt
+    ioctlsocket = WS2_32.ioctlsocket
+    listen = WS2_32.listen
+    recv = WS2_32.recv
+    recvfrom = WS2_32.recvfrom
+    select = WS2_32.select
+    send = WS2_32.send
+    sendto = WS2_32.sendto
+    setsockopt = WS2_32.setsockopt
+    shutdown = WS2_32.shutdown

@@ -231,10 +231,39 @@ static IMP_WAKE_BY_ADDRESS_SINGLE: WakeFn = wake_by_address_single;
 #[export_name = "_imp__WakeByAddressAll@4"]
 static IMP_WAKE_BY_ADDRESS_ALL: WakeFn = wake_by_address_all;
 
+// The apiset import library names its pointers WITHOUT the stdcall decoration (`__imp_WaitOnAddress`, not
+// `__imp__WaitOnAddress@16`), and std's import thunks use those names; measured with `nm`, both spellings are
+// referenced.  Define the undecorated pair as well (`_imp_X` + the ABI's leading underscore).
+#[used]
+#[export_name = "_imp_WaitOnAddress"]
+static IMP_WAIT_ON_ADDRESS_PLAIN: WaitOnAddressFn = wait_on_address;
+
+#[used]
+#[export_name = "_imp__WakeByAddressSingle"]
+static IMP_WAKE_BY_ADDRESS_SINGLE_PLAIN: WakeFn = wake_by_address_single;
+
+#[used]
+#[export_name = "_imp__WakeByAddressAll"]
+static IMP_WAKE_BY_ADDRESS_ALL_PLAIN: WakeFn = wake_by_address_all;
+
 // Some references use the plain, undecorated names, which `#[export_name]` cannot express on this ABI (it
-// always gains the i686 leading underscore).  Emitting those three entry points in assembly is the next step,
-// and it collides with the import thunks Rust's prebuilt std carries for the same symbols
-// (`libstd-*.rlib(api-ms-win-core-synch-l1-2-0.dlls0000N.o): multiple definition of ...`), so the link has to
-// pass `-Wl,--allow-multiple-definition` for the local definitions to win.  `link-user-mode.sh` now passes it;
-// the remaining work is to verify that the resulting import table no longer lists the apiset DLL (the build
-// cache in this tree would not relink on the last attempt, so that check is still owed).
+// always gains the i686 leading underscore).  Emit those three entry points in assembly as jumps to the
+// implementations above; Rust's prebuilt std carries import thunks for the same symbols, so
+// `link-user-mode.sh` passes -Wl,--allow-multiple-definition and the definitions here (first on the link
+// line) win, which is what removes the apiset from the import table.
+core::arch::global_asm!(
+    r#"
+    .globl WaitOnAddress
+    WaitOnAddress:
+        jmp {wait}
+    .globl WakeByAddressSingle
+    WakeByAddressSingle:
+        jmp {single}
+    .globl WakeByAddressAll
+    WakeByAddressAll:
+        jmp {all}
+    "#,
+    wait = sym wait_on_address,
+    single = sym wake_by_address_single,
+    all = sym wake_by_address_all,
+);

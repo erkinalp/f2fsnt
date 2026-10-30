@@ -42,6 +42,7 @@ pub fn map_io(e: &std::io::Error) -> IoError {
     IoError::new(kind, i64::from(e.raw_os_error().unwrap_or(0)))
 }
 
+
 /// A [`BlockDevice`] backed by a regular file.
 #[derive(Debug)]
 pub struct FileDevice {
@@ -57,15 +58,22 @@ impl FileDevice {
     /// Returns [`Error::Io`] if the file cannot be opened or its size cannot be
     /// determined.
     pub fn open(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
+        // A volume target is opened through the Win32 device namespace; an image file is opened as it is.
+        let requested = path.as_ref();
+        let effective = f2fs_winvol::effective_path(requested);
         let file = OpenOptions::new()
             .read(true)
             .write(writable)
-            .open(path.as_ref())
+            .open(&effective)
             .map_err(|e| Error::Io(map_io(&e)))?;
-        let len = file
+        let mut len = file
             .metadata()
             .map_err(|e| Error::Io(map_io(&e)))?
             .len();
+        if len == 0 {
+            // Volumes report a size of zero through the file APIs; ask the storage stack instead.
+            len = f2fs_winvol::volume_length(&file).unwrap_or(0);
+        }
         if len < BLK_SIZE as u64 {
             return Err(Error::unsupported("device is smaller than one block"));
         }
@@ -212,3 +220,4 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 }
+

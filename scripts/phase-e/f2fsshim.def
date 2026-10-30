@@ -1,0 +1,9 @@
+LIBRARY f2fsshim.dll
+EXPORTS
+    WaitOnAddress@16
+    WakeByAddressSingle@4
+    WakeByAddressAll@4
+    WaitOnAddress = WaitOnAddress@16
+    WakeByAddressSingle = WakeByAddressSingle@4
+    WakeByAddressAll = WakeByAddressAll@4
+    ProcessPrng

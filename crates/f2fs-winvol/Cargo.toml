@@ -1,0 +1,16 @@
+[package]
+name = "f2fs-winvol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Windows volume plumbing for f2fs-host: device paths and volume sizes"
+
+[lints.rust]
+# This crate exists precisely to hold the two Win32 calls the host layer needs, so that `f2fs-host` itself
+# stays free of `unsafe` (the workspace forbids it there).  Scoped to this crate and to two small functions.
+unsafe_code = "allow"
+
+[dependencies]

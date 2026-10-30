@@ -21,6 +21,7 @@ version = "0.1.0"
 dependencies = [
  "f2fs-core",
  "f2fs-nt",
+ "f2fs-winvol",
 ]
 
 [[package]]
@@ -36,3 +37,7 @@ version = "0.1.0"
 dependencies = [
  "f2fs-core",
 ]
+
+[[package]]
+name = "f2fs-winvol"
+version = "0.1.0"

@@ -5,6 +5,7 @@ members = [
     "crates/f2fs-host",
     "crates/f2fs-cli",
     "crates/f2fs-install",
+    "crates/f2fs-winvol",
     "crates/f2fs-nt",
 ]
 default-members = ["crates/f2fs-core", "crates/f2fs-host", "crates/f2fs-cli", "crates/f2fs-install"]

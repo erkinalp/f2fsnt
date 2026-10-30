@@ -6861,3 +6861,50 @@ so the link has to pass `-Wl,--allow-multiple-definition` for the crate's (first
 table no longer lists the apiset DLL, plus a boot test of the provider -- the last attempt could not force a
 relink in this tree (cargo reported a cached artefact), so neither check is claimed.  The medium is unchanged by
 this work: `ros-f2fs-medium.iso` still carries the earlier `uf2fs.dll`.
+
+### Phase E: the provider now LOADS and RUNS on the image -- three import shims and a volume-path fix
+
+The `WaitOnAddress` story is closed, and the provider is no longer a black box: it loads, it is called, and it
+reports its own transcript.
+
+**Loading it.** `uf2fs.dll` imports four things the image cannot satisfy, and the fix is one shim per group plus
+a name rewrite in the provider's import table (`scripts/phase-e/pe-import-name.py`):
+
+| import | what the image lacks | shim |
+|---|---|---|
+| `api-ms-win-core-synch-l1-2-0.dll` | `WaitOnAddress`, `WakeByAddressSingle/All` | `f2fsshim.dll` (address-keyed event table; `scripts/phase-e/f2fsshim.c`) |
+| `bcryptprimitives.dll` | `ProcessPrng` | `f2fsshim.dll` (forwards to advapi32 `SystemFunction036`) |
+| `KERNEL32.dll` | 13 NT 6 entry points (measured by diffing the import table against the image's export tables) | `k32f2fs.dll`: 109 forwarders to KERNEL32 + implementations of the 13 |
+| `WS2_32.dll` | `GetHostNameW` | `ws2f2fs.dll`: 25 forwarders + the one implementation |
+
+A DLL named like the apiset does **not** work (ReactOS resolves apiset names through its schema, measured
+earlier), but renaming the *import* to a DLL the medium carries does.  The 13 kernel32 names are
+`CompareStringOrdinal`, `CreateSymbolicLinkW`, `CreateWaitableTimerExW`, `DeleteProcThreadAttributeList`,
+`GetFileInformationByHandleEx`, `GetFinalPathNameByHandleW`, `GetSystemTimePreciseAsFileTime`,
+`InitOnceBeginInitialize`, `InitOnceComplete`, `InitializeProcThreadAttributeList`, `IsThreadAFiber`,
+`SetFileInformationByHandle`, `UpdateProcThreadAttribute` -- a complete list, so this class of failure is now
+bounded.
+
+**Running it.** With those in place the wizard's probe calls the provider and shows its transcript:
+
+```
+format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; ...)
+format: QuickFormat is set, but the F2FS formatter has one behaviour: ...
+format: NT MEDIA_TYPE 12 ...; this provider does not act on it ...
+format: volume label "F2FSTEST"
+progress 0%
+format: cannot open \??\D:: block device I/O failed (OutOfRange, code 2). Nothing written
+```
+
+**The volume-path finding.** `FileDevice::open` sized its work from `File::metadata().len()`, which is **zero for
+a volume**, and it opened the caller's path as written (`\??\D:`), which `CreateFile` does not accept for a
+volume.  The new crate `crates/f2fs-winvol` fixes both and keeps `f2fs-host` free of `unsafe` (the workspace
+forbids it there): `volume_device_path` maps `D:`, `D:\` and `\??\D:` to `\\.\D:`, `effective_path` applies it,
+and `volume_length` asks `IOCTL_DISK_GET_LENGTH_INFO`.  Tests: the two path cases (drive letters to device paths;
+images and `\\.\PhysicalDrive0` untouched).
+
+**What the sweep measured about volume names**: on the live image `\??\C:` exists but refuses a raw open
+(`code 1`, a mounted volume -- writing to it must go through its file system), while `\??\D:`, `\??\E:`,
+`\??\F:` do not exist (`code 2`): an unformatted partition has **no DOS name**.  The setup assigns the letter
+itself when it creates the partition (its list shows `Partition (C:)`), so the integration point is the setup's
+own format step, passing the drive root it planned -- not a probe guessing names.
