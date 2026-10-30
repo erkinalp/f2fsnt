@@ -42,6 +42,12 @@ pub struct FormatRequest {
     pub reserved_segments: Option<u32>,
     /// Segments per section (`mkfs.f2fs -s N`), the superblock's `segs_per_sec`.
     pub segs_per_sec: u32,
+    /// Write the metadata only, leaving the rest of the device untouched (`mkfs.f2fs`'s default behaviour).
+    ///
+    /// Without this the whole device is zeroed first, which makes an image reproducible but costs one write per
+    /// block: on a 1.5 GiB volume through ReactOS under TCG that is hours, so the installer's format asks for the
+    /// quick form.  The metadata written is identical either way.
+    pub quick: bool,
 }
 
 impl Default for FormatRequest {
@@ -55,6 +61,7 @@ impl Default for FormatRequest {
             overprovision_segments: None,
             reserved_segments: None,
             segs_per_sec: 1,
+            quick: false,
         }
     }
 }
@@ -232,6 +239,7 @@ impl FormatRequest {
             overprovision_segments: self.overprovision_segments,
             segs_per_sec: self.segs_per_sec,
             features,
+            zero_whole_device: !self.quick,
         })
     }
 }

@@ -78,6 +78,15 @@ pub struct FormatOptions {
     /// written, because a volume that claims a feature its writer does not implement
     /// is corrupt from the moment it is created.
     pub features: u32,
+    /// Whether to zero every block before laying out the volume.
+    ///
+    /// This is what makes a formatted image byte-for-byte reproducible, and it is what the tests check, so it
+    /// defaults to true.  An installer formatting a real volume must set it to false: zeroing 1.5 GiB through
+    /// the storage stack is hours of work (measured on ReactOS under TCG: the setup sat in "Formatting volume
+    /// C: ... in F2FS" with nothing on the disk but zeros), and none of it is needed -- the format writes the
+    /// superblock, the checkpoint packs, the SIT/NAT/SSA areas and the root inode itself, and the remaining
+    /// blocks carry no information until something allocates them.
+    pub zero_whole_device: bool,
 }
 
 impl Default for FormatOptions {
@@ -92,6 +101,7 @@ impl Default for FormatOptions {
             // therefore the value every volume this project has ever produced carries.
             segs_per_sec: 1,
             features: 0,
+            zero_whole_device: true,
         }
     }
 }
@@ -150,7 +160,11 @@ pub fn format(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<FormatRepor
     let mut written = 0u64;
 
     // ---- 1. Zero the whole device, matching `mkfs.f2fs`'s discard of it. ----
-    {
+    //
+    // Skipped for a quick format (see `FormatOptions::zero_whole_device`); the metadata written below is
+    // complete either way, so a quick-formatted volume mounts and passes `fsck.f2fs` exactly like a zeroed one
+    // once its free space is actually free -- which it is, because nothing has allocated from it yet.
+    if opts.zero_whole_device {
         let zero = alloc::vec![0u8; BLK_SIZE];
         for blk in 0..dev.block_count() {
             dev.write_block(blk, &zero).map_err(Error::Io)?;

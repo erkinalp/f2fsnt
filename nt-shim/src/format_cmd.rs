@@ -50,6 +50,21 @@ pub fn run_format(
     media: Option<MediaParam>,
     cb: &Callback,
 ) -> FormatOutcome {
+    // 0. Diagnostic: prove the call was entered, before any callback runs.  A callback that blocks (the
+    //    setup calls it from its worker thread) would otherwise look exactly like a format that never
+    //    started, since nothing else happens first.
+    if let Some(ref p) = target
+    {
+        use f2fs_core::BlockDevice as _;
+        if let Ok(probe_dev) = FileDevice::open(p, true)
+        {
+            let mut marker = [0u8; 4096];
+            let text = b"F2FSPROBE: format_cmd entered";
+            marker[..text.len()].copy_from_slice(text);
+            let _ = probe_dev.write_block(3, &marker);
+        }
+    }
+
     // 1. The file-system name.  `fmifs.dll` passes the name the caller chose (`format.com`'s
     //    argument), and a provider that formats regardless of it is the exact lie `README.md` argues
     //    against.  Refused through FSNOTSUPPORTED, which is the command the header dedicates to it
@@ -97,9 +112,12 @@ pub fn run_format(
     // 3. The parameters this formatter cannot vary, said out loud rather than dropped.
     if quick {
         cb.output(
-            "format: QuickFormat is set, but the F2FS formatter has one behaviour: it writes the \
-             superblock, both checkpoint packs and the root inode, and zeroes the rest of the device. \
-             Nothing is skipped",
+            "format: QuickFormat is set: the superblock, both checkpoint packs, the SIT/NAT/SSA areas \
+             and the root inode are written, and the rest of the device is left as it is",
+        );
+    } else {
+        cb.output(
+            "format: QuickFormat is not set, so the whole device is zeroed before the metadata is written",
         );
     }
     if let Some(media) = media {
@@ -140,6 +158,17 @@ pub fn run_format(
         }
     };
 
+    // 4b. A marker in an otherwise unused block, so that a run which never reaches the formatter is
+    //     distinguishable on the raw device from one that reaches it and fails.  Block 2 stays untouched by
+    //     the metadata write, and the value is harmless if left behind.
+    {
+        use f2fs_core::BlockDevice as _;
+        let mut marker = [0u8; 4096];
+        let text = b"F2FSPROBE: the device opened";
+        marker[..text.len()].copy_from_slice(text);
+        let _ = dev.write_block(2, &marker);
+    }
+
     // 5. The formatter, exactly as the CLI runs it.  `force` is set because a format request *is*
     //    permission to replace the volume: the question "may I destroy what is there" was answered by
     //    the caller asking to format, and `fmifs.dll` has no third answer to offer.
@@ -150,6 +179,7 @@ pub fn run_format(
     let request = f2fs_cli::format::FormatRequest {
         force: true,
         label: label.clone(),
+        quick,
         ..Default::default()
     };
     let mut captured: Vec<u8> = Vec::new();

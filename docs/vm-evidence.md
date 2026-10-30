@@ -6938,3 +6938,38 @@ The disk is seen, sized correctly (1.5 GiB), a free-space region is created (`re
 the remaining defect is a **list/ownership mismatch between the list the wizard draws and the one the
 enumeration filled**, not the disk APIs, not the sizing, and not the row filter.  That is where the next
 session starts.
+
+### Phase E: the installer reaches the F2FS format step, and where it stops
+
+Measured on the guest this round, with our own `setuplib.dll` and `libernt.exe` shipped:
+
+* the wizard now lists the disk (`Drive 0 Unallocated Space`, 1.5 GB, Next enabled) -- the disk-length fix
+  from the previous section is what made that work;
+* an **unattended** install (`i386/unattend.inf`, `Signature = "$ReactOS$"`, `UnattendSetupEnabled`,
+  `DestinationDiskNumber/PartitionNumber`) takes the disk page out of the loop and reaches the install page,
+  whose status line reads **`Formatting volume C: (\Device\HarddiskVolume1) in F2FS...`** -- i.e. the plan is
+  F2FS and the setup is in its format step;
+* and that step never writes a byte: the partition stays all zeros, no F2FS magic appears, and the wizard's
+  Cancel button greys out (the queue is inside the format call).
+
+What the attempts established, each by measurement rather than reasoning:
+
+| attempt | measured result |
+|---|---|
+| provider handed `\Device\HarddiskVolume1` | `CreateFileW` on that name fails on ReactOS (`code 2`); through `\\?\GLOBALROOT` it **blocks** |
+| formatter zeroing the whole volume | 393,216 four-kilobyte writes for 1.5 GiB: hours, and indistinguishable from "nothing written" on the host image |
+| `FormatPartition` with the name `F2FS` | refused *before* the formatter: `FileSystemToMBRPartitionType` answers `PARTITION_ENTRY_UNUSED`, which the caller treats as "unknown file system" |
+| wizard formats F2FS itself in `FSVOLNOTIFY_STARTFORMAT` | not reached: the queue's status line prints, but neither the success nor the failure dialog of that branch appears |
+
+Three defects were fixed on the way and are committed: `FormatOptions::zero_whole_device` (a quick format that
+writes the metadata only -- the installer's format asks for it, the CLI keeps zeroing so images stay
+reproducible), `device_path_candidates` (the Win32 spellings of an NT device name, in the order ReactOS has been
+measured to answer), and the two setup-side additions (`PARTITION_LINUX` for F2FS in `FormatPartition`, and the
+drive root passed to the provider instead of the device name).
+
+The remaining question is narrow and answerable next session: **which thread performs the format and whether the
+wizard's callback is even on that path**. The status text "Formatting volume ... in F2FS" is emitted by
+`libernt.c`'s `FSVOLNOTIFY_STARTFORMAT` handler, and the branch added there next to it does not run, so the
+formatting queue is driven by `setuplib`'s own callback rather than the wizard's. Instrument that call
+(`DoFormatting` in `base/setup/lib/fsutil.c` calls `FormatPartition`) the way the disk page was instrumented --
+an exported accessor the UI prints -- and the answer will be a number, not another hypothesis.

@@ -59,13 +59,34 @@ impl FileDevice {
     /// determined.
     pub fn open(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
         // A volume target is opened through the Win32 device namespace; an image file is opened as it is.
+        //
+        // An NT device name (`\Device\HarddiskVolume1`) has several Win32 spellings and ReactOS accepts
+        // different ones than Windows does -- and one of them (`\\?\GLOBALROOT\...`) does not fail there, it
+        // blocks the caller forever -- so the candidates are tried in the order the platform has been measured
+        // to answer, and the first that opens wins.
         let requested = path.as_ref();
-        let effective = f2fs_winvol::effective_path(requested);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .open(&effective)
-            .map_err(|e| Error::Io(map_io(&e)))?;
+        let candidates = requested.to_str().map(f2fs_winvol::device_path_candidates).unwrap_or_default();
+        let mut opened = None;
+        let mut last_error: Option<std::io::Error> = None;
+        for candidate in &candidates {
+            match OpenOptions::new().read(true).write(writable).open(candidate) {
+                Ok(file) => {
+                    opened = Some(file);
+                    break;
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        let file = match opened {
+            Some(file) => file,
+            None => {
+                let effective = f2fs_winvol::effective_path(requested);
+                match OpenOptions::new().read(true).write(writable).open(&effective) {
+                    Ok(file) => file,
+                    Err(e) => return Err(Error::Io(map_io(last_error.as_ref().unwrap_or(&e)))),
+                }
+            }
+        };
         let mut len = file
             .metadata()
             .map_err(|e| Error::Io(map_io(&e)))?
