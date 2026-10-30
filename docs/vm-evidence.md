@@ -7022,3 +7022,31 @@ needs the full `livecd_hives` target, which currently pulls a 7,000-target rebui
 `windows-link`/`windows-targets`) and `DeviceIoControl`, instead of hand-written `extern` blocks; `FormatOptions::
 zero_whole_device` gives the installer a quick format; and `scripts/phase-e/pe-rename-imports.py` rewrites the
 provider's import descriptors by reading the PE's descriptor table rather than by searching for strings.
+
+### Phase E: the driver loads in the live session -- the hive registration works
+
+The `0x00000061` from `NtLoadDriver` was **`STATUS_PRIVILEGE_NOT_HELD` with its severity bits dropped**:
+`NtLoadDriver` requires `SeLoadDriverPrivilege`, and the setup had never enabled it.  With
+`AdjustTokenPrivileges(SeLoadDriverPrivilege)` in place the answer becomes readable:
+
+```
+\SystemRoot\system32\drivers\f2fs.sys     -> 0xc000010e   STATUS_IMAGE_ALREADY_LOADED
+\??\C:\reactos\system32\drivers\f2fs.sys  -> 0xc000011f
+Device present: no
+```
+
+`STATUS_IMAGE_ALREADY_LOADED` is the measurement this round needed: **the kernel had already loaded
+`f2fs.sys` from the hive at boot**, which is exactly what the `Services\f2fs` entry in `hivesys.inf`
+(`Start=1`, `Type=2`, `Group="Boot File System"`) is for.  The driver loads in the live session.
+
+`Device present: no` is expected at that point and is not a failure: `\Device\F2fsVolume<N>` is created by
+`IRP_MN_MOUNT_VOLUME`, i.e. when some volume is actually claimed, and nothing has asked yet.  The driver does
+answer `IRP_MJ_FILE_SYSTEM_CONTROL`/`IRP_MN_MOUNT_VOLUME` (`dispatch.rs:2423-2494`) and registers itself with
+`IoRegisterFileSystem`, so the remaining question is which open makes the I/O manager ask -- and, before that,
+how a formatter writes the first superblock to a partition that no filesystem has claimed.  That ordering is the
+next thing to settle.
+
+Two traps worth keeping: a hand-declared `NtCreateKey`/`NtSetValueKey` pair produced the same nonsense `0x61`
+for every attempt (a status that is not a registry error at all), which is why the registry side now goes through
+the Win32 API the binary already uses for the fmifs key; and a status printed without its severity bits looks
+like a small Win32 error when it is a `0xC00000xx` NTSTATUS.
