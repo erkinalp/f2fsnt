@@ -7328,3 +7328,34 @@ create options=1   resolved '/ReactOS' disposition=3  ok=4     <- FILE_OPEN_IF|F
 `SetupCreateSingleDirectory`, exactly as it creates one on FAT.  The step then fails further on with
 `0xC0000001`, but the directory-creation question this round was chasing is answered: it works, and what was
 broken was the copy plan's target field.
+
+### Phase E: the copy completes -- 1,227 files written to F2FS -- and the rename defect that nearly hid it
+
+With the copy plan in canonical form (`[SystemTrees]` `reactos = "\"`, the live environment's own tree, which is
+the installed layout), the install now:
+
+* formats the volume (superblock + `fsck` clean);
+* mounts it (`f2fs.sys: root open: mounted`);
+* **creates the whole directory tree and copies 1,227 files into it** -- `create` completing with inodes 4 through
+  1,160 (`/ReactOS/system32/*.dll`, `*.nls`, `*.exe`, ...), each with its writes and `FileBasicInformation`
+  updates, and 200 block writes of the driver's own;
+* reaches the registry steps ("Creating ...", "Updating ...") and fails there with
+  `The step failed with status 0x00000018` (`ERROR_NO_MORE_FILES`).
+
+One **driver defect** was found and fixed on the way, because it stopped that copy at the first registry hive:
+the setup renames `SYSTEM` onto `SYSTEM.old` before writing a new hive, and the volume's entry was stored as
+`system` (the CD's tree is lower case).  `Writer::rename` searched the old name **exactly**, answered
+`STATUS_OBJECT_NAME_NOT_FOUND` for a file it had opened two requests earlier, and the install stopped.
+`f2fs-core`'s `Writer::rename` now searches the old name case-insensitively (`find_dentry_ci`), with a host test
+(`rename_matches_the_old_name_without_regard_to_case`) and the measured before/after in the kernel log:
+
+```
+before:  f2fs.sys: rename: old='SYSTEM' new='SYSTEM.old' replace=1
+         f2fs.sys: rename: returned_lo=52          (STATUS_OBJECT_NAME_NOT_FOUND)
+after:   f2fs.sys: rename: returned_lo=0
+```
+
+The remaining failure is in the registry phase and is not (yet) attributable to the file system: the driver sees
+no directory query, no write and no rename after the last hive create, so the step is failing on the setup's own
+inputs -- the live medium's `txtsetup.sif` has none of the `[AddReg]` material that phase processes (LiberNT's
+own generated `boot/bootdata/txtsetup.sif` does, and is the medium this flow was written for).

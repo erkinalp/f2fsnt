@@ -397,6 +397,24 @@ pub fn rename(
         Ok(fs.lookup_inode_ci(&parent, new_name).map_err(map_error)?.is_some())
     })?;
     trace_num("rename: target_exists", u32::from(target_exists));
+    // **The names themselves.**  A rename that answers `STATUS_OBJECT_NAME_NOT_FOUND` says nothing about
+    // *which* name was not found, and the setup's copy renames a staged file onto its final name in the same
+    // directory -- so the old name is the interesting one.
+    {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: rename: old='");
+        for byte in old_name {
+            let _ = write!(line, "{}", *byte as char);
+        }
+        let _ = write!(line, "' new='");
+        for byte in new_name {
+            let _ = write!(line, "{}", *byte as char);
+        }
+        let _ = write!(line, "' replace={} \n", u32::from(replace_if_exists));
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
+    }
     if target_exists && !replace_if_exists {
         trace_num("rename: collision", old_parent);
         return Err(status::STATUS_OBJECT_NAME_COLLISION);

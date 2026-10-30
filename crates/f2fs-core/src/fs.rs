@@ -891,7 +891,7 @@ fn find_ci(view: &DentryView<'_>, name: &[u8]) -> Result<Option<usize>> {
 /// the `casefold` feature.  A volume that needs it is caught at mount time by the
 /// feature mask.
 #[must_use]
-pub fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)

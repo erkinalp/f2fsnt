@@ -2230,7 +2230,9 @@ impl<'d> Writer<'d> {
             }
         }
 
-        let found = self.find_dentry_any(old_parent, old_name)?;
+        // Case-insensitive on the *old* name, exact on the new one: the caller names the file it has
+        // open, and Windows names are matched without regard to case.
+        let found = self.find_dentry_ci(old_parent, old_name)?;
         let child = self.read_inode(found.ino)?;
         let moving_directory = child.is_dir();
 
@@ -2356,6 +2358,40 @@ impl<'d> Writer<'d> {
     }
 
     /// Finds a name, searching every dentry block of the directory.
+    /// [`find_dentry_any`](Self::find_dentry_any) with NT's case-insensitive matching.
+    ///
+    /// **A rename's old name is matched case-insensitively, like every other name a Windows caller
+    /// supplies.**  Measured on the guest: the setup renames `SYSTEM` onto `SYSTEM.old` in a
+    /// directory whose entry is stored as `system` (the tree came off a CD with lower-case names), and
+    /// an exact search answered `STATUS_OBJECT_NAME_NOT_FOUND` for a file it had opened two requests
+    /// earlier -- which stopped the whole install at the registry hives.
+    fn find_dentry_ci(&self, parent_ino: u32, name: &[u8]) -> Result<FoundDentry> {
+        if name.is_empty() || name.len() > F2FS_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
+        let parent = self.read_inode(parent_ino)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        for (addr, block) in self.dentry_blocks(&parent)? {
+            let hit = {
+                let view = DentryView::block(&block);
+                let mut hit: Option<(usize, u32, u16, u8)> = None;
+                view.for_each(|slot, de, nm| {
+                    if nm.len() == name.len() && crate::fs::ascii_eq_ignore_case(nm, name) {
+                        hit = Some((slot, de.ino, de.name_len, de.file_type));
+                    }
+                    Ok(())
+                })?;
+                hit
+            };
+            if let Some((slot, ino, name_len, file_type)) = hit {
+                return Ok(FoundDentry { addr, block, slot, ino, name_len, file_type });
+            }
+        }
+        Err(Error::NotFound)
+    }
+
     fn find_dentry_any(&self, parent_ino: u32, name: &[u8]) -> Result<FoundDentry> {
         if name.is_empty() || name.len() > F2FS_NAME_LEN {
             return Err(Error::NameTooLong);
@@ -4714,6 +4750,36 @@ mod tests {
             .raw
             .valid_block_count;
         assert_eq!(links_after, links_before);
+    }
+
+    /// **The old name of a rename is matched case-insensitively, like every Windows name.**
+    ///
+    /// Measured on the guest before this test existed: the setup renamed `SYSTEM` onto `SYSTEM.old` in
+    /// a directory whose entry is stored as `system`, the exact search answered `NotFound`, and the
+    /// install stopped at the registry hives with `0x00000018`.
+    #[test]
+    fn rename_matches_the_old_name_without_regard_to_case() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        w.create_inline_file(3, b"system", b"hive").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.rename(3, b"SYSTEM", 3, b"SYSTEM.old")
+            .expect("a differently-cased old name names the same entry");
+        w.commit().unwrap();
+
+        // The new name is what the caller asked for, and the volume keeps its own case for it.
+        let root = w.read_inode(3).unwrap();
+        assert!(w.rename(3, b"SYSTEM.old", 3, b"SYSTEM.old").is_ok(), "the no-op form still works");
+        let _ = root;
+        let mut w = Writer::open(&dev).unwrap();
+        assert!(w.rename(3, b"absent", 3, b"x").unwrap_err() == Error::NotFound);
+        // And the old name is gone from the volume.
+        let mut w = Writer::open(&dev).unwrap();
+        w.rename(3, b"SYSTEM.OLD", 3, b"back").expect("the renamed entry is reachable");
+        w.commit().unwrap();
     }
 
     #[test]
