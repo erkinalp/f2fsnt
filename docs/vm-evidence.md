@@ -7254,3 +7254,29 @@ copy's own bookkeeping gives up with 0x18 afterwards.
 The files created this way are not on the disk image afterwards (an empty root, `fsck` clean): the driver is in
 write-back mode and nothing flushed before the abort.  That is expected, and it means the next measurement is the
 copy's own failure, with the volume's mount working underneath it.
+
+### Phase E: why the copy stops at `config\SYSTEM` -- the directories were never created
+
+Adding `[SystemTrees]` moved the install into the copy, and the copy then failed on its first nested file.  The
+driver trace names the shape of the failure:
+
+```
+create disposition=1 options=16  -> create resolved text='/'                              -> ok=3 (root)
+create disposition=1 options=16  -> create resolved text='/'                              -> ok=3 (root)
+create disposition=1 options=32  -> create resolved text='/'                              -> ok=3 (root)
+create disposition=1 options=96  -> create resolved text='/ReactOS/System32/config/SYSTEM'  (no 'ok=', failed)
+create disposition=5 options=96  -> create resolved text='/ReactOS/System32/config/SYSTEM'  -> failed_lo=58
+```
+
+Three opens of the **volume root** and then a file three levels down: no `IRP_MJ_CREATE` for `/ReactOS`,
+`/ReactOS/System32` or `/ReactOS/System32/config` ever reaches the driver.  So the copy's directory creation
+(`SetupCreateDirectory(TargetDirectory)` at the top of `AddTreeToCopyQueue`, `install.c:94`) is either not called
+for the recursion or fails before any I/O -- and the file copy that follows then gets
+`STATUS_OBJECT_PATH_NOT_FOUND` (`failed_lo=58`, 0x3A) from the driver, which is the **correct** answer for a file
+in a directory that does not exist.
+
+That is the finding to carry into the next round: the F2FS side answers correctly (a missing parent is
+`PATH_NOT_FOUND`, as NT requires) and the setup's own directory creation is what never happens.  The canonical
+shape of the copy plan is in the LiberNT tree's own `boot/bootdata/txtsetup.sif`
+(`[SystemTrees]` `Windows = "\"` plus `[SystemTrees.Exclude]` for the config hives and temp directories), which
+is the medium this feature was designed for; our live 0.4.16 medium predates it.
