@@ -7204,3 +7204,23 @@ interesting part: the copy step never asks the volume anything, so it is failing
 -- the fields the setup keeps for the volume it is installing to.  Our F2FS branch sets `FormatState` and `New`
 after the format but **not** the volume's size/free-space fields, which is the first thing to check, followed by
 whether `InitDestinationPaths`/the copy's first call reads them.
+
+### Phase E: the failing step is `PrepareFileCopy`, which is upstream of the volume
+
+`0xC0000001` is reported by the wizard's `IDS_PREPARE_FILES` branch (`base/setup/libernt/libernt.c:602-609`),
+i.e. by
+
+```c
+Success = PrepareFileCopy(&pSetupData->USetupData, NULL);
+if (!Success) { ReportStepFailure(IDS_PREPARE_FILES, STATUS_UNSUCCESSFUL); }
+```
+
+`PrepareFileCopy` prepares the copy **from the installation source**; `DoFileCopy` is what would write to the new
+volume, and it is never reached.  That matches the driver trace exactly: after mounting, the only operations the
+driver sees are three open/cleanup/close cycles on the root -- no reads, no directory query, no write -- and then
+the step fails.  So the copy failure is **not** in the F2FS path at all; the F2FS side (format, mount, root
+create) works, and the next thing to investigate is the setup's file-copy preparation on this medium (its source
+files, its `.inf`/`.nls` list, and what it does with `DestinationRootPath`).
+
+This is worth stating plainly because the previous rounds' failures all *were* in the F2FS path: this one is the
+first that is not, and the evidence is the absence of file operations on the volume plus the step name.
