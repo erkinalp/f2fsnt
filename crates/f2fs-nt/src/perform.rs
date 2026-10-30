@@ -399,21 +399,27 @@ pub fn rename(
     trace_num("rename: target_exists", u32::from(target_exists));
     // **The names themselves.**  A rename that answers `STATUS_OBJECT_NAME_NOT_FOUND` says nothing about
     // *which* name was not found, and the setup's copy renames a staged file onto its final name in the same
-    // directory -- so the old name is the interesting one.
+    // directory -- so the old name is the interesting one.  Built in a fixed buffer because there is no
+    // allocator here.
     {
-        use core::fmt::Write;
-        let mut line = crate::allocator::PanicBuffer::new();
-        let _ = write!(line, "f2fs.sys: rename: old='");
-        for byte in old_name {
-            let _ = write!(line, "{}", *byte as char);
+        let mut buffer = [0u8; 512];
+        let mut len = 0usize;
+        let parts: [&[u8]; 5] =
+            [b"f2fs.sys: rename: old='", old_name, b"' new='", new_name, b"'\n"];
+        for part in parts {
+            for byte in part {
+                if len + 1 < buffer.len() {
+                    buffer[len] = *byte;
+                    len += 1;
+                }
+            }
         }
-        let _ = write!(line, "' new='");
-        for byte in new_name {
-            let _ = write!(line, "{}", *byte as char);
+        buffer[len] = 0;
+        // The bytes are ASCII by construction (names are byte strings, and the literal parts are
+        // ASCII), so the NUL at `len` is the only terminator that matters.
+        if let Ok(text) = core::ffi::CStr::from_bytes_until_nul(&buffer[..=len]) {
+            trace_text(text);
         }
-        let _ = write!(line, "' replace={} \n", u32::from(replace_if_exists));
-        // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
     }
     if target_exists && !replace_if_exists {
         trace_num("rename: collision", old_parent);
@@ -1191,6 +1197,19 @@ pub(crate) fn trace_num(label: &str, value: u32) {
     // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
     unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
 }
+
+/// Prints one already-formatted line, for a trace that is not a single number.
+///
+/// Same guarded pair as [`trace_num`]: the host build has no kernel to print to.
+#[cfg(windows)]
+fn trace_text(line: &core::ffi::CStr) {
+    // SAFETY: a `CStr` is NUL-terminated by construction, which is what `DbgPrint` reads.
+    unsafe { crate::ffi::DbgPrint(line.as_ptr().cast()) };
+}
+
+/// The host build has no kernel to print to.
+#[cfg(not(windows))]
+fn trace_text(_line: &core::ffi::CStr) {}
 
 /// The host build has no kernel to print to.
 #[cfg(not(windows))]
