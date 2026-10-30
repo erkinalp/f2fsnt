@@ -7390,3 +7390,31 @@ and both are worth checking before the file system is suspected again:
 
 Neither is the file system, and both are measurable with the same marker technique this round used: a marker
 written into the target volume between the two calls says which one returned.
+
+### Phase E: the registry phase fails at `NtSaveKeyEx`, on a hive file the driver created
+
+Three distinct probes (each returning its own `ERROR_NUMBER`, since `UpdateRegistry` collapses any failure into
+`ERROR_CREATE_HIVE`) located the step exactly:
+
+| probe | value reported | meaning |
+|---|---|---|
+| `RtlAdjustPrivilege(SE_RESTORE)` | (not reached) | the privileges are granted |
+| `RtlAdjustPrivilege(SE_BACKUP)` | (not reached) | |
+| `NtCreateKey(proto-hive)` | (not reached) | the proto-hive key is created |
+| `CreateRegistryFile` | **`0x00000017`** = `ERROR_FIND_REGISTRY` | the hive file could not be produced |
+
+and the driver's own trace shows why it looked like a file-system problem and is not:
+
+```
+create disposition=5 options=96 '/ReactOS/System32/config/SYSTEM'  -> create: ok=1160 action=2  (CREATED)
+entry major=20 (query security)   entry major=18 (cleanup)   entry major=2 (close)
+```
+
+-- the **file is created successfully** (a fresh inode, `action=2`), the security query is the
+`FILE_OPEN_FOR_BACKUP_INTENT` part of the open, the handle is closed, and **no write ever arrives**.  So
+`CreateRegistryFile` (`base/setup/lib/utils/regutil.c:140`) fails in its last act,
+`NtSaveKeyEx(ProtoKeyHandle, FileHandle, REG_LATEST_FORMAT)`, **before** the configuration manager writes a
+single byte through the handle our driver just gave it.  The next question is therefore on the config-manager
+side (whether the proto-hive created under `\Registry\Machine\SYSTEM` on the live medium can be saved at all),
+not on the F2FS side -- and the check is cheap: the same `NtSaveKeyEx` against a file on the live medium's own
+volume says whether the operation works there.
