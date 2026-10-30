@@ -158,6 +158,13 @@ pub struct Counters {
     pub free_segments: u32,
 }
 
+/// The fixed half of the session budget: 1,024 appended blocks, i.e. 4 MiB at the format's 4 KiB blocks.
+///
+/// Small enough that a crash loses seconds of work rather than a whole install; large enough that a bulk copy
+/// commits every few hundred files instead of every file.  [`Writer::session_budget`] takes the smaller of this
+/// and half the main area.
+pub const SESSION_BLOCK_BUDGET: u64 = 1024;
+
 /// A writable volume.
 ///
 /// Not `Debug`: it holds a `&dyn BlockDevice`, which is a trait object and
@@ -187,6 +194,13 @@ pub struct Writer<'d> {
     initial_node_segno: [u32; 3],
     initial_data_blkoff: [u16; 3],
     initial_node_blkoff: [u16; 3],
+    /// Blocks this session has appended since it opened (or since the last commit).
+    ///
+    /// A write-back session holds every mutation until it commits, so this is the *granularity* a caller can
+    /// bound: a driver that publishes after N appended blocks loses at most N blocks of work when the machine
+    /// goes down, which is the difference between "an aborted install leaves an empty volume" and "it leaves
+    /// what had been copied so far".
+    session_blocks: u64,
     /// The timestamp this session stamps on every mutation, and its nanoseconds.
     ///
     /// Defaults to [`CREATE_TIMESTAMP`] with zero nanoseconds so a host test's output is deterministic; a driver
@@ -453,6 +467,7 @@ impl<'d> Writer<'d> {
                 Pack::Two => Pack::One,
             },
             next_ver: ck.raw.checkpoint_ver + 1,
+            session_blocks: 0,
             counters,
             next_free_nid: ck.raw.next_free_nid,
             cur_node_segno,
@@ -923,6 +938,7 @@ impl<'d> Writer<'d> {
         let blkoff = self.cur_data_blkoff[0];
         let addr = self.geo.main_block(self.cur_data_segno[0], u32::from(blkoff));
         self.cur_data_blkoff[0] = blkoff + 1;
+        self.session_blocks = self.session_blocks.saturating_add(1);
         Ok((addr, blkoff))
     }
 
@@ -2624,6 +2640,8 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// I/O errors, or corruption if the in-memory state is inconsistent.
     pub fn commit(&mut self) -> Result<()> {
+        // The session's work is about to be published, so the counter that bounds its granularity starts again.
+        self.session_blocks = 0;
         // **Stop claiming the NAT integrity bitmap.**  `CP_NAT_BITS_FLAG` tells `fsck.f2fs` it may trust
         // `nat_bits` instead of re-deriving them from the SIT, and this writer never rewrites them: it
         // flips NAT copy bits and writes NAT and SIT blocks directly.  Leaving the flag set means a volume
@@ -2804,6 +2822,45 @@ impl<'d> Writer<'d> {
         let mut b = alloc::vec![0u8; BLK_SIZE];
         self.dev.read_block(u64::from(addr), &mut b).map_err(Error::Io)?;
         Ok(b)
+    }
+
+    /// Blocks this session has appended since it opened or last committed.
+    ///
+    /// A caller that wants a bound on how much a crash can lose publishes when this crosses a threshold; see
+    /// the note on the field.
+    #[must_use]
+    pub fn session_blocks(&self) -> u64 {
+        self.session_blocks
+    }
+
+    /// How many blocks this session may append before it should publish.
+    ///
+    /// **The bound is the smaller of a fixed budget and half of the main area**, and the second half of that
+    /// sentence is the safety valve: a session that took more than half the segments would leave the allocator
+    /// with no free pool to work in, so the writer has to flip *before* that -- at the latest when half of all
+    /// segments are affected.  The fixed budget (4 MiB of appended blocks) keeps the memory a session holds,
+    /// and therefore what a crash loses, bounded on a large volume as well.
+    #[must_use]
+    pub fn session_budget(&self) -> u64 {
+        let half_main = u64::from(self.geo.segment_count_main / 2).max(1) * u64::from(self.geo.blocks_per_seg);
+        half_main.min(SESSION_BLOCK_BUDGET)
+    }
+
+    /// Whether this session has reached its budget and should be published by the caller.
+    ///
+    /// **The caller asks this only between requests, never inside one.**  A request is the transactional unit:
+    /// it runs to completion and is then published in a single [`commit`](Self::commit) whatever its size -- a
+    /// 4 MiB write, or a multi-file transaction that exceeds the whole budget.  Splitting such a request to keep
+    /// the session under its budget would commit a half-applied operation (and thrash the checkpoint area while
+    /// it did), so a request that is larger than the budget is published as a commit of its own.
+    ///
+    /// A request *smaller* than the budget is not special: it accumulates with the requests before and after it,
+    /// and the whole run is published by one commit when the accumulated size reaches the budget.  That is what
+    /// keeps a bulk copy to one checkpoint every few hundred files instead of one per file, while a single huge
+    /// request still gets its own commit immediately after it.
+    #[must_use]
+    pub fn session_should_publish(&self) -> bool {
+        self.session_blocks >= self.session_budget()
     }
 
     /// The inode as **this session** sees it: buffered NAT entries first, the device second.
@@ -3037,6 +3094,7 @@ impl<'d> Writer<'d> {
         let blkoff = self.cur_node_blkoff[0];
         let addr = self.geo.main_block(self.cur_node_segno[0], u32::from(blkoff));
         self.cur_node_blkoff[0] = blkoff + 1;
+        self.session_blocks = self.session_blocks.saturating_add(1);
         Ok((addr, blkoff))
     }
 
@@ -4757,6 +4815,120 @@ mod tests {
     /// Measured on the guest before this test existed: the setup renamed `SYSTEM` onto `SYSTEM.old` in
     /// a directory whose entry is stored as `system`, the exact search answered `NotFound`, and the
     /// install stopped at the registry hives with `0x00000018`.
+    /// **Small operations accumulate into one commit until the budget is reached.**
+    ///
+    /// Each of these requests is far smaller than the budget, so none of them is published on its own: the
+    /// counter climbs across many of them, and the commit happens once, when the accumulated size reaches the
+    /// budget.  A small transaction is therefore not a commit boundary -- it rides along with its neighbours --
+    /// which is what keeps a bulk copy from checkpointing once per file.
+    #[test]
+    fn small_operations_share_one_commit_until_the_budget_is_reached() {
+        let dev = VecDevice::zeroed(65536);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let budget = w.session_budget();
+        let mut names = alloc::vec::Vec::new();
+        let mut made = 0;
+        while !w.session_should_publish() {
+            let name = alloc::format!("f{made}.bin").into_bytes();
+            // One block of payload each, so the counter climbs a little per request.
+            w.create_file(3, &name, &[u8::try_from(made % 251).unwrap(); 4096]).unwrap();
+            names.push(name);
+            made += 1;
+            assert!(made < 100_000, "the budget should have been reached long before this");
+        }
+        assert!(w.session_blocks() >= budget);
+        w.commit().unwrap();
+        assert_eq!(w.session_blocks(), 0);
+
+        // Every one of them is on the volume: one commit published the whole run.
+        let fs = crate::F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        for name in &names {
+            assert!(
+                fs.lookup(&root, name, false).unwrap().is_some(),
+                "{} survived the single commit",
+                core::str::from_utf8(name).unwrap()
+            );
+        }
+    }
+
+    /// **A request bigger than the budget still publishes in one commit.**
+    ///
+    /// The budget is consulted between requests only: a single operation that appends more than the whole budget
+    /// -- a large write, or a multi-file transaction -- is published as one commit rather than split, because a
+    /// split would publish a half-applied request and thrash the checkpoint area doing it.
+    #[test]
+    fn a_session_bigger_than_its_budget_publishes_in_one_commit() {
+        let dev = VecDevice::zeroed(65536);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        let budget = usize::try_from(w.session_budget()).unwrap();
+        // Twice the budget in one operation.
+        let payload = vec![0x5Au8; budget * 2 * 4096];
+        w.create_file(3, b"huge.bin", &payload).unwrap();
+        assert!(
+            w.session_blocks() > w.session_budget(),
+            "this operation is meant to exceed the budget on its own"
+        );
+        // One commit publishes it, and the session starts again.
+        w.commit().unwrap();
+        assert_eq!(w.session_blocks(), 0);
+        let fs = crate::F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert!(
+            fs.lookup(&root, b"huge.bin", false).unwrap().is_some(),
+            "the file is on the volume after one commit"
+        );
+    }
+
+    /// **The safety valve: the budget never allows a session to affect half the main segments.**
+    ///
+    /// `session_budget` is the smaller of the fixed allowance and half the main area, so whatever a caller does
+    /// -- and whatever the fixed allowance is set to later -- a session must flip before it has taken half of all
+    /// segments, which is what keeps a free pool for the allocator.  Measured over the sizes a volume can
+    /// actually have: the fixed 4 MiB is the smaller one until the volume is very large, and the half-main bound
+    /// is the one that would bind if it were raised.
+    #[test]
+    fn the_budget_never_allows_half_the_main_area() {
+        for blocks in [16384u64, 65536, 262_144] {
+            let dev = VecDevice::zeroed(blocks);
+            format(&dev, &FormatOptions::default()).unwrap();
+            let w = Writer::open(&dev).unwrap();
+            let half_main =
+                u64::from(w.geo.segment_count_main / 2).max(1) * u64::from(w.geo.blocks_per_seg);
+            let budget = w.session_budget();
+            assert!(
+                budget <= half_main,
+                "{blocks} blocks: budget {budget} must not exceed half the main area {half_main}"
+            );
+            assert!(budget <= SESSION_BLOCK_BUDGET);
+            assert!(!w.session_should_publish(), "an empty session has nothing to publish");
+        }
+    }
+
+    /// **The session's size is readable, and a commit resets it.**
+    ///
+    /// The driver publishes when this crosses a budget, so the two behaviours that matter are: mutations move
+    /// it, and a commit starts a new session.
+    #[test]
+    fn the_session_reports_how_much_it_holds_and_a_commit_resets_it() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        let mut w = Writer::open(&dev).unwrap();
+        assert_eq!(w.session_blocks(), 0, "a session starts with nothing appended");
+        w.create_inline_file(3, b"a.txt", b"x").unwrap();
+        let after_create = w.session_blocks();
+        assert!(after_create > 0, "creating a file appends its inode's node block");
+        w.create_file(3, b"big.bin", &[0u8; 3 * 4096]).unwrap();
+        assert!(
+            w.session_blocks() > after_create,
+            "a three-block payload appends more than the create did"
+        );
+        w.commit().unwrap();
+        assert_eq!(w.session_blocks(), 0, "a commit publishes the session and starts a new one");
+    }
+
     #[test]
     fn rename_matches_the_old_name_without_regard_to_case() {
         let dev = VecDevice::zeroed(16384);

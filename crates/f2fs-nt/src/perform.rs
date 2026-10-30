@@ -1653,7 +1653,19 @@ fn with_writer<T>(
     let (seconds, nanoseconds) = clock_now();
     writer.set_now(seconds, nanoseconds);
     let out = body(writer)?;
-    if durability == Durability::Now {
+    // **GRANULARITY: a write-back session must not hold the whole mount in memory.**
+    //
+    // NT file systems publish through the cache manager, whose lazy writer flushes dirty pages within a few
+    // seconds whatever the application does.  This driver's session is one commit wide instead, so a machine
+    // that goes down (or a setup that aborts) loses *everything since the last commit* -- measured: an
+    // aborted install left an empty root after 1,227 files had been created.  Publishing after a bounded
+    // number of appended blocks makes the window the size of that bound instead of the size of the mount.
+    // The budget itself lives on the writer, because it is the smaller of a fixed allowance and **half of the
+    // main area**: the session must flip before it has affected half of all segments, or the allocator is left
+    // without a free pool.  See `Writer::session_budget`.
+    let due = durability == Durability::Now
+        || state.writer.as_ref().is_some_and(f2fs_core::Writer::session_should_publish);
+    if due {
         // The same writer, published immediately: one writer at a time, which is the invariant.
         let writer = state.writer.as_mut().expect("installed above");
         writer.commit().map_err(map_error)?;

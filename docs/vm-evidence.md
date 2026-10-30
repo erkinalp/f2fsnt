@@ -7498,3 +7498,51 @@ whose state is neither `Create` nor `Repair`.  So the minimum change is:
 
 Both are setup/medium changes; neither touches the file system, which is measured working through 1,227 files,
 directories and renames.
+
+## Substage E2 (Transactions): durability granularity
+
+### Why it exists
+
+The driver's write-back session held **every mutation since the mount** and published only on `FLUSH_BUFFERS`,
+the last close or shutdown.  That is a coarser granularity than any NT file system offers: FAT and NTFS publish
+through the cache manager, whose lazy writer flushes dirty pages within seconds whatever the application does.
+The measured consequence was blunt -- an install that created **1,227 files and then aborted left an empty root**,
+because nothing had been committed yet.
+
+### The rules
+
+1. **The session publishes itself when it reaches its budget.**  `Writer::session_budget` is the smaller of a
+   fixed allowance (4 MiB of appended blocks) and **half of the main area**; the second is the safety valve --
+   a session must flip before it has affected half of all segments, or the allocator is left without a free pool.
+2. **The budget is consulted only between requests, never inside one.**  A request is the transactional unit:
+   it runs to completion and is then published by a single commit whatever its size.  Splitting it to stay under
+   the budget would publish a half-applied operation and thrash the checkpoint area, so a request larger than the
+   whole budget gets a commit of its own immediately after it.
+3. **A request smaller than the budget is not a boundary.**  It accumulates with its neighbours and the whole run
+   is published by one commit when the accumulated size reaches the budget -- which is what keeps a bulk copy to
+   one checkpoint every few hundred files instead of one per file.
+4. **Multi-file transactions** (NT's `TxF`-shaped units, which the setup does not use today but which the model
+   has to allow for) follow rule 2 as one unit: a transaction that fits rides along inside a commit with its
+   neighbours, and a transaction that exceeds the budget is published as a commit of its own -- never split.
+
+### Where it lives
+
+* `Writer::session_blocks` / `session_budget` / `session_should_publish` (`crates/f2fs-core/src/mutate.rs`);
+* the boundary check in `with_writer` (`crates/f2fs-nt/src/perform.rs`), which asks only after `body` ran;
+* four host tests: the counter moves and a commit resets it, the budget never exceeds half the main area, one
+  request larger than the budget publishes in one commit, and many small requests share one commit until the
+  budget is reached.
+
+### Measured
+
+Same medium, same wizard, same eight minutes of copying, then the VM is **killed without any flush or unmount**:
+
+```
+=== image root after an unflushed abort:
+drwxr-xr-x 4096 ino=4 links=14 /ReactOS
+=== /ReactOS/system32: 830 entries (3dtext.scr, ...)
+=== fsck.f2fs -f: all [Ok..]
+```
+
+Before this change the same abort left an empty root.  The abort at the registry phase still happens (`0x26`,
+`STATUS_INVALID_PARAMETER` from `NtSaveKeyEx`), but what had been copied is now on the volume and consistent.
