@@ -2063,30 +2063,50 @@ unsafe fn authorize_security(
         Err(status) => return Err(status),
     };
     let mode = unsafe { requestor_mode(irp_ptr) };
-    let mut subject = SubjectContext::zeroed();
-    let mut granted: ffi::ULONG = 0;
-    let mut status: NTSTATUS = ffi::STATUS_ACCESS_DENIED;
-    // SAFETY: the subject context is a live local the kernel initialises, the descriptor is a live
-    // local the kernel only reads, `SeAccessCheck` locks and unlocks an unlocked context itself
-    // (`if (!SubjectContextLocked) SeLockSubjectContext(...)`), and the out-parameters outlive the
-    // call.  `IoGetFileObjectGenericMapping` returns the kernel's own const mapping.
-    let allowed = unsafe {
-        ffi::SeCaptureSubjectContext(subject.as_mut_ptr());
-        let allowed = ffi::SeAccessCheck(
-            descriptor.as_mut_ptr().cast(),
-            subject.as_mut_ptr(),
-            0, // `SubjectContextLocked`: captured just now, never locked.
-            required,
-            0, // `PreviouslyGrantedAccess`: this is a check of the DACL itself.
-            core::ptr::null_mut(), // `Privileges`: optional, and null the way the reference FSDs pass it.
-            ffi::IoGetFileObjectGenericMapping(),
-            u32::from(mode),
-            &mut granted,
-            &mut status,
-        );
-        ffi::SeReleaseSubjectContext(subject.as_mut_ptr());
-        allowed != 0
+    // SAFETY: one `SeAccessCheck` against the descriptor above, with a captured subject context that
+    // is released before returning; the out-parameters are locals that outlive the call.
+    let mut check = |required: u32| -> (bool, NTSTATUS) {
+        let mut subject = SubjectContext::zeroed();
+        let mut granted: ffi::ULONG = 0;
+        let mut status: NTSTATUS = ffi::STATUS_ACCESS_DENIED;
+        let allowed = unsafe {
+            ffi::SeCaptureSubjectContext(subject.as_mut_ptr());
+            let allowed = ffi::SeAccessCheck(
+                descriptor.as_mut_ptr().cast(),
+                subject.as_mut_ptr(),
+                0, // `SubjectContextLocked`: captured just now, never locked.
+                required,
+                0, // `PreviouslyGrantedAccess`: this is a check of the DACL itself.
+                core::ptr::null_mut(), // `Privileges`: optional, and null the way the reference FSDs pass it.
+                ffi::IoGetFileObjectGenericMapping(),
+                u32::from(mode),
+                &mut granted,
+                &mut status,
+            );
+            ffi::SeReleaseSubjectContext(subject.as_mut_ptr());
+            allowed != 0
+        };
+        (allowed, status)
     };
+    let (mut allowed, mut status) = check(required);
+    // **SACL_STRIKE: a security *query* does not need `SeSecurityPrivilege` to succeed.**
+    //
+    // `NtCreateFile` with `FILE_OPEN_FOR_BACKUP_INTENT` asks for every part of the descriptor, and a
+    // mask that names the SACL maps to `ACCESS_SYSTEM_SECURITY`, which needs a privilege the
+    // installer's token does not hold.  Measured: the setup's `NtSaveKeyEx` answered
+    // `STATUS_PRIVILEGE_NOT_HELD` because this handler refused the query -- the hive file was created
+    // (ino 1160) and then the whole registry step failed.  FAT and NTFS answer such a query with the
+    // parts the caller may see (no SACL).  A *set* stays strict: only this query path strikes it.
+    let mut struck = false;
+    if !allowed && required & crate::majors::ACCESS_SYSTEM_SECURITY != 0 {
+        let (allowed_without_sacl, status_without_sacl) = check(required & !crate::majors::ACCESS_SYSTEM_SECURITY);
+        if allowed_without_sacl {
+            allowed = true;
+            status = status_without_sacl;
+            struck = true;
+        }
+    }
+    let _ = struck;
     majors::security_verdict(required, allowed, status).map(|()| length)
 }
 

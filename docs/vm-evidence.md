@@ -7438,3 +7438,21 @@ copy already put on the volume.
 
 Everything the F2FS side had to do is measured and working: format, mount, 1,227 files copied, directories
 created, renames applied.
+
+### Phase E: a security *query* must not need SeSecurityPrivilege -- and the next status after that
+
+The driver's `IRP_MJ_QUERY_SECURITY` gate mapped a mask naming the SACL to `ACCESS_SYSTEM_SECURITY`, which needs
+`SeSecurityPrivilege`; the installer's token does not hold it, so `SeAccessCheck` answered
+`STATUS_PRIVILEGE_NOT_HELD` and the whole `NtCreateFile(FILE_OPEN_FOR_BACKUP_INTENT)` -- which asks for every part
+of the descriptor -- failed.  **Measured**: the hive file was created (`ino 1160`) and the registry step reported
+`0x0000001b` (27, `ERROR_CABINET_MISSING`, the bucket for `STATUS_PRIVILEGE_NOT_HELD`).
+
+FAT and NTFS answer such a query with the parts the caller may see (no SACL) rather than failing, and now this
+driver does too: `authorize_security` retries the check with the SACL right struck when the first attempt fails
+and only the SACL was missing.  A **set** stays strict -- only the query path strikes it.
+
+With that fix the install moves one step further and the same probe now reports **`0x00000026` = 38 =
+`ERROR_UPDATE_GEOID`**, the bucket for `STATUS_INVALID_PARAMETER` -- i.e. the security query passes, the file
+opens, and `NtSaveKeyEx(ProtoKeyHandle, FileHandle, REG_LATEST_FORMAT)` itself rejects an argument.  The driver
+sees no read, no write and no query between the open and the close, so the refusal is inside the configuration
+manager before it touches the file.
