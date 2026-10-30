@@ -6908,3 +6908,33 @@ images and `\\.\PhysicalDrive0` untouched).
 `\??\F:` do not exist (`code 2`): an unformatted partition has **no DOS name**.  The setup assigns the letter
 itself when it creates the partition (its list shows `Partition (C:)`), so the integration point is the setup's
 own format step, passing the drive root it planned -- not a probe guessing names.
+
+### Phase E: the setup's own partition list, and the empty-disk-page bug narrowed to the row loop
+
+The wizard does not contain the partition code: `base/setup/lib` builds **`setuplib.dll`** (the wizard
+delay-imports it), and the image's copy is what has been running all along.  That is why the earlier edits to
+`base/setup/lib/utils/partlist.c` changed nothing.  This round built our own `setuplib.dll` and shipped it, and
+three build-level obstacles had to be cleared first, each a Vista-era API on an NT 5.2 target:
+
+* `SYSTEM_BOOT_ENVIRONMENT_INFORMATION` / `FirmwareType` (used by `IsUefiFirmware`) are declared only for NT 6;
+  the structure and enum are declared locally (`F2FS_BOOT_ENV_COMPAT`).
+* `sdk/lib/csprng` takes `RtlAcquireSRWLockExclusive` and friends, which NT 5.2's ntdll import library does not
+  export; `base/setup/lib/srwcompat.c` provides them over an interlocked word (the setup does its GUID work on
+  one thread).
+* the CHS geometry is not a size: a disk that addresses by LBA only (QEMU's IDE disk) reports zero cylinders, so
+  `DiskGeometry.Cylinders * TracksPerCylinder * SectorsPerTrack` is 0 and the free-space scan computes a negative
+  sector count.  `AddDiskToList` now asks `IOCTL_DISK_GET_LENGTH_INFO` and uses the larger value.
+
+With our DLL shipped, the disk enumeration finally reports the truth (measured on the guest, via an exported
+`GetDiskProbe` that the wizard prints):
+
+```
+disks 1; sectors 3145728 spt 63 start 2048 count 3143660 regions 1; rows tried 0, items 0
+```
+
+The disk is seen, sized correctly (1.5 GiB), a free-space region is created (`regions 1`) -- and the list gets
+**zero rows**, because `AddRegionRow` is never called (`rows tried 0`): the loop over
+`DiskEntry->PrimaryPartListHead` runs zero times even though the region exists in the list setuplib built.  So
+the remaining defect is a **list/ownership mismatch between the list the wizard draws and the one the
+enumeration filled**, not the disk APIs, not the sizing, and not the row filter.  That is where the next
+session starts.
