@@ -7180,3 +7180,27 @@ MessageBox: L"LiberNT could not be installed ... e copied, please wait...\nThe s
 `0xC0000001` is `STATUS_UNSUCCESSFUL` and it is raised **by the copy step**, not by the format -- the next thing
 to instrument is the driver's answer to the specific request that returns it (the create on `/` succeeded, so it
 is one of the operations that follow).
+
+### Phase E: the copy step -- what the driver log shows, and where to look next
+
+The driver's own trace, in order, for one install (`grep -v 'block read'`):
+
+```
+major=13  x15                       <- mount offers while the disk is still unformatted
+block write n=4611/4608/1024..1029  <- the formatter's writes, through the driver
+write mode=write-through
+major=0 (create, options=16)  -> create resolved text='/' -> root open: mounted -> ok=3
+major=18 (cleanup)  major=2 (close)
+major=0 (create, options=16)  ... same three times
+major=0 (create, options=32)
+```
+
+That is: the volume is formatted, the driver claims it, and the setup opens the root of the new volume three
+times in a row -- each open followed immediately by cleanup and close, with **no reads, no directory query, no
+write** in between.  The step then fails with `0xC0000001`.
+
+The absence of `major=10` (`IRP_MJ_QUERY_VOLUME_INFORMATION`) and `major=12` (`IRP_MJ_DIRECTORY_CONTROL`) is the
+interesting part: the copy step never asks the volume anything, so it is failing on information it already holds
+-- the fields the setup keeps for the volume it is installing to.  Our F2FS branch sets `FormatState` and `New`
+after the format but **not** the volume's size/free-space fields, which is the first thing to check, followed by
+whether `InitDestinationPaths`/the copy's first call reads them.
