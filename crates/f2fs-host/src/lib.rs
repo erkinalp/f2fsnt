@@ -45,10 +45,59 @@ pub fn map_io(e: &std::io::Error) -> IoError {
 
 /// A [`BlockDevice`] backed by a regular file.
 #[derive(Debug)]
+/// Where the bytes come from: an image file, or a volume/partition opened as an NT device.
+enum Backing {
+    /// An image file, read and written through the standard library.
+    File(std::fs::File),
+    /// A volume or partition, read and written with the NT calls at explicit offsets.
+    #[cfg(windows)]
+    Device(f2fs_winvol::NtDevice),
+}
+
+/// A block device backed by an image file or by a volume/partition.
 pub struct FileDevice {
-    file: File,
+    backing: Backing,
     blocks: u64,
     writable: bool,
+}
+
+/// Opens a `\\Device\\...` target as an NT device; `None` when the path is not one.
+#[cfg(windows)]
+fn open_nt_target(path: &Path, writable: bool) -> Option<Result<FileDevice>> {
+    let text = path.to_str()?;
+    if !text.starts_with(r"\Device\") {
+        return None;
+    }
+    let device = match f2fs_winvol::NtDevice::open(text) {
+        Some(device) => device,
+        None => return Some(Err(Error::unsupported("the device could not be opened"))),
+    };
+    let len = f2fs_winvol::length_hint()
+        .or_else(|| device.length())
+        .unwrap_or(0);
+    if len < BLK_SIZE as u64 {
+        return Some(Err(Error::unsupported("device is smaller than one block")));
+    }
+    Some(Ok(FileDevice {
+        backing: Backing::Device(device),
+        blocks: len / BLK_SIZE as u64,
+        writable,
+    }))
+}
+
+impl core::fmt::Debug for FileDevice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = match &self.backing {
+            Backing::File(_) => "file",
+            #[cfg(windows)]
+            Backing::Device(_) => "device",
+        };
+        f.debug_struct("FileDevice")
+            .field("backing", &kind)
+            .field("blocks", &self.blocks)
+            .field("writable", &self.writable)
+            .finish()
+    }
 }
 
 impl FileDevice {
@@ -58,43 +107,30 @@ impl FileDevice {
     /// Returns [`Error::Io`] if the file cannot be opened or its size cannot be
     /// determined.
     pub fn open(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
-        // A volume target is opened through the Win32 device namespace; an image file is opened as it is.
+        // Two kinds of target, two ways in:
         //
-        // An NT device name (`\Device\HarddiskVolume1`) has several Win32 spellings and ReactOS accepts
-        // different ones than Windows does -- and one of them (`\\?\GLOBALROOT\...`) does not fail there, it
-        // blocks the caller forever -- so the candidates are tried in the order the platform has been measured
-        // to answer, and the first that opens wins.
+        // * an **image file** is opened with `OpenOptions` and read with `read_at`/`write_at`;
+        // * a **volume or partition** (`\Device\Harddisk0\Partition1`, `\Device\HarddiskVolume1`) is opened
+        //   through the NT object manager and read/written with `NtReadFile`/`NtWriteFile` at explicit
+        //   offsets, which is exactly how ReactOS's own FAT formatter does it
+        //   (`sdk/lib/fslib/vfatlib/vfatlib.c`).  `std::fs::File` cannot be used there: `CreateFileW` does not
+        //   name these paths, and a volume reports a size of zero through the file APIs.  Measured: the NT open
+        //   plus a marker write succeed on the partition the installer has just created, while the `File` path
+        //   never reached its write.
         let requested = path.as_ref();
-        // An NT device (`\Device\Harddisk0\Partition1`) is opened through `NtCreateFile` first: it is the
-        // one spelling the storage stack always answers, and the only one that does not make ReactOS try to
-        // mount the volume first.
-        let nt_device = requested.to_str().and_then(f2fs_winvol::open_nt_device);
-        let candidates = requested.to_str().map(f2fs_winvol::device_path_candidates).unwrap_or_default();
-        let mut opened = None;
-        let mut last_error: Option<std::io::Error> = None;
-        for candidate in &candidates {
-            match OpenOptions::new().read(true).write(writable).open(candidate) {
-                Ok(file) => {
-                    opened = Some(file);
-                    break;
-                }
-                Err(e) => last_error = Some(e),
-            }
+        #[cfg(windows)]
+        if let Some(opened) = open_nt_target(requested, writable) {
+            return opened;
         }
-        let file = match opened.or(nt_device) {
-            Some(file) => file,
-            None => {
-                let effective = f2fs_winvol::effective_path(requested);
-                match OpenOptions::new().read(true).write(writable).open(&effective) {
-                    Ok(file) => file,
-                    Err(e) => return Err(Error::Io(map_io(last_error.as_ref().unwrap_or(&e)))),
-                }
-            }
-        };
-        let mut len = file
-            .metadata()
-            .map_err(|e| Error::Io(map_io(&e)))?
-            .len();
+
+
+        let effective = f2fs_winvol::effective_path(requested);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .open(&effective)
+            .map_err(|e| Error::Io(map_io(&e)))?;
+        let mut len = file.metadata().map_err(|e| Error::Io(map_io(&e)))?.len();
         if len == 0 {
             // Volumes report a size of zero through the file APIs; ask the storage stack instead.
             len = f2fs_winvol::volume_length(&file).unwrap_or(0);
@@ -102,7 +138,7 @@ impl FileDevice {
         if len < BLK_SIZE as u64 {
             return Err(Error::unsupported("device is smaller than one block"));
         }
-        Ok(Self { file, blocks: len / BLK_SIZE as u64, writable })
+        Ok(Self { backing: Backing::File(file), blocks: len / BLK_SIZE as u64, writable })
     }
 
     /// Opens an image file read-only.
@@ -187,7 +223,11 @@ impl BlockDevice for FileDevice {
         if block >= self.blocks {
             return Err(IoError::new(IoErrorKind::OutOfRange, 0));
         }
-        pread(&self.file, &mut buf[..BLK_SIZE], off).map_err(|e| map_io(&e))
+        match &self.backing {
+            Backing::File(file) => pread(file, &mut buf[..BLK_SIZE], off).map_err(|e| map_io(&e)),
+            #[cfg(windows)]
+            Backing::Device(device) => nt_result(device.read_at(off, &mut buf[..BLK_SIZE])),
+        }
     }
 
     fn write_block(&self, block: u64, buf: &[u8]) -> core::result::Result<(), IoError> {
@@ -200,7 +240,11 @@ impl BlockDevice for FileDevice {
         if block >= self.blocks {
             return Err(IoError::new(IoErrorKind::OutOfRange, 0));
         }
-        pwrite(&self.file, &buf[..BLK_SIZE], off).map_err(|e| map_io(&e))
+        match &self.backing {
+            Backing::File(file) => pwrite(file, &buf[..BLK_SIZE], off).map_err(|e| map_io(&e)),
+            #[cfg(windows)]
+            Backing::Device(device) => nt_result(device.write_at(off, &buf[..BLK_SIZE])),
+        }
     }
 
     fn is_writable(&self) -> bool {
@@ -208,7 +252,24 @@ impl BlockDevice for FileDevice {
     }
 
     fn flush(&self) -> core::result::Result<(), IoError> {
-        self.file.sync_all().map_err(|e| map_io(&e))
+        match &self.backing {
+            Backing::File(file) => file.sync_all().map_err(|e| map_io(&e)),
+            // A device write is already on its way to the medium when `NtWriteFile` returns under
+            // `FILE_SYNCHRONOUS_IO_ALERT`; there is no user-mode buffer left to flush, and `FSCTL_...FLUSH` is
+            // the volume owner's job, not a formatter's.
+            #[cfg(windows)]
+            Backing::Device(_) => Ok(()),
+        }
+    }
+}
+
+/// Turns an NT status from a device read or write into the crate's error.
+#[cfg(windows)]
+fn nt_result(status: i32) -> core::result::Result<(), IoError> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(IoError::new(IoErrorKind::Other, i64::from(status)))
     }
 }
 

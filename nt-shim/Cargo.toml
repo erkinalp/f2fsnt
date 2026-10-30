@@ -18,6 +18,7 @@ crate-type = ["cdylib"]
 f2fs-core = { path = "../crates/f2fs-core" }
 f2fs-host = { path = "../crates/f2fs-host" }
 f2fs-cli = { path = "../crates/f2fs-cli" }
+f2fs-winvol = { path = "../crates/f2fs-winvol" }
 
 # `mkfixture` is test scaffolding (it makes the dirty volume `Chkdsk`'s CheckOnlyIfDirty needs), not
 # part of the DLL.  Off by default so a plain `cargo build` for the DLL does not produce it.

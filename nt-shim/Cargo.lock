@@ -44,6 +44,7 @@ dependencies = [
  "f2fs-cli",
  "f2fs-core",
  "f2fs-host",
+ "f2fs-winvol",
 ]
 
 [[package]]

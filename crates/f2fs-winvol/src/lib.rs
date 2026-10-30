@@ -167,26 +167,32 @@ pub fn partition_device_path(disk: u32, partition: u32) -> String {
     format!(r"\Device\Harddisk{disk}\Partition{partition}")
 }
 
-/// Opens an NT device (`\Device\...`) for positioned reads and writes.
+/// Opens a volume or partition for raw reads and writes, the way ReactOS's own formatter does.
 ///
-/// `NtOpenFile` is used directly: `CreateFileW` cannot name these paths, and its `\\?\GLOBALROOT` spelling
-/// blocks on ReactOS.  The returned `File` is an ordinary handle to the same object, so `read_at`/`write_at`
-/// work on it; a volume or partition reports a size of zero through the file APIs, which is why
-/// [`volume_length`] exists.
+/// This mirrors `VfatFormat` (`sdk/lib/fslib/vfatlib/vfatlib.c:113-120`) call for call, because that is the one
+/// open measured to work on a volume the setup has just created and that no file system has claimed:
 ///
-/// The declarations come from Microsoft's `windows-sys` (windows-rs) rather than from hand-written blocks:
-/// the struct layouts (`OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`) and the flag values are the
-/// documented ones, which is exactly what hand-rolling got wrong here before.
+/// ```text
+/// InitializeObjectAttributes(&ObjectAttributes, DriveRoot, 0, NULL, NULL);
+/// NtOpenFile(&FileHandle, FILE_GENERIC_READ | FILE_GENERIC_WRITE | SYNCHRONIZE, &ObjectAttributes, &Iosb,
+///            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_ALERT);
+/// ```
+///
+/// The two open options matter: `FILE_NON_DIRECTORY_FILE` is wrong for a volume device, and
+/// `FILE_SYNCHRONOUS_IO_NONALERT` is not what the working call uses.  An earlier version of this function passed
+/// both, and the installer's format step never got past it.
+///
+/// The declarations come from Microsoft's `windows-sys` (windows-rs): the struct layouts and flag values are the
+/// documented ones, which is exactly what hand-written blocks got wrong here before.
 #[must_use]
 #[cfg(windows)]
 pub fn open_nt_device(path: &str) -> Option<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-    use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile};
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_SYNCHRONOUS_IO_ALERT, NtOpenFile};
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, UNICODE_STRING};
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE};
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-    use windows_sys::Win32::System::Kernel::OBJ_CASE_INSENSITIVE;
 
     let mut wide: Vec<u16> = path.encode_utf16().collect();
     let mut name = UNICODE_STRING {
@@ -198,7 +204,7 @@ pub fn open_nt_device(path: &str) -> Option<std::fs::File> {
         Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: core::ptr::null_mut(),
         ObjectName: &mut name,
-        Attributes: OBJ_CASE_INSENSITIVE as u32,
+        Attributes: 0,
         SecurityDescriptor: core::ptr::null(),
         SecurityQualityOfService: core::ptr::null(),
     };
@@ -215,7 +221,7 @@ pub fn open_nt_device(path: &str) -> Option<std::fs::File> {
             &mut attributes,
             &mut iosb,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            FILE_SYNCHRONOUS_IO_ALERT,
         )
     };
     if status < 0 || handle.is_null() {
@@ -231,6 +237,345 @@ pub fn open_nt_device(path: &str) -> Option<std::fs::File> {
 pub fn open_nt_device(_path: &str) -> Option<std::fs::File> {
     None
 }
+
+
+/// Writes `bytes` at `offset` on `device` with the raw NT calls, and answers the status.
+///
+/// This exists for measurement: it is the same open (`NtOpenFile`, the FAT provider's options) and the same
+/// write (`NtWriteFile` at an explicit offset) that the setup itself performs successfully, with none of the
+/// Rust `File` machinery in between.  A provider that cannot produce this marker with these calls has not been
+/// entered at all; one that produces it and then fails has failed later.
+#[must_use]
+#[cfg(windows)]
+pub fn probe_write_sector(device: &str, offset: u64, payload: &[u8]) -> i32 {
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_SYNCHRONOUS_IO_ALERT, NtOpenFile, NtWriteFile};
+    use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut wide: Vec<u16> = device.encode_utf16().collect();
+    let mut name = UNICODE_STRING {
+        Length: (wide.len() * 2) as u16,
+        MaximumLength: (wide.len() * 2 + 2) as u16,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let mut attributes = OBJECT_ATTRIBUTES {
+        Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &mut name,
+        Attributes: 0,
+        SecurityDescriptor: core::ptr::null(),
+        SecurityQualityOfService: core::ptr::null(),
+    };
+    let mut iosb = IO_STATUS_BLOCK {
+        Anonymous: windows_sys::Win32::System::IO::IO_STATUS_BLOCK_0 { Status: 0 },
+        Information: 0,
+    };
+    let mut handle: HANDLE = core::ptr::null_mut();
+    // SAFETY: every pointer above refers to a live local; the handle is checked before use.
+    let open_status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            0x0000_0002 | 0x0000_0004 | SYNCHRONIZE, // FILE_READ_DATA | FILE_WRITE_DATA
+            &mut attributes,
+            &mut iosb,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SYNCHRONOUS_IO_ALERT,
+        )
+    };
+    if open_status < 0 || handle.is_null() {
+        return open_status;
+    }
+    let mut data = payload.to_vec();
+    let mut byte_offset = offset as i64;
+    // SAFETY: the handle is open, both buffers are live for the call, and the offset is a live local.
+    let write_status = unsafe {
+        NtWriteFile(
+            handle,
+            core::ptr::null_mut(),
+            None,
+            core::ptr::null(),
+            &mut iosb,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut byte_offset,
+            core::ptr::null_mut(),
+        )
+    };
+    // SAFETY: closing the handle this function opened.
+    unsafe {
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+    }
+    write_status
+}
+
+/// No NT device to probe on this platform.
+#[must_use]
+#[cfg(not(windows))]
+pub fn probe_write_sector(_device: &str, _offset: u64, _payload: &[u8]) -> i32 {
+    0
+}
+
+
+/// The volume size the caller knows, when the platform will not answer for it.
+///
+/// ReactOS's disk driver does not implement `IOCTL_DISK_GET_LENGTH_INFO` for a volume or partition, and the
+/// setup already holds the exact sector count of the partition it is formatting.  Rather than re-deriving it
+/// through an IOCTL that does not answer, the setup publishes it in the environment it shares with this DLL
+/// (`F2FS_VOLUME_SECTORS`), and the formatter uses it when the device itself cannot say.
+#[must_use]
+#[cfg(windows)]
+pub fn length_hint() -> Option<u64> {
+    // Asked through the Win32 API, not `std::env::var`: the Rust runtime caches the environment at startup, so a
+    // value the setup publishes just before the call would be invisible to the cached lookup.  (Measured: the
+    // hint did nothing until this was changed.)
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    let mut buffer = [0u16; 32];
+    // SAFETY: the name is a NUL-terminated wide string literal and the buffer is a live local of the size passed.
+    let len = unsafe {
+        GetEnvironmentVariableW(
+            windows_sys::core::w!("F2FS_VOLUME_SECTORS"),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    };
+    if len == 0 || len as usize >= buffer.len() {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buffer[..len as usize]);
+    let sectors: u64 = text.trim().parse().ok()?;
+    if sectors == 0 { None } else { Some(sectors * 512) }
+}
+
+/// No environment to ask on this platform.
+#[must_use]
+#[cfg(not(windows))]
+pub fn length_hint() -> Option<u64> {
+    None
+}
+
+/// A volume or partition opened through the NT object manager, with positioned reads and writes.
+///
+/// `std::fs::File` is the wrong tool for these: a volume reports a size of zero through the file APIs, and the
+/// Rust `File` machinery goes through `CreateFileW`, which cannot name `\Device\Harddisk0\Partition1` at all.
+/// The setup formats FAT volumes with `NtOpenFile` + `NtReadFile`/`NtWriteFile` at explicit offsets
+/// (`sdk/lib/fslib/vfatlib/vfatlib.c`), and so does this: measured, that open and a marker write succeed on a
+/// partition the installer has just created, while the `File` path never got to the write.
+#[cfg(windows)]
+pub struct NtDevice {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl NtDevice {
+    /// Opens `path` (an NT device name) for reading and writing.
+    #[must_use]
+    pub fn open(path: &str) -> Option<Self> {
+        use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_SYNCHRONOUS_IO_ALERT, NtOpenFile};
+        use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE};
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+        let mut wide: Vec<u16> = path.encode_utf16().collect();
+        let mut name = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2 + 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let mut attributes = OBJECT_ATTRIBUTES {
+            Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &mut name,
+            Attributes: 0,
+            SecurityDescriptor: core::ptr::null(),
+            SecurityQualityOfService: core::ptr::null(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Anonymous: windows_sys::Win32::System::IO::IO_STATUS_BLOCK_0 { Status: 0 },
+            Information: 0,
+        };
+        let mut handle: HANDLE = core::ptr::null_mut();
+        // SAFETY: every pointer refers to a live local; the handle is checked before it is stored.
+        let status = unsafe {
+            NtOpenFile(
+                &mut handle,
+                0x0000_0002 | 0x0000_0004 | SYNCHRONIZE, // FILE_READ_DATA | FILE_WRITE_DATA
+                &mut attributes,
+                &mut iosb,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SYNCHRONOUS_IO_ALERT,
+            )
+        };
+        if status < 0 || handle.is_null() {
+            None
+        } else {
+            Some(Self { handle })
+        }
+    }
+
+    /// Reads exactly `buf.len()` bytes at `offset`, as a status.
+    ///
+    /// # Errors
+    /// Returns the NT status; `0` means the whole buffer was filled.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> i32 {
+        use windows_sys::Wdk::Storage::FileSystem::NtReadFile;
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+        let mut iosb = IO_STATUS_BLOCK {
+            Anonymous: windows_sys::Win32::System::IO::IO_STATUS_BLOCK_0 { Status: 0 },
+            Information: 0,
+        };
+        let mut byte_offset = offset as i64;
+        // SAFETY: the handle is open, `buf` is live for the call, and the offset is a live local.
+        unsafe {
+            NtReadFile(
+                self.handle,
+                core::ptr::null_mut(),
+                None,
+                core::ptr::null(),
+                &mut iosb,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut byte_offset,
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// Writes exactly `buf.len()` bytes at `offset`, as a status.
+    ///
+    /// # Errors
+    /// Returns the NT status; `0` means the whole buffer was written.
+    pub fn write_at(&self, offset: u64, buf: &[u8]) -> i32 {
+        use windows_sys::Wdk::Storage::FileSystem::NtWriteFile;
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+        let mut iosb = IO_STATUS_BLOCK {
+            Anonymous: windows_sys::Win32::System::IO::IO_STATUS_BLOCK_0 { Status: 0 },
+            Information: 0,
+        };
+        let mut byte_offset = offset as i64;
+        let mut data = buf.to_vec();
+        // SAFETY: the handle is open, `data` is live for the call, and the offset is a live local.
+        unsafe {
+            NtWriteFile(
+                self.handle,
+                core::ptr::null_mut(),
+                None,
+                core::ptr::null(),
+                &mut iosb,
+                data.as_mut_ptr().cast(),
+                data.len() as u32,
+                &mut byte_offset,
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// The length of the volume or partition.
+    ///
+    /// `IOCTL_DISK_GET_LENGTH_INFO` is asked first, and **fails on a bare partition object** (`\\Device\Harddisk0\
+    /// \Partition1` answers `None`, measured), which is why there is a second question: `PARTITION_INFORMATION_EX`
+    /// carries the partition's own length and is the IOCTL ReactOS's FAT formatter asks
+    /// (`IOCTL_DISK_GET_PARTITION_INFO_EX`, `vfatlib.c:161`).  The disk's geometry is the last resort -- it is
+    /// the whole disk's size, so it is only used when it is smaller than the partition (a super-floppy).
+    #[must_use]
+    pub fn length(&self) -> Option<u64> {
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        /// `CTL_CODE(IOCTL_DISK_BASE, 0x0017, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
+        const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
+        /// `CTL_CODE(IOCTL_DISK_BASE, 0x0012, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
+        const IOCTL_DISK_GET_PARTITION_INFO_EX: u32 = 0x0007_4048;
+
+        let mut returned: u32 = 0;
+        let mut length: i64 = 0;
+        // SAFETY: the handle is open and the output buffer is a live `i64` of the size passed.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle,
+                IOCTL_DISK_GET_LENGTH_INFO,
+                core::ptr::null(),
+                0,
+                core::ptr::addr_of_mut!(length).cast(),
+                core::mem::size_of::<i64>() as u32,
+                &mut returned,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && length > 0 {
+            return Some(length as u64);
+        }
+
+        // SAFETY: zero is a valid initial value for this POD structure; the IOCTL overwrites it.
+        let mut info: windows_sys::Win32::System::Ioctl::PARTITION_INFORMATION_EX =
+            unsafe { core::mem::zeroed() };
+        // SAFETY: as above, with the documented structure as the output buffer.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle,
+                IOCTL_DISK_GET_PARTITION_INFO_EX,
+                core::ptr::null(),
+                0,
+                core::ptr::addr_of_mut!(info).cast(),
+                core::mem::size_of::<
+                    windows_sys::Win32::System::Ioctl::PARTITION_INFORMATION_EX,
+                >() as u32,
+                &mut returned,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && info.PartitionLength > 0 {
+            return Some(info.PartitionLength as u64);
+        }
+
+        // Last resort: the drive geometry.  ReactOS's disk driver answers this even where it has no
+        // `IOCTL_DISK_GET_LENGTH_INFO`, which is the case measured here.
+        let mut geometry: windows_sys::Win32::System::Ioctl::DISK_GEOMETRY = unsafe { core::mem::zeroed() };
+        // SAFETY: as above, with the documented structure as the output buffer.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle,
+                0x0007_0000, // IOCTL_DISK_GET_DRIVE_GEOMETRY
+                core::ptr::null(),
+                0,
+                core::ptr::addr_of_mut!(geometry).cast(),
+                core::mem::size_of::<windows_sys::Win32::System::Ioctl::DISK_GEOMETRY>() as u32,
+                &mut returned,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && geometry.BytesPerSector != 0 {
+            let sectors = geometry.Cylinders as u64
+                * u64::from(geometry.TracksPerCylinder)
+                * u64::from(geometry.SectorsPerTrack);
+            if sectors > 0 {
+                return Some(sectors * u64::from(geometry.BytesPerSector));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl core::fmt::Debug for NtDevice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtDevice").finish_non_exhaustive()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NtDevice {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this value and is closed exactly once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

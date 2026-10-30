@@ -7050,3 +7050,24 @@ Two traps worth keeping: a hand-declared `NtCreateKey`/`NtSetValueKey` pair prod
 for every attempt (a status that is not a registry error at all), which is why the registry side now goes through
 the Win32 API the binary already uses for the fmifs key; and a status printed without its severity bits looks
 like a small Win32 error when it is a `0xC00000xx` NTSTATUS.
+
+### Phase E: the installer's format step writes F2FS on a real partition
+
+**Measured**: an unattended install formats `C:` (`\Device\HarddiskVolume1`) with F2FS, and the partition then
+holds a valid superblock (`10 20 f5 f2` at partition offset 1024) that `fsck.f2fs` accepts (all checks `[Ok..]`,
+"Done").  The formatter is reached from the setup's own format step -- the same place FAT is formatted -- through
+`uf2fs.dll`'s `Format`, and the volume is the one the setup created moments earlier.
+
+Five separate defects had to be cleared, and each was found by a marker rather than by reasoning:
+
+| defect | evidence | fix |
+|---|---|---|
+| the provider's import table was **corrupted by its own rename tool** | `objdump -p` showed four names and five **empty** descriptors; the DLL could not load | the renamer rewrote a **longer** name (`ws2f2fs.dll`, 12) into the slot of a shorter one (`ws2_32.dll`, 10) and shifted `.idata`. It now refuses that (`scripts/phase-e/pe-rename-imports.py`), and the WS2 shim is built as `wf2fs.dll` (9) |
+| the volume open used the wrong options | marker "entered, writing sector 5" absent until changed | mirror `VfatFormat` (`sdk/lib/fslib/vfatlib/vfatlib.c:113-120`): `NtOpenFile(FILE_READ_DATA|FILE_WRITE_DATA|SYNCHRONIZE, ..., FILE_SHARE_READ|FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_ALERT)` -- no `FILE_NON_DIRECTORY_FILE`, no `..._NONALERT` |
+| the formatter used `std::fs::File` for a volume | the raw NT probe wrote its marker, `FileDevice::open` never returned | `f2fs-host` now has a `Backing` enum: image files through `OpenOptions`, volumes/partitions through `f2fs_winvol::NtDevice` (`NtReadFile`/`NtWriteFile` at explicit offsets) |
+| ReactOS answers **no size IOCTL** for a volume | `length() -> None` for `IOCTL_DISK_GET_LENGTH_INFO` *and* `IOCTL_DISK_GET_PARTITION_INFO_EX`; the geometry answers (`Some(1610219520)`) | `length()` falls back to `IOCTL_DISK_GET_DRIVE_GEOMETRY`, and the setup publishes the exact size it already knows (`F2FS_VOLUME_SECTORS`), read with `GetEnvironmentVariableW` because Rust's `std::env` caches the environment at startup |
+| the device-path test never matched | `FileDevice::open` returned an error while a direct `NtDevice::open` + `length()` succeeded one statement earlier | the raw string had been written as `r"\\Device\\"` (two backslashes each side); an NT device path has one |
+
+The wizard's own diagnostics were what made this tractable: `setuplib` writes the sector-0 stage marker,
+`run_format` writes "entered" to sector 5 and the raw status to sector 6, and the open/length stages to sectors
+7-11, so every run answers "how far did it get" from the host image alone.

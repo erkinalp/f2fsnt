@@ -18,10 +18,14 @@ import sys
 
 MAPPING = {
     "kernel32.dll": "k32f2fs.dll",
-    "ws2_32.dll": "ws2f2fs.dll",
+    "ws2_32.dll": "wf2fs.dll",
     "api-ms-win-core-synch-l1-2-0.dll": "f2fsshim.dll",
     "bcryptprimitives.dll": "f2fsshim.dll",
 }
+
+# Every replacement must be **no longer** than the name it replaces: a PE import name is a NUL-terminated
+# string in place, and writing a longer one shifts the rest of `.idata` -- which is how an earlier version of
+# this tool left five descriptors pointing at zeroed bytes (ws2f2fs.dll is 12 bytes, ws2_32.dll is 10).
 
 
 def sections(data):
@@ -78,6 +82,9 @@ def main(argv):
         end = data.index(b"\0", name_off)
         name = bytes(data[name_off:end]).decode("ascii", "replace")
         new = mapping.get(name.lower())
+        if new is not None and len(new) > len(name):
+            print("  %-34s REFUSED: %s is longer than the name it replaces" % (name, new))
+            return 1
         if new is not None and new.lower() != name.lower():
             encoded = new.encode("ascii") + b"\0" * (end - name_off - len(new))
             data[name_off:end] = encoded
