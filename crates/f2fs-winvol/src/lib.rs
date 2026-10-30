@@ -155,6 +155,31 @@ pub fn volume_length(_file: &std::fs::File) -> Option<u64> {
 }
 
 
+
+/// Prints one line to the kernel debugger (`DbgPrint`), which reaches the serial port when the image is booted
+/// with `/DEBUGPORT=COM1` -- the channel that makes an I/O failure inside the provider readable.
+///
+/// Only failures are printed, and only one line each: a formatter that is working does not fill the log.
+#[cfg(windows)]
+pub fn dbg_print(message: &str) {
+    unsafe extern "system" {
+        fn DbgPrint(format: *const u8, ...) -> u32;
+    }
+    let mut text = String::from("f2fs-winvol: ");
+    text.push_str(message);
+    text.push('\n');
+    if let Ok(cstr) = std::ffi::CString::new(text) {
+        // SAFETY: `cstr` is a NUL-terminated string that lives for the call, and `%s` reads exactly that.
+        unsafe {
+            DbgPrint(b"%s\0".as_ptr(), cstr.as_ptr());
+        }
+    }
+}
+
+/// Nothing to print to on this platform.
+#[cfg(not(windows))]
+pub fn dbg_print(_message: &str) {}
+
 /// The NT device name of a partition, from the setup's own disk and partition numbers.
 ///
 /// This is the name the storage stack actually uses (`\Device\Harddisk0\Partition1`) and the only one that
@@ -250,7 +275,7 @@ pub fn open_nt_device(_path: &str) -> Option<std::fs::File> {
 pub fn probe_write_sector(device: &str, offset: u64, payload: &[u8]) -> i32 {
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{FILE_SYNCHRONOUS_IO_ALERT, NtOpenFile, NtWriteFile};
-    use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, UNICODE_STRING};
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE};
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -277,7 +302,7 @@ pub fn probe_write_sector(device: &str, offset: u64, payload: &[u8]) -> i32 {
     let open_status = unsafe {
         NtOpenFile(
             &mut handle,
-            0x0000_0002 | 0x0000_0004 | SYNCHRONIZE, // FILE_READ_DATA | FILE_WRITE_DATA
+            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
             &mut attributes,
             &mut iosb,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -374,7 +399,7 @@ impl NtDevice {
     pub fn open(path: &str) -> Option<Self> {
         use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
         use windows_sys::Wdk::Storage::FileSystem::{FILE_SYNCHRONOUS_IO_ALERT, NtOpenFile};
-        use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, UNICODE_STRING};
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE};
         use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -401,7 +426,7 @@ impl NtDevice {
         let status = unsafe {
             NtOpenFile(
                 &mut handle,
-                0x0000_0002 | 0x0000_0004 | SYNCHRONIZE, // FILE_READ_DATA | FILE_WRITE_DATA
+                GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
                 &mut attributes,
                 &mut iosb,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -429,7 +454,7 @@ impl NtDevice {
         };
         let mut byte_offset = offset as i64;
         // SAFETY: the handle is open, `buf` is live for the call, and the offset is a live local.
-        unsafe {
+        let status = unsafe {
             NtReadFile(
                 self.handle,
                 core::ptr::null_mut(),
@@ -441,7 +466,11 @@ impl NtDevice {
                 &mut byte_offset,
                 core::ptr::null_mut(),
             )
+        };
+        if status < 0 {
+            dbg_print(&format!("read {len} bytes at {offset} -> {status:#010x}", len = buf.len()));
         }
+        status
     }
 
     /// Writes exactly `buf.len()` bytes at `offset`, as a status.
@@ -459,7 +488,7 @@ impl NtDevice {
         let mut byte_offset = offset as i64;
         let mut data = buf.to_vec();
         // SAFETY: the handle is open, `data` is live for the call, and the offset is a live local.
-        unsafe {
+        let status = unsafe {
             NtWriteFile(
                 self.handle,
                 core::ptr::null_mut(),
@@ -471,7 +500,11 @@ impl NtDevice {
                 &mut byte_offset,
                 core::ptr::null_mut(),
             )
+        };
+        if status < 0 {
+            dbg_print(&format!("write {len} bytes at {offset} -> {status:#010x}", len = buf.len()));
         }
+        status
     }
 
     /// The length of the volume or partition.

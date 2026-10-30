@@ -7145,3 +7145,38 @@ MessageBox: L"LiberNT could not be installed\n\nLiberNT could not be installed\n
 
 -- the formatter reports an I/O error **after** writing the volume.  With the kernel log in place, the next
 measurement is cheap: the provider prints the status of each read and write, and the log says which one fails.
+
+### Phase E: the volume MOUNTS and the copy begins
+
+With the kernel log in place, two defects were found and fixed in one round, and the install got three steps
+further than it has ever been:
+
+1. **raw reads were denied while raw writes were allowed.** `f2fs-winvol: read 4096 bytes at 0 -> 0xc0000022`
+   (`STATUS_ACCESS_DENIED`).  The volume handle had been opened with `FILE_READ_DATA | FILE_WRITE_DATA`; asking
+   for `GENERIC_READ | GENERIC_WRITE` instead makes the reads work.  That is why the formatter wrote a perfect
+   volume and then failed: its read-back verification could not read.
+2. **the formatter reports its own failures now.** `NtDevice::read_at`/`write_at` call `DbgPrint` with the
+   offset, length and status when the status is negative, so the kernel log says which access failed instead of
+   a message box guessing.
+
+What the log then shows (a single boot, `f2fs.sys:` lines only):
+
+```
+f2fs.sys: registered as a filesystem; majors=17 handlers=16
+f2fs.sys: root open: entering / f2fs.sys: root open: mounted          <- the driver CLAIMS the volume
+f2fs.sys: create resolving / create resolved text='/' / create completing ino=3 action=1
+f2fs.sys: block read n=512 first=0100 / n=1024 first=0200 / n=1029 first=0200
+f2fs.sys: eof: ino=3 / eof: current_lo=4096 / eof: refused-dir=3
+f2fs.sys: entry major=18 irql=0 / entry major=2 irql=0
+```
+
+so the volume is formatted, mounted by `f2fs.sys`, its root inode (ino 3) opened and resolved, and the setup's
+copy step has begun.  It then stops with
+
+```
+MessageBox: L"LiberNT could not be installed ... e copied, please wait...\nThe step failed with status 0xc0000001."
+```
+
+`0xC0000001` is `STATUS_UNSUCCESSFUL` and it is raised **by the copy step**, not by the format -- the next thing
+to instrument is the driver's answer to the specific request that returns it (the create on `/` succeeded, so it
+is one of the operations that follow).
