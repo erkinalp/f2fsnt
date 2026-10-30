@@ -7113,3 +7113,35 @@ Two things follow from that, both measured:
 2. The install then stops at the next step, which needs the volume **mounted** -- the driver's
    `IRP_MN_MOUNT_VOLUME` either is not asked or does not complete. That is the next thing to instrument, and it
    is a driver-side question: `\Device\F2fsVolume0` is created by that path (`dispatch.rs:2423-2494`).
+
+### Phase E: kernel debug output on COM1 -- the measurement that was missing
+
+Setting the CD's `freeldr.ini` to boot `LiveImg_Debug` instead of `LiveImg`
+(`BootType=Windows2003`, `Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200 /SOS /FASTDETECT /MININT`) puts the
+**kernel's** `DbgPrint` on the serial port, and that changes what can be measured: 579 lines per boot instead of
+FreeLoader's 18.  What it shows, in the driver's own words:
+
+```
+(ntoskrnl/mm/ARM3/sysldr.c:170) Loading: \SystemRoot\system32\drivers\f2fs.sys at AF42A000 with e7 pages
+f2fs.sys: registered as a filesystem; majors=17 handlers=16
+f2fs.sys: entry major=13 irql=0
+f2fs.sys: block read n=0 first=0000
+f2fs.sys: block read n=1 first=0000
+```
+
+So the driver **is** loaded at boot from the hive, it **is** registered, and ReactOS **does** offer it volumes:
+`major=13` is `IRP_MJ_FILE_SYSTEM_CONTROL`, the mount request, and the driver answers it by reading blocks 0 and
+1.  Before the format it reads zeros (correct -- nothing there), after the format the same reads return the
+marker the setup had left in block 0 (`first=4632`, "F2").  The mount attempt therefore reaches the driver and is
+refused on content, which is the expected outcome for a volume whose superblock sits at offset 1024 and whose
+first bytes are a leftover marker.
+
+The same log carries the install's own failure, which was previously invisible:
+
+```
+MessageBox: L"LiberNT could not be installed\n\nLiberNT could not be installed\n\nardiskVolume1 as F2FS.
+\nformat: failed: block device I/O failed (Other, code -107374179..."
+```
+
+-- the formatter reports an I/O error **after** writing the volume.  With the kernel log in place, the next
+measurement is cheap: the provider prints the status of each read and write, and the log says which one fails.
