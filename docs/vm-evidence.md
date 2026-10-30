@@ -7418,3 +7418,23 @@ single byte through the handle our driver just gave it.  The next question is th
 side (whether the proto-hive created under `\Registry\Machine\SYSTEM` on the live medium can be saved at all),
 not on the F2FS side -- and the check is cheap: the same `NtSaveKeyEx` against a file on the live medium's own
 volume says whether the operation works there.
+
+### Phase E: the registry phase needs SeBackupPrivilege, which the live session does not hold
+
+Bucketing the NTSTATUS that `CreateRegistryFile` returns (each bucket a distinct `ERROR_NUMBER`, because the
+wizard prints one number) gives **`0x0000001b` = 27 = `ERROR_CABINET_MISSING`**, which is the bucket for
+`STATUS_PRIVILEGE_NOT_HELD`.  So the hive save fails with a privilege error, and the earlier probe explains why
+it looked fine:
+
+`RtlAdjustPrivilege(SE_RESTORE_PRIVILEGE / SE_BACKUP_PRIVILEGE, TRUE, ...)` returns **`STATUS_NOT_ALL_ASSIGNED`**
+(`0x0000016A`) when the token does not hold the privilege -- and that is a *success*-severity status, so
+`NT_SUCCESS(Status)` is true, `RegInitializeRegistry` carries on, and the failure surfaces later as
+`STATUS_PRIVILEGE_NOT_HELD` from the file/hive operation that needed it.
+
+That is not the file system: a privilege check does not touch the volume.  What it means for Phase E is that the
+live medium's installer must run **with backup and restore privileges** (a SYSTEM-context installer, or a live
+user token that holds them), or the hive-save path has to be replaced by copying the hive files that the file
+copy already put on the volume.
+
+Everything the F2FS side had to do is measured and working: format, mount, 1,227 files copied, directories
+created, renames applied.
