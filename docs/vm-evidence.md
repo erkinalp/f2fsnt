@@ -7224,3 +7224,33 @@ files, its `.inf`/`.nls` list, and what it does with `DestinationRootPath`).
 
 This is worth stating plainly because the previous rounds' failures all *were* in the F2FS path: this one is the
 first that is not, and the evidence is the absence of file operations on the volume plus the step name.
+
+### Phase E: the copy step is reached, and it creates on the F2FS volume
+
+The live medium had no `[SystemTrees]` section in `i386/txtsetup.sif`, and `PrepareFileCopy`
+(`base/setup/lib/install.c:291`) refuses without one -- so the copy step failed for **every** file system, not
+just F2FS.  The live environment's own tree (`\reactos`, beside `i386/`) already has the installed layout, so the
+medium now carries:
+
+```ini
+[SystemTrees]
+..\reactos,,
+```
+
+(the media directory escapes the setup source with `..`, which the object manager resolves).
+
+With that, the install reaches the copy and **writes to the F2FS volume**, from the driver's own trace:
+
+```
+f2fs.sys: create resolved text='/ReactOS/System32/config/SYSTEM' disposition=1   <- opened it
+f2fs.sys: create resolved text='/ReactOS/System32/config/SYSTEM' disposition=5   <- FILE_CREATE, refused
+f2fs.sys: create: failed_lo=58
+```
+
+and the step then reports `The step failed with status 0x00000018` (ERROR_NO_MORE_FILES).  So two separate things
+are now visible at once: the copy enqueues **real paths under `/ReactOS`** and the driver resolves them; and the
+copy's own bookkeeping gives up with 0x18 afterwards.
+
+The files created this way are not on the disk image afterwards (an empty root, `fsck` clean): the driver is in
+write-back mode and nothing flushed before the abort.  That is expected, and it means the next measurement is the
+copy's own failure, with the volume's mount working underneath it.
