@@ -7550,3 +7550,17 @@ drwxr-xr-x 4096 ino=4 links=14 /ReactOS
 
 Before this change the same abort left an empty root.  The abort at the registry phase still happens (`0x26`,
 `STATUS_INVALID_PARAMETER` from `NtSaveKeyEx`), but what had been copied is now on the volume and consistent.
+
+### Substage E2, hardening: a failed request's session is discarded
+
+`with_writer` runs a request's mutations in the session and published them at the boundary.  The error path used
+to `return` with those mutations still in `state.writer`, so a request that failed halfway would be published by
+the **next** successful request's commit.  The session is now dropped on failure, and the next request reopens the
+writer from the device -- the last commit -- so a request is either published whole or its checkpoint is never
+published at all.
+
+What that does **not** buy, measured: blocks are written as they are allocated, so a dentry block the failed
+request rewrote is still on the disk.  A fresh mount can therefore *name* the file the failed request created, but
+`fs.inode()` on that name fails, because the NAT entry -- the thing a commit publishes -- was never written.  The
+checkpoint is the authority, and the test says exactly that
+(`uncommitted_work_is_not_published`: the committed file resolves, the discarded one does not resolve to an inode).

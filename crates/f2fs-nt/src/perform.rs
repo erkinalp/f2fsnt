@@ -1652,7 +1652,21 @@ fn with_writer<T>(
     // probe's "two writes 1.5 s apart must have two times" check is what caught this.
     let (seconds, nanoseconds) = clock_now();
     writer.set_now(seconds, nanoseconds);
-    let out = body(writer)?;
+    // **DISCARD_ON_FAILURE: a request that fails must not leave its half-applied mutations in the session.**
+    //
+    // The writer mutates its in-memory structures as it goes, and a `?` here used to return with those mutations
+    // still in `state.writer` -- so a request that failed halfway would be published by the *next* successful
+    // request's commit.  Dropping the session throws the partial work away; the next request reopens the writer
+    // from what the device holds (the last commit), which is the transactional unit this driver promises: a
+    // request either happens completely at the next commit, or not at all.
+    let out = match body(writer) {
+        Ok(out) => out,
+        Err(status) => {
+            state.writer = None;
+            trace_num("session: discarded after a failed request", status as u32);
+            return Err(status);
+        }
+    };
     // **GRANULARITY: a write-back session must not hold the whole mount in memory.**
     //
     // NT file systems publish through the cache manager, whose lazy writer flushes dirty pages within a few

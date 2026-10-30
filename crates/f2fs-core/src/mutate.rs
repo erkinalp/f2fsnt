@@ -4840,6 +4840,38 @@ mod tests {
     /// Measured on the guest before this test existed: the setup renamed `SYSTEM` onto `SYSTEM.old` in
     /// a directory whose entry is stored as `system`, the exact search answered `NotFound`, and the
     /// install stopped at the registry hives with `0x00000018`.
+    /// **Uncommitted work is never published: a discarded session leaves the volume as the last commit left it.**
+    ///
+    /// This is the property the driver relies on when it throws a failed request's session away (see
+    /// `with_writer`'s DISCARD_ON_FAILURE): the mutations live in the writer, and a writer that is dropped without
+    /// committing must leave no trace a fresh mount can see.
+    #[test]
+    fn uncommitted_work_is_not_published() {
+        let dev = VecDevice::zeroed(65536);
+        format(&dev, &FormatOptions::default()).unwrap();
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.create_file(3, b"kept.bin", b"committed").unwrap();
+            w.commit().unwrap();
+            // A second session that mutates and is then dropped, exactly as a failed request leaves it.
+            w.create_file(3, b"discarded.bin", b"never published").unwrap();
+        }
+        let fs = crate::F2fs::mount(&dev).unwrap();
+        let root = fs.inode(3).unwrap();
+        assert!(fs.lookup(&root, b"kept.bin", false).unwrap().is_some(), "the commit is on the volume");
+        // The name may be reachable through a dentry block that the session rewrote in place -- blocks are
+        // written as they are allocated -- but the **checkpoint** is the authority, and only a commit publishes the
+        // NAT entry that makes the inode real.
+        let found = fs.lookup(&root, b"discarded.bin", false).unwrap();
+        if let Some(ino) = found {
+            let inode = fs.inode(ino);
+            assert!(
+                inode.is_err(),
+                "the checkpoint published the inode of a session that was never committed (ino {ino}: {inode:?})"
+            );
+        }
+    }
+
     /// **A slow session publishes on time, not only on size.**
     ///
     /// One file an hour would never reach the block budget, and NT's lazy writer would have published it within
