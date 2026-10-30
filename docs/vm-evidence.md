@@ -7280,3 +7280,11 @@ That is the finding to carry into the next round: the F2FS side answers correctl
 shape of the copy plan is in the LiberNT tree's own `boot/bootdata/txtsetup.sif`
 (`[SystemTrees]` `Windows = "\"` plus `[SystemTrees.Exclude]` for the config hives and temp directories), which
 is the medium this feature was designed for; our live 0.4.16 medium predates it.
+
+The next measurement is small and decisive: `SetupCreateDirectory` (`base/setup/lib/utils/filesup.c:73`) walks
+the path from the end to find the deepest existing component and then calls `SetupCreateSingleDirectory` for the
+rest.  Three `IRP_MJ_CREATE`s of the volume root reach the driver and none of the three sub-directories do, so
+either `SetupCreateSingleDirectory` is failing before any I/O (its `Status` is only `DPRINT`ed, and user-mode
+`DPRINT` does not reach the kernel debug log) or `DoesPathExist_UStr` is answering "exists" for paths that do not.
+A `trace` in `SetupCreateSingleDirectory` that prints `Status` answers which, and the same trace tells us whether
+the empty `TargetDirectory` field of our `[SystemTrees]` entry is what leaves the copy without directories.
