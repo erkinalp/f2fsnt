@@ -46,6 +46,18 @@ pub const FSCTL_MOVE_FILE: u32 =
     ctl_code(FILE_DEVICE_FILE_SYSTEM, 29, METHOD_BUFFERED, FILE_ANY_ACCESS);
 
 /// `VOLUME_IS_DIRTY`, the flag `FSCTL_IS_VOLUME_DIRTY` reports.
+/// `FSCTL_LOCK_VOLUME`: the caller wants exclusive use of the volume -- the setup's boot-code step takes it
+/// before it writes a boot sector, and a file system that refuses it fails that step (measured:
+/// `STATUS_INVALID_DEVICE_REQUEST` = `0xc0000010` from the install's next stage).
+pub const FSCTL_LOCK_VOLUME: u32 = ctl_code(FILE_DEVICE_FILE_SYSTEM, 6, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+/// `FSCTL_UNLOCK_VOLUME`: the other half of the lock.
+pub const FSCTL_UNLOCK_VOLUME: u32 = ctl_code(FILE_DEVICE_FILE_SYSTEM, 7, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+/// `FSCTL_DISMOUNT_VOLUME`: the caller wants the volume taken out of service.
+pub const FSCTL_DISMOUNT_VOLUME: u32 = ctl_code(FILE_DEVICE_FILE_SYSTEM, 8, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+/// The flag `FSCTL_IS_VOLUME_DIRTY` reports in its output.
 pub const VOLUME_IS_DIRTY: u32 = 0x0000_0001;
 
 /// What the driver does with a control code.
@@ -57,6 +69,13 @@ pub enum Answer {
     MarkVolumeDirty,
     /// A recognised control this filesystem does not perform: `STATUS_NOT_SUPPORTED`.
     Recognised,
+    /// Take the volume's lock: it succeeds, because this driver serialises every request through its own gate and
+    /// the caller only asks for a promise that nothing else writes while it does.
+    LockVolume,
+    /// Release the lock.
+    UnlockVolume,
+    /// Take the volume out of service; the next request that would write is refused by the mount layer.
+    DismountVolume,
     /// Not one of ours: `STATUS_INVALID_DEVICE_REQUEST`.
     Unknown,
 }
@@ -68,6 +87,12 @@ pub fn classify(code: u32) -> Answer {
         Answer::IsVolumeDirty
     } else if code == FSCTL_MARK_VOLUME_DIRTY {
         Answer::MarkVolumeDirty
+    } else if code == FSCTL_LOCK_VOLUME {
+        Answer::LockVolume
+    } else if code == FSCTL_UNLOCK_VOLUME {
+        Answer::UnlockVolume
+    } else if code == FSCTL_DISMOUNT_VOLUME {
+        Answer::DismountVolume
     } else if code == FSCTL_GET_VOLUME_BITMAP || code == FSCTL_MOVE_FILE {
         Answer::Recognised
     } else {
@@ -88,6 +113,9 @@ mod tests {
         assert_eq!(FSCTL_IS_VOLUME_DIRTY, 0x0009_0078);
         assert_eq!(FSCTL_GET_VOLUME_BITMAP, 0x0009_006f);
         assert_eq!(FSCTL_MOVE_FILE, 0x0009_0074);
+        assert_eq!(FSCTL_LOCK_VOLUME, 0x0009_0018);
+        assert_eq!(FSCTL_UNLOCK_VOLUME, 0x0009_001c);
+        assert_eq!(FSCTL_DISMOUNT_VOLUME, 0x0009_0020);
     }
 
     #[test]
@@ -95,6 +123,9 @@ mod tests {
         assert_eq!(classify(FSCTL_IS_VOLUME_DIRTY), Answer::IsVolumeDirty);
         assert_eq!(classify(FSCTL_MARK_VOLUME_DIRTY), Answer::MarkVolumeDirty);
         assert_eq!(classify(FSCTL_MOVE_FILE), Answer::Recognised);
+        assert_eq!(classify(FSCTL_LOCK_VOLUME), Answer::LockVolume);
+        assert_eq!(classify(FSCTL_UNLOCK_VOLUME), Answer::UnlockVolume);
+        assert_eq!(classify(FSCTL_DISMOUNT_VOLUME), Answer::DismountVolume);
         assert_eq!(classify(FSCTL_GET_VOLUME_BITMAP), Answer::Recognised);
         // A near miss must not be treated as a hit: one bit in the function number.
         assert_eq!(classify(FSCTL_IS_VOLUME_DIRTY + 4), Answer::Unknown);

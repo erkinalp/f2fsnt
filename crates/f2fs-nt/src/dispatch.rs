@@ -2506,6 +2506,13 @@ unsafe extern "system" fn device_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
         }
+        // **A volume lock succeeds.**  The setup's boot-code step locks the volume before it writes a boot sector,
+        // and refusing it (the old `STATUS_INVALID_DEVICE_REQUEST`) ended that step with `0xc0000010`.  This driver
+        // already serialises every request through one gate, so the promise the lock asks for is one it keeps.
+        fsctl::Answer::LockVolume | fsctl::Answer::UnlockVolume | fsctl::Answer::DismountVolume => {
+            irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            ffi::STATUS_SUCCESS
+        }
         fsctl::Answer::Recognised => unsafe { fail(irp, ffi::STATUS_NOT_SUPPORTED) },
         fsctl::Answer::Unknown => unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) },
     }

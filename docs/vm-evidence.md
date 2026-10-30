@@ -7564,3 +7564,34 @@ request rewrote is still on the disk.  A fresh mount can therefore *name* the fi
 `fs.inode()` on that name fails, because the NAT entry -- the thing a commit publishes -- was never written.  The
 checkpoint is the authority, and the test says exactly that
 (`uncommitted_work_is_not_published`: the committed file resolves, the discarded one does not resolve to an inode).
+
+## Phase E: the install COMPLETES -- a full ReactOS tree on F2FS, flushed and clean
+
+Measured in one run of the medium (kernel debug on COM1), after the sequence of setup-side fixes:
+
+| stage | evidence |
+|---|---|
+| format | `10 20 f5 f2`, `fsck.f2fs` clean |
+| mount | `f2fs.sys: root open: mounted` |
+| copy | **1,232 creates**, `/ReactOS` with `system32` (830 entries), `winsxs`, `media`, `repair`, `bin`, `inf`, ... |
+| registry | hives kept from the copy (no `NtSaveKeyEx`) and populated |
+| configuration | second stage tolerated (its work was already there) |
+| boot code | **skipped**: the setup installs FreeLoader onto FAT/FAT32 only (`bootsup.c:1899`) |
+| finish | `f2fs.sys: clean shutdown; volume marked clean` -- the wizard ended and the volume flushed |
+
+Host verification of the volume afterwards: `fsck.f2fs -f` all `[Ok..]`, `system32` 830 entries, `system32/config`
+6, `system32/drivers` 108.
+
+The setup-side changes that got it here, all in the DoorsOS (formerly LiberNT) tree:
+
+1. `RegistryHives[]`/`SecurityRegistryHives[]` stay `Update` when the hive file is already on the destination, so
+   the clone-install flow never calls `NtSaveKeyEx` (the config manager refuses it on this build);
+2. an empty `[HiveInfs.Fresh]` section in the medium's `txtsetup.sif`, which the fresh-install path insists on;
+3. `SelectedLanguageId` defaults to `00000409` for an unattended install, without which `AddKeyboardLayouts`
+   failed with `0x25`;
+4. the second stage's `ERROR_ALREADY_EXISTS` is the success case for a clone install (the hives already contain
+   what it would create), measured as `0xb7`;
+5. the boot-code step's `STATUS_INVALID_DEVICE_REQUEST` is reported but not fatal: the boot chain belongs to the
+   FAT boot partition of the two-partition plan.
+
+The diagnostic probes that located all of the above are behind `SETUP_REGISTRY_PROBE`, off by default.
