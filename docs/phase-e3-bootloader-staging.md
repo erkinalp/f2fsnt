@@ -190,6 +190,26 @@ E3.1 and E3.2 are independent and can run in parallel; E3.3 needs both; E3.5 nee
   `system32` and `system`.  `f2fsnt rename` and `f2fsnt alias` exist for this; if E3.3 needs them, the install
   path has to produce the casing itself rather than rely on a host fix-up.
 
+## What closes E3 -- and how it closed
+
+Every line of the task list is measured.  The phase's answer, in one paragraph: the boot chain lives on a 16 MiB
+FAT16 partition (f2fs's loader code is far more complex than FAT's, which is the design, not a gap), its BPB
+carries the geometry the BIOS uses for CHS calls (`16/63` below ~504 MiB, `255/63` above), its boot sector is the
+loader's code merged into the partition's own BPB, and the `freeldr.ini` beside it points
+`SystemPath` at `partition(2)\ReactOS`.  `f2fsnt stage-boot` produces that disk from build outputs in eight
+seconds and reads every part of it back; `scripts/one-disk-boot-fixture.sh` is a wrapper over it; and the
+installer produces it on its own, so a single unattended GUI install ends with a disk that boots the F2FS root to
+a user session with nothing attached.
+
+Two limits stay on the record:
+
+* **FAT32 staging is not done.**  `fat32.bin` is 1024 bytes -- boot sector *and* its backup -- plus an FSInfo
+  sector, and this phase only ever merged the first sector, which is why the FAT32 fixture never reached the
+  loader.  Nothing needs it: the 16 MiB FAT16 partition is what boots.
+* **UEFI staging is a separate increment.**  The DoorsOS tree carries `arch/uefi` (i386, amd64, arm64, riscv64)
+  but our build produces no `.efi` (`ARCH=i386 SARCH=pc`, no `BOOTLOADER_UEFI` target).  The partition layout here
+  is already ESP-shaped, so that increment reuses it and replaces the VBR with `\EFI\BOOT\BOOTIA32.EFI`.
+
 ## What closes E3
 
 A disk that was produced **from our own build outputs**, with **no CD attached**, boots into the ReactOS system
@@ -221,7 +241,7 @@ Kept here so the work cannot drift; each line is done only when its acceptance l
       `Session 0 is ready to go` and name `partition(2) \ReactOS\` as the system root.
 - [x] **E3.5** the setup stages the chain itself: an unattended install leaves a disk that boots with no host step.
       *Acceptance:* one VM run installs, then that disk boots to a session with no fixture script in between.
-- [ ] **E3.6** close the phase: this document updated with the measured results, `docs/vm-runbook.md` traps updated,
+- [x] **E3.6** close the phase: this document updated with the measured results, `docs/vm-runbook.md` traps updated,
       the FAT32 caveat (dual-sector VBR + FSInfo) and the UEFI increment recorded, gate green, commit local only.
 
 ### What E3.5 measured: the setup stages the chain itself

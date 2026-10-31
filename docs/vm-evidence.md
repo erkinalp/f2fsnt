@@ -7659,3 +7659,48 @@ the partition carries.
 Two helpers came out of this round and stay: `f2fsnt alias` and `f2fsnt rename` (both write, both in
 `crates/f2fs-cli`), the first for a hive the loader asks for in another case, the second for a directory whose
 case the loader fixes (`system32` -> `System32`).
+
+## Substage E3 (bootloader staging): one disk boots the F2FS root, staged by the installer
+
+Phase E's last gap is closed.  The boot chain lives on a 16 MiB FAT16 partition -- f2fs's loader code is far more
+complex than FAT's, so that is the design -- and the chain's rules are now measured, encoded and tested.
+
+**The rule that took the longest to find.**  The same FAT partition image booted from a 34 MiB disk and answered
+`Ldr not found` on a 1.5 GiB one.  The BIOS reports `16 heads / 63 sectors` through `int 13h AH=48h` on both, so
+the BPB looked right; but above roughly 504 MiB the BIOS *translates* CHS calls with 255 heads, and the VBR's own
+CHS reads then land on the wrong sectors.  With `255/63` in the BPB the big disk boots:
+
+```
+(ntoskrnl/kd64/kdinit.c:103) ARC Paths: multi(0)disk(0)rdisk(0)partition(1) \ multi(0)disk(0)rdisk(0)partition(2) \ReactOS\
+(ntoskrnl/mm/ARM3/session.c:795) Session 0 is ready to go: 0xBF7F0000 0xAF079000, 2899 0xB1FD6E00
+```
+
+**Three more rules, each from a wrong first attempt.**  `dosmbr.bin` is a whole sector and must be written before
+the partition table exists, or the table is erased; a VBR is merged as `[0,3)` plus `[0x3E,512)` over the
+partition's own BPB, never written whole (`base/setup/lib/fsutil.c:482` does the same); and `hidden sectors` must
+be the partition's start.
+
+**The tool.**  `f2fsnt stage-boot <disk.img> --f2fs=<part.img> --loader-dir=<build/boot/freeldr>` writes the MBR,
+formats the FAT16 partition itself (no `mkfs.vfat`), places `freeldr.sys`/`rosload.exe`/`freeldr.ini`, merges the
+VBR, appends the system partition and then reads every one of those back, naming any field it finds wrong.
+Thirteen host tests cover the rules, including a tampered hidden-sector field that the checker reports.  Two
+independent boots of a staged disk reached a session (97,643 and 101,081 serial lines).
+
+**The installer does it by itself.**  The plan already picked the FAT partition as the system partition
+(`E3_SYSPART_TRACE: install partition 2 on disk 0, system partition 1 on disk 0`); what was missing was
+`OsLoadOptions = L"/FASTDETECT"` in `bootsup.c` -- `Options=` is parsed by the kernel, whose tokens are bare, while
+the slashed form is the loader's `[FREELOADER] Debug=`.  With the bare token (and the serial channel on a debug
+build) the disk the setup staged boots with no CD and no host step:
+
+```
+ARC Paths: ... partition(2) \ReactOS\ ; f2fs.sys registered ; Session 0 is ready to go     (133,173 lines)
+```
+
+The boot partition it wrote carries `freeldr.sys` (269,312 bytes -- our build's loader), `rosload.exe`,
+`freeldr.ini` with `SystemPath=multi(0)disk(0)rdisk(0)partition(2)\ReactOS`, and `BOOTSECT.OLD`/`mbr.old` as the
+backups it takes before replacing those sectors.
+
+**Honest limits.**  FAT32 staging is not implemented (`fat32.bin` is 1024 bytes: boot sector and backup, plus an
+FSInfo sector; only the first sector was merged, which is why that fixture never reached the loader) -- nothing
+needs it, the 16 MiB FAT16 partition is what boots.  UEFI staging is a separate increment: the tree carries
+`arch/uefi` for four architectures, but our build produces no `.efi`.
