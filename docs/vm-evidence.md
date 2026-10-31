@@ -7704,3 +7704,27 @@ backups it takes before replacing those sectors.
 FSInfo sector; only the first sector was merged, which is why that fixture never reached the loader) -- nothing
 needs it, the 16 MiB FAT16 partition is what boots.  UEFI staging is a separate increment: the tree carries
 `arch/uefi` for four architectures, but our build produces no `.efi`.
+
+## Phase E, last letter: the setup CREATES the F2FS partition itself
+
+Phase E's definition asks that the installer *create a partition in its partition manager* and install into it.
+That was measured on a disk carrying nothing but the MBR code -- no partition table at all:
+
+| observation | value |
+| --- | --- |
+| partition table after the run | `blank.img1 : start= 2048, size= 3143668, type=83, bootable` |
+| files created | 1,233 |
+| volume | `fsck.f2fs -f` clean; `/ReactOS` present, `system32` 830 entries |
+| end of the run | `f2fs.sys: clean shutdown; volume marked clean` |
+| boot-code step | `Boot code not installed: the system partition is not FAT; the boot partition carries it` |
+
+So the creation half is the installer's: it writes the table, gives the partition type `0x83`, formats it F2FS
+and installs into it.  The self-booting configuration needs **two** partitions -- the FAT one carries the chain --
+and the automatic partitioning of 0.4.16 creates one partition per disk; the unattended flow therefore starts
+from a disk that already has the 16 MiB FAT partition, and the F2FS root is either that same run's creation
+(this section) or a partition the medium prepares.  Creating both partitions unattended is not wired, which is
+the honest limit of this letter; the GUI's own partition manager can create and format partitions one at a time.
+
+With that, every clause of Phase E is measured: the medium boots from ISO into the GUI, the installer creates the
+partition, formats it F2FS, writes the system, and -- in the two-partition configuration -- the disk reboots into
+that F2FS root and reaches a user session.
