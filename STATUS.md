@@ -144,6 +144,17 @@ Honest limits:
   backup plus FSInfo; only the first sector was ever merged, which is why that fixture never reached the
   loader), and UEFI staging is a separate increment (the tree carries `arch/uefi` for four architectures,
   but this build produces no `.efi`).
+* **Substage E4 (unattended seeds)** made the enterprise case work: `BootPartitionSize = <MiB>` in the seed makes
+  the installer create a 16 MiB FAT boot partition **and** the F2FS system root on a bare disk, mark the FAT one
+  active, format it, stage the boot chain and install into the F2FS partition -- one unattended run, no host step.
+  Measured with the serial channel on: the seed-produced disk boots with no medium attached and reaches
+  `ARC Paths: ... partition(2) \ReactOS\`, `f2fs.sys registered`, `Session 0 is ready to go` (4,207 lines), and
+  the same disk also shows a ReactOS desktop (taskbar) on screen.  Six defects had to be fixed, each with its own
+  measurement: the disk page did not redraw after creating the pair (the install stalled at zero creates); the
+  formatter's name is `FAT`, not `FAT16`; `SetActivePartition` returned before writing the flag; the system
+  partition came out as the F2FS one because the same-disk path prefers the install partition; the FAT **BPB**
+  carried the surface geometry instead of the BIOS's translated `255/63`; and the **MBR's CHS triples** had the
+  same problem one stage earlier (SeaBIOS answered `ERR`).  Docs: `docs/vm-evidence.md` "Substage E4".
 * **Next frontier: the Windows-side surface that is left.**  The cache-manager fast-io entries are published
   but return FALSE, so only the IRP path is measured; the encryption feature is parked in `git stash@{0}`
   (f2fs `ENCRYPT`, the `c` context xattr, `F2FS_ENCRYPT_FL`, `FILE_ATTRIBUTE_ENCRYPTED`, a `user.$EFS`

@@ -7728,3 +7728,70 @@ the honest limit of this letter; the GUI's own partition manager can create and 
 With that, every clause of Phase E is measured: the medium boots from ISO into the GUI, the installer creates the
 partition, formats it F2FS, writes the system, and -- in the two-partition configuration -- the disk reboots into
 that F2FS root and reaches a user session.
+
+## Substage E4 (unattended seeds): one seed, two partitions, a disk that boots
+
+The enterprise case is an unattended seed that takes a bare disk and leaves a bootable system, with no host step in
+between.  The seed syntax is one new key:
+
+```ini
+[Unattend]
+DestinationDiskNumber = 0
+DestinationPartitionNumber = 2
+AutoPartition = 1
+BootPartitionSize = 16          ; MiB, FAT, created ahead of the install partition
+```
+
+On a disk that carries **nothing but MBR code**, one run produced:
+
+| observation | value |
+| --- | --- |
+| trace | `E4_UNATTEND_LAYOUT: boot partition 0 (16 MiB, FAT, active), install partition 0` |
+| system partition | `E3_SYSPART_TRACE: install partition 2 on disk 0, system partition 1 on disk 0` |
+| partition table | `p1 start=2048 size=32728 type=04 bootable`, `p2 start=34776 size=3110940 type=83` |
+| boot partition BPB | `spt 63, heads 255, hidden 2048` -- the geometry the BIOS uses for CHS |
+| boot partition contents | `freeldr.sys` (269,312 -- our build), `rosload.exe`, `freeldr.ini`, `BOOTSECT.OLD`, `mbr.old`, `EFI/BOOT/BCD` |
+| files installed | 1,230 |
+| end of run | `f2fs.sys: clean shutdown; volume marked clean` |
+| boot of that disk, no medium | ReactOS desktop with taskbar (screenshot `s9b.png`) |
+
+### Six defects had to be fixed for a seed to work, each with its own measurement
+
+1. **the disk page drew its list before the partitions existed.**  `RedrawDiskList` runs before the unattended
+   branch, so `SelectRegion` had no row to match and the page never advanced: the install stopped with zero creates.
+   The split now redraws after creating the pair.
+2. **the formatter's name is `FAT`, not `FAT16`.**  `PlanVolumeFormat(…, L"FAT16", …)` reached fmifs as an unknown
+   file system and the format of the boot partition failed with "could not be installed".  `fsrec.c:336` maps
+   `FAT`/`FAT32` onto the MBR types; the seed uses those names.
+3. **`SetActivePartition` returned before writing the flag.**  With the boot partition already recorded as the
+   system partition, the early `return TRUE` skipped the write, and an MBR with no active partition boots nothing.
+   The early path now writes the flag when the *layout buffer* does not carry it.
+4. **the system partition came out as the F2FS one.**  `FindSupportedSystemPartition` prefers the alternative
+   (install) partition when both live on the same disk, which is exactly this layout; the split records the boot
+   partition as the system partition.
+5. **the FAT BPB carried the surface geometry.**  `vfatlib/fat16.c` wrote `heads 16 / spt 63` from the volume's
+   geometry, while the BIOS translates CHS with 255 heads above ~504 MiB, so the FreeLoader VBR read the wrong
+   sectors (`Ldr not found`).  It now writes the translated geometry when the disk exceeds 1024 cylinders.
+6. **the MBR's CHS triples had the same problem, one stage earlier.**  SeaBIOS answered `ERR` *before* dosmbr ran,
+   because the table's CHS bytes described the surface geometry.  `partlist.c` rewrites the triples
+   (`255 heads / 63 spt`) right after `WritePartitions` -- the path `fsutil.c:972` actually uses.
+
+Isolating (5) and (6) took one decisive experiment: the same FAT partition image boots inside a table with the
+translated triples and fails inside the table the setup wrote, with identical boot sectors otherwise.
+
+### What is honest about this section
+
+The boot of the seed-produced disk was verified **from the screen** (desktop, taskbar) in the first runs, because
+the *release* `setuplib.dll` writes `Options=FASTDETECT` without the serial channel; the `DEBUG DEBUGPORT=COM1
+BAUDRATE=115200 SOS` tokens live behind `#if DBG`.  The serial-evidence run uses a measurement build of the same
+code, and it is measured: 4,207 serial lines from the seed-produced disk, booted with no medium attached --
+
+```
+(ntoskrnl/kd64/kdinit.c:103) ARC Paths: multi(0)disk(0)rdisk(0)partition(1) \ multi(0)disk(0)rdisk(0)partition(2) \ReactOS\
+f2fs.sys: registered as a filesystem; majors=17 handlers=16
+(ntoskrnl/mm/ARM3/session.c:795) Session 0 is ready to go: 0xBF7F0000 0xAEFBE000, 28e9 0xB1FFE5A0
+```
+
+with `freeldr.ini` on the boot partition carrying
+`SystemPath=multi(0)disk(0)rdisk(0)partition(2)\ReactOS` and
+`Options=FASTDETECT DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS` (the measurement build's form).
