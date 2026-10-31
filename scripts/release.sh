@@ -184,13 +184,48 @@ mkdir -p "$relbuild/nt-shim-target"
 )
 uf2fs=$relbuild/nt-shim-target/i686-pc-windows-gnu/release/uf2fs.dll
 [ -f "$uf2fs" ] || { echo "release: $uf2fs was not produced" >&2; exit 1; }
-echo "release: uf2fs.dll $(stat -c%s "$uf2fs") bytes"
-# The 0.4.16 image does not export WaitOnAddress from the api-set the prebuilt std imports it from;
-# `nt-shim/src/synch.rs` defines it locally.  Report what the image actually imports, so a regression
-# is visible in the release log rather than in a VM three weeks later.
+echo "release: uf2fs.dll $(stat -c%s "$uf2fs") bytes (the NT 6+ build)"
+# What the plain build imports, so a regression is visible in the release log rather than in a VM three
+# weeks later.  The NT 6+ variant is *supposed* to name these; the check on the 0.4.16 variant below is
+# what refuses them.
 if command -v i686-w64-mingw32-objdump >/dev/null; then
     i686-w64-mingw32-objdump -p "$uf2fs" | grep -i 'DLL Name' | sed 's/^/release:   /'
 fi
+
+# --- the ReactOS 0.4.16 variant -----------------------------------------------------------------
+# 0.4.16 lacks four of the DLLs this provider imports -- kernel32's NT 6 entry points (CompareStringOrdinal
+# and twelve others), ws2_32's GetHostNameW, the api-ms-win-core-synch wait/wake pair and
+# bcryptprimitives' ProcessPrng -- and the loader refuses the image before any of its code runs:
+#
+#   (ntdll/ldr/ldrpe.c:1034) Failed to snap kernel32.dll!CompareStringOrdinal for uf2fs.dll
+#
+# 1.0.0 shipped exactly that.  The fix is the one the measurement medium used (docs/vm-evidence.md): rewrite
+# the *import descriptors* of a copy to name shims the medium carries, and build those shims.  The plain
+# DLL above is left untouched, because an NT 6+ user must get a provider that does not depend on them.
+echo "release: building the ReactOS 0.4.16 provider variant and its three shims"
+shimdir=$relbuild/shims-$version
+rm -rf "$shimdir"
+mkdir -p "$shimdir"
+cc_i686=${CC_I686:-i686-w64-mingw32-gcc}
+command -v "$cc_i686" >/dev/null || { echo "release: $cc_i686 is required for the shims" >&2; exit 1; }
+"$cc_i686" -shared -O2 -Wno-attributes -Wl,--enable-stdcall-fixup \
+    -o "$shimdir/k32f2fs.dll" scripts/phase-e/k32f2fs.c scripts/phase-e/k32f2fs.def
+# `-lws2_32` because this shim itself calls WSASetLastError/gethostname.  0.4.16 has ws2_32.dll; it is only
+# GetHostNameW that it lacks, which is the one name this shim implements rather than forwards.
+"$cc_i686" -shared -O2 -Wno-attributes -Wl,--enable-stdcall-fixup \
+    -o "$shimdir/wf2fs.dll" scripts/phase-e/ws2f2fs.c scripts/phase-e/ws2f2fs.def -lws2_32
+"$cc_i686" -shared -O2 -Wno-attributes -Wl,--enable-stdcall-fixup \
+    -o "$shimdir/f2fsshim.dll" scripts/phase-e/f2fsshim.c scripts/phase-e/f2fsshim.def
+for shim in k32f2fs.dll wf2fs.dll f2fsshim.dll; do
+    [ -f "$shimdir/$shim" ] || { echo "release: $shimdir/$shim was not produced" >&2; exit 1; }
+done
+# Rename a *copy*: the in-place rewrite is the tool's whole design, and the plain build must keep its own
+# import table.  The tool refuses a replacement longer than the name it replaces (a PE import name cannot
+# grow in place), which is why the WS2 shim is `wf2fs.dll` and not `ws2f2fs.dll`.
+cp "$uf2fs" "$shimdir/uf2fs.dll"
+python3 scripts/phase-e/pe-rename-imports.py "$shimdir/uf2fs.dll"
+uf2fs_reactos=$shimdir/uf2fs.dll
+echo "release: uf2fs.dll (0.4.16 variant) $(stat -c%s "$uf2fs_reactos") bytes"
 
 # ---------------------------------------------------------------------------------------------
 # Lay the tree out.  The only writes are under $OUT; `rm -rf` is guarded by the version being non-empty
@@ -203,18 +238,37 @@ case "$stage" in
 esac
 rm -rf "$stage" "$tarball"
 mkdir -p "$stage"/{bin,driver-i686,driver-x86_64,user-mode,docs}
+mkdir -p "$stage/user-mode/reactos-0.4.16"
 
 install -m 0755 "$f2fsnt_bin" "$stage/bin/f2fsnt"
 install -m 0755 "$f2format_bin" "$stage/bin/f2format"
 install -m 0644 "$driver_i686" "$stage/driver-i686/f2fs.sys"
 install -m 0644 "$driver_x86_64" "$stage/driver-x86_64/f2fs.sys"
 install -m 0644 "$uf2fs" "$stage/user-mode/uf2fs.dll"
+install -m 0644 "$uf2fs_reactos" "$stage/user-mode/reactos-0.4.16/uf2fs.dll"
+install -m 0644 "$shimdir/k32f2fs.dll" "$stage/user-mode/reactos-0.4.16/k32f2fs.dll"
+install -m 0644 "$shimdir/wf2fs.dll" "$stage/user-mode/reactos-0.4.16/wf2fs.dll"
+install -m 0644 "$shimdir/f2fsshim.dll" "$stage/user-mode/reactos-0.4.16/f2fsshim.dll"
+install -m 0644 docs/reactos-0.4.16-uf2fs.md "$stage/user-mode/reactos-0.4.16/README.md"
 
 for f in LICENSE NOTICE README.md STATUS.md CHANGELOG.md RELEASE.md; do
     [ -f "$f" ] || { echo "release: $f is missing from the tree" >&2; exit 1; }
     install -m 0644 "$f" "$stage/$f"
 done
 cp -a docs/. "$stage/docs/"
+
+# ---------------------------------------------------------------------------------------------
+# The two provider variants, checked as they will be shipped.  This is the gate that exists because
+# 1.0.0 shipped a provider that could not load on the image it was built for: its import table named NT 6
+# DLLs ReactOS 0.4.16 does not have, and the loader refused it before any code ran.  The check parses the
+# PE import and export directories of the shipped files: a renamed provider that still names one forbidden
+# DLL, or a shim that is one export short of what the provider imports from it, fails the release.
+echo "release: checking the two provider variants"
+python3 scripts/pe-check-provider.py "$stage/user-mode/uf2fs.dll" --plain
+python3 scripts/pe-check-provider.py "$stage/user-mode/reactos-0.4.16/uf2fs.dll" \
+    --shim=k32f2fs.dll="$stage/user-mode/reactos-0.4.16/k32f2fs.dll" \
+    --shim=wf2fs.dll="$stage/user-mode/reactos-0.4.16/wf2fs.dll" \
+    --shim=f2fsshim.dll="$stage/user-mode/reactos-0.4.16/f2fsshim.dll"
 
 # ---------------------------------------------------------------------------------------------
 # Provenance.  `git describe` is allowed to be a bare abbreviated commit: this script runs before the
@@ -247,7 +301,9 @@ manifest=$stage/MANIFEST.txt
     echo "  bin/f2fsnt, bin/f2format   x86_64-unknown-linux-gnu"
     echo "  driver-i686/f2fs.sys       i686-pc-windows-gnu   (-opt-level=0, the VM build)"
     echo "  driver-x86_64/f2fs.sys     x86_64-pc-windows-gnu"
-    echo "  user-mode/uf2fs.dll        i686-pc-windows-gnu   (user-mode link, nt-shim workspace)"
+    echo "  user-mode/uf2fs.dll        i686-pc-windows-gnu   (user-mode link, nt-shim workspace; NT 6+)"
+    echo "  user-mode/reactos-0.4.16/  i686-pc-windows-gnu   (the same provider with its import"
+    echo "                                                     descriptors renamed, plus three shims)"
     echo "gate:          ${gate_line:-not run}"
     echo
     echo "artefacts (bytes, path):"

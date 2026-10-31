@@ -1,21 +1,30 @@
-# f2fsnt 1.0.0 — release notes
+# f2fsnt 1.0.1 — release notes
 
 Release date: 2026-10-31.  Licence: GPL-2.0-only (see `LICENSE` and `NOTICE`).
 
 `f2fsnt` is an F2FS filesystem for Windows NT and ReactOS, written from scratch in Rust: a
-platform-independent core, host tools, and a kernel driver.  This is the first release.  What follows is
-what a user gets, how to check it, and what it does **not** do — the last part is deliberately longer
-than the middle one.
+platform-independent core, host tools, and a kernel driver.  What follows is what a user gets, how to
+check it, and what it does **not** do — the last part is deliberately longer than the middle one.
+
+**1.0.1 exists because 1.0.0's provider could not load on the image it was built for.**  1.0.0 was tagged
+and never released (nothing was pushed).  Its `uf2fs.dll` statically imported NT 6 entry points that
+ReactOS 0.4.16 does not export, so the loader refused it — `Failed to snap kernel32.dll!CompareStringOrdinal`
+— and the wizard showed "Entry Point Not Found".  This release ships a **ReactOS 0.4.16 variant** of the
+provider, with its import descriptors renamed to three shims that ship beside it, and **keeps the plain
+provider** for NT 6+ systems.  `f2fs.sys` is built from unchanged source -- the driver was not the defect --
+though its file hash moves with the package version (1.0.1's i686 image is `c391a89f…`; 1.0.0's, the one the
+medium booted, is `ea9d6fa2…`).  Rebuilding at either version reproduces that version's bytes exactly.
 
 ## What ships
 
-| path in `f2fsnt-1.0.0.tar.gz` | what it is |
+| path in `f2fsnt-1.0.1.tar.gz` | what it is |
 | --- | --- |
 | `bin/f2fsnt` | the host tool: `info`, `ls`, `cat`, `stat`, `xattr`, `check`, `repair`, `extract`, `install`, `corrupt`, `stage-boot`, `alias`, `version` |
 | `bin/f2format` | the formatter (the same formatter the `f2fs-core` writer uses, without a volume open step) |
 | `driver-i686/f2fs.sys` | the driver for 32-bit NT / ReactOS — the image the guest measurements were made with |
 | `driver-x86_64/f2fs.sys` | the driver for 64-bit NT; links and passes the image checks, has never been loaded |
-| `user-mode/uf2fs.dll` | the `fmifs` provider that gives ReactOS setup an F2FS `Format`/`Chkdsk` |
+| `user-mode/uf2fs.dll` | the `fmifs` provider for **NT 6+** — the plain build, which imports the real NT 6 DLLs and does not need the shims |
+| `user-mode/reactos-0.4.16/` | the provider for a **ReactOS 0.4.16 medium**: `uf2fs.dll` with its import descriptors renamed, plus `k32f2fs.dll`, `wf2fs.dll`, `f2fsshim.dll` and a `README.md` saying where they go (all four DLLs into `system32/`) |
 | `docs/` | the design and evidence documents, including `vm-evidence.md` (serial transcripts) |
 | `STATUS.md` | the register: what works, what is broken, the measurement behind each claim |
 | `CHANGELOG.md`, `RELEASE.md`, `README.md`, `LICENSE`, `NOTICE` | change history, these notes, the front page, licensing |
@@ -34,22 +43,33 @@ the remastered ISO are part of the LiberNT (DoorsOS) tree, not of this repositor
 | `driver-i686/f2fs.sys` | `i686-pc-windows-gnu` | nightly rustc + `-Z build-std=core,alloc` with `compiler-builtins-mem` (the prebuilt `core` is `panic=unwind` and pulls a user-mode unwinder into a kernel image) |
 | `driver-x86_64/f2fs.sys` | `x86_64-pc-windows-gnu` | the same |
 | `user-mode/uf2fs.dll` | `i686-pc-windows-gnu` | stable rustc; a *user-mode* link, built from `nt-shim/` with its own workspace and its own linker wrapper |
+| `user-mode/reactos-0.4.16/uf2fs.dll` | `i686-pc-windows-gnu` | the same binary, with five import descriptors' names rewritten in place by `scripts/phase-e/pe-rename-imports.py` |
+| `user-mode/reactos-0.4.16/{k32f2fs,wf2fs,f2fsshim}.dll` | `i686-pc-windows-gnu` | `i686-w64-mingw32-gcc -shared` against the `.def` files in `scripts/phase-e/` |
 
 Both driver images are checked by `scripts/check-driver-image.py`: native subsystem, `DriverEntry` as
 the entry point, every import naming `ntoskrnl.exe`, no user-mode DLL anywhere in the import table, and
 the `ntoskrnl` routines the crate declares all present.
 
+Both provider variants are checked by `scripts/pe-check-provider.py`, which parses the PE import and
+export directories of the files that ship:
+
+* the ReactOS 0.4.16 variant must import none of `kernel32.dll`, `ws2_32.dll`, `bcryptprimitives.dll` or
+  `api-ms-win-core-*`, and every function it imports from a shim must be exported by that shim (the
+  release prints the counts: 122 kernel32 names, 26 ws2 names, 3 apiset/bcrypt names, all covered);
+* the plain variant must still import the real DLLs (`--plain`), so it cannot be silently replaced by the
+  renamed one.
+
 ## Rebuilding this release
 
 ```sh
-./scripts/release.sh                     # → /media/BNG/relbuild/dist/f2fsnt-1.0.0{,.tar.gz}
+./scripts/release.sh                     # → /media/BNG/relbuild/dist/f2fsnt-1.0.1{,.tar.gz}
 OUT=/some/where ./scripts/release.sh     # a different output root
 ```
 
-`scripts/release.sh` reads the version from `Cargo.toml`, runs the gate, builds both driver images and
-`uf2fs.dll`, lays the tree out, and writes `SHA256SUMS`, `MANIFEST.txt` and the tarball.  It refuses to
-publish a tarball whose gate did not pass.  `SKIP_GATE=1` exists for iterating on the packaging and is
-not a release.
+`scripts/release.sh` reads the version from `Cargo.toml`, runs the gate, builds both driver images, both
+provider variants and the three shims, checks the two providers, lays the tree out, and writes
+`SHA256SUMS`, `MANIFEST.txt` and the tarball.  It refuses to publish a tarball whose gate did not pass or
+whose provider check failed.  `SKIP_GATE=1` exists for iterating on the packaging and is not a release.
 
 ## Verifying it
 
@@ -71,14 +91,22 @@ GATE PASS
 After unpacking, the binaries can be exercised without a VM:
 
 ```sh
-./bin/f2fsnt version                       # f2fsnt 1.0.0
+./bin/f2fsnt version                       # f2fsnt 1.0.1
 ./bin/f2fsnt info <image>                  # superblock, layout, checkpoint
 ./bin/f2fsnt check <image>                 # read-only consistency audit
 ./bin/f2format --size=64M /tmp/new.img     # the minimum size the formatter accepts
 ```
 
 `python3 scripts/check-driver-image.py driver-i686/f2fs.sys` is the image check the release build
-already ran; it is worth re-running if a driver comes from anywhere else.
+already ran; it is worth re-running if a driver comes from anywhere else.  The provider check is:
+
+```sh
+python3 scripts/pe-check-provider.py user-mode/uf2fs.dll --plain
+python3 scripts/pe-check-provider.py user-mode/reactos-0.4.16/uf2fs.dll \
+    --shim=k32f2fs.dll=user-mode/reactos-0.4.16/k32f2fs.dll \
+    --shim=wf2fs.dll=user-mode/reactos-0.4.16/wf2fs.dll \
+    --shim=f2fsshim.dll=user-mode/reactos-0.4.16/f2fsshim.dll
+```
 
 ## Limits
 
@@ -89,6 +117,11 @@ packaging detail; they are the state of the implementation.
   run on.  Windows 11 has not loaded it, and no Windows bring-up has been attempted beyond compiling and
   linking for the Microsoft ABI; `docs/windows11-bringup.md` is the checklist, not a result.  A kernel
   that could not be booted here is not a passing test.
+- **The ReactOS 0.4.16 provider depends on four files beyond itself.**  The renamed `uf2fs.dll` is only
+  loadable when `k32f2fs.dll`, `wf2fs.dll` and `f2fsshim.dll` are beside it in `system32/`; the plain
+  `user-mode/uf2fs.dll` is the NT 6+ build and needs none of them.  The shims are the same mechanism the
+  measurement medium used, not a portability layer, and `ProcessPrng` falls back to a PRNG (not a
+  claimed CSPRNG) when advapi32's `SystemFunction036` is unavailable.
 - **`uf2fs.dll` has never been loaded by a real `fmifs.dll`.**  It is an `fmifs` provider now
   (`ProcCount=2`, `Format` writing volumes both checkers accept, `Chkdsk` reporting 0/1/2), but the
   measured ABI is Wine's, no drive letter was ever formatted through it, no raw volume (`\\.\X:`) was

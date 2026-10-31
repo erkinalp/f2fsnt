@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "f2fs-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "f2fs-core",
  "f2fs-host",
@@ -13,11 +13,11 @@ dependencies = [
 
 [[package]]
 name = "f2fs-core"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "f2fs-host"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "f2fs-core",
  "f2fs-winvol",
@@ -25,14 +25,14 @@ dependencies = [
 
 [[package]]
 name = "f2fs-install"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "f2fs-core",
 ]
 
 [[package]]
 name = "f2fs-winvol"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "windows-sys",
 ]

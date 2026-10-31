@@ -3,8 +3,8 @@
 Notable changes to `f2fsnt`, an F2FS implementation for Windows NT / ReactOS written from scratch in Rust.
 
 The format is [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and the project follows
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html).  Version 1.0.0 is the first release, so no
-compatibility promise predates it.
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).  Version 1.0.0 is the first release and 1.0.1
+supersedes it before either was published, so no compatibility promise predates them.
 
 Entries are grouped by capability, not by commit.  Every claim here is either recorded with its
 measurement in [`STATUS.md`](STATUS.md) or backed by a commit that `git log` shows; the test totals are
@@ -12,6 +12,61 @@ from the gate run made for this release (`scripts/gate.sh`, which prints
 `TOTAL=465 HOST=44 WINVOL=6 CLI=40 NT=158`: 202 in `f2fs-core`, 44 in `f2fs-host`, 6 in `f2fs-winvol`,
 40 in `f2fs-cli`, 15 in `f2fs-install`, 158 in `f2fs-nt`).  What the release deliberately does **not**
 claim is in [`RELEASE.md`](RELEASE.md) and the "Limits worth knowing" section of `STATUS.md`.
+
+## [1.0.1] - 2026-10-31
+
+**1.0.0 was tagged and never released.**  The medium built from it booted and the live session then could not
+load the `uf2fs.dll` it shipped: the provider statically imported NT 6 entry points that ReactOS 0.4.16 does
+not export, and the loader refused the image before any of its code ran --
+
+```
+(ntdll/ldr/ldrpe.c:1034) Failed to snap kernel32.dll!CompareStringOrdinal for uf2fs.dll
+```
+
+-- with the wizard showing an **"Entry Point Not Found"** MessageBox.  The imports were
+`kernel32.dll!CompareStringOrdinal` (and twelve more NT 6 entry points), `ws2_32.dll!GetHostNameW`,
+`api-ms-win-core-synch-l1-2-0.dll` (the wait/wake pair) and `bcryptprimitives.dll!ProcessPrng`.  Nothing was
+pushed, so `v1.0.0` stays where it is and this release supersedes it.
+
+`f2fs.sys` is built from **unchanged source** -- the defective artefact was the provider, not the driver -- and
+both images still pass the same `check-driver-image.py` check with the same 47 `ntoskrnl` imports.  The driver's
+*file* hash does move, because Cargo feeds the package version into Rust's `-C metadata`: the i686 image here is
+`c391a89f…`, not 1.0.0's `ea9d6fa2…`.  That is measured rather than asserted -- rebuilding this tree with the
+workspace version set back to 1.0.0 reproduces `ea9d6fa2…` byte for byte -- and the medium's boot evidence was
+obtained with that 1.0.0 build.
+
+### Added
+
+- **`user-mode/reactos-0.4.16/`** -- the provider variant for a ReactOS 0.4.16 medium, built from this tree:
+  the same `uf2fs.dll` with its import descriptors renamed in place (`kernel32.dll` and `KERNEL32.dll` ->
+  `k32f2fs.dll`, `ws2_32.dll` -> `wf2fs.dll`, `api-ms-win-core-synch-l1-2-0.dll` and `bcryptprimitives.dll` ->
+  `f2fsshim.dll`), plus the three shims: `k32f2fs.dll` (109 forwarders to `KERNEL32` and implementations of the
+  13 NT 6 entry points), `wf2fs.dll` (25 forwarders to `WS2_32` and `GetHostNameW`) and `f2fsshim.dll`
+  (`WaitOnAddress`/`WakeByAddressSingle`/`WakeByAddressAll` over an address-keyed event table, and
+  `ProcessPrng` over advapi32's `SystemFunction036`).  A `README.md` in that directory says where the four files
+  go (`system32/`), why they exist, and that NT 6+ systems keep the plain provider.
+- **`scripts/pe-check-provider.py`** -- the check that makes this class of defect impossible to re-ship.  It
+  parses the PE import **and** export directories of the artefacts: the 0.4.16 variant may import none of
+  `kernel32.dll`, `ws2_32.dll`, `bcryptprimitives.dll` or `api-ms-win-core-*`, and every function it imports
+  from a shim must be exported by that shim.  `--plain` asserts the other direction: the NT 6+ provider must
+  still import the real DLLs, so the plain build cannot be silently replaced by the renamed one.
+- **`docs/reactos-0.4.16-uf2fs.md`** -- the same explanation as a document, with the build commands.
+
+### Changed
+
+- **`scripts/release.sh` builds and checks both provider variants**: the plain DLL for NT 6+, the renamed DLL
+  and its three shims for ReactOS 0.4.16, and it fails the release if either provider check fails.  The plain
+  DLL is not replaced or renamed.
+- The workspace version is `1.0.1` in `Cargo.toml` and both lockfiles; `f2fsnt version` and
+  `f2format --version` print `1.0.1`.
+- `RELEASE.md` and `README.md` describe the two variants and the new directory.
+
+### Fixed
+
+- **The ReactOS 0.4.16 provider now loads.**  The rename is the mechanism the measurement medium used
+  (`docs/vm-evidence.md`, "the provider now LOADS and RUNS on the image"), not a new one; what is new is that
+  the release builds it, ships it beside the plain DLL, and machine-checks the import and export tables before
+  the tarball is written.
 
 ## [1.0.0] - 2026-10-31
 

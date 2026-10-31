@@ -77,7 +77,8 @@ OUT=/some/where ./scripts/release.sh    # a different output root
 ```
 
 It reads the version from `Cargo.toml`, runs `scripts/gate.sh`, builds the host CLI, both kernel images
-through `scripts/build-driver.sh`, and `uf2fs.dll` from `nt-shim/`, then lays them out as
+through `scripts/build-driver.sh`, and both provider variants (plus the three shims) from `nt-shim/` and
+`scripts/phase-e/`, then lays them out as
 
 ```
 f2fsnt-<version>/
@@ -85,12 +86,22 @@ f2fsnt-<version>/
   bin/f2format
   driver-i686/f2fs.sys
   driver-x86_64/f2fs.sys
-  user-mode/uf2fs.dll
+  user-mode/uf2fs.dll                        (the NT 6+ provider)
+  user-mode/reactos-0.4.16/uf2fs.dll         (the ReactOS 0.4.16 provider, import names renamed)
+  user-mode/reactos-0.4.16/k32f2fs.dll
+  user-mode/reactos-0.4.16/wf2fs.dll
+  user-mode/reactos-0.4.16/f2fsshim.dll
+  user-mode/reactos-0.4.16/README.md
   docs/  README.md  STATUS.md  CHANGELOG.md  RELEASE.md  LICENSE  NOTICE
   SHA256SUMS  MANIFEST.txt
 ```
 
-with a `tar.gz` beside the tree.  `MANIFEST.txt` records the version, the commit and `git describe`, the
+Two provider variants ship on purpose: the plain `user-mode/uf2fs.dll` is the NT 6+ build and does not
+depend on the shims, while the `reactos-0.4.16/` directory carries the same provider with its import
+descriptors renamed plus the three shims that image needs.  `scripts/pe-check-provider.py` checks both (it
+parses the PE import and export tables) and the release fails if either is wrong.
+
+The tarball is written beside the tree.  `MANIFEST.txt` records the version, the commit and `git describe`, the
 build date and timezone, the rustc version, the target list, the gate summary line and every artifact's
 size.  The gate is where a release *starts* rather than ends: nothing is published from a run that did not
 print `GATE PASS`, and the notes quote that run's totals.
