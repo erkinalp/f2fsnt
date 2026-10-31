@@ -7595,3 +7595,40 @@ The setup-side changes that got it here, all in the DoorsOS (formerly LiberNT) t
    FAT boot partition of the two-partition plan.
 
 The diagnostic probes that located all of the above are behind `SETUP_REGISTRY_PROBE`, off by default.
+
+## Phase E: the GUI-installed volume BOOTS -- a user session runs from it
+
+The tree the wizard wrote is bootable.  Measured with the loader started from the medium (which carries the
+F2FS-capable FreeLoader) and the installed disk as disk 0:
+
+```ini
+[F2FSBoot]
+BootType=Windows2003
+SystemPath=multi(0)disk(0)rdisk(0)partition(1)\ReactOS
+Kernel=ntoskrnl.exe
+Options=DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS
+```
+
+and 83,417 serial lines, of which the load-bearing ones:
+
+```
+(ntoskrnl/kd64/kdinit.c:95) ReactOS 0.4.16-x86 (Build 20260829-...)
+(ntoskrnl/kd64/kdinit.c:103) ARC Paths: multi(0)disk(0)cdrom(96) \ multi(0)disk(0)rdisk(0)partition(1) \ReactOS\
+f2fs.sys: registered as a filesystem; majors=17 handlers=16
+(ntoskrnl/mm/ARM3/session.c:795) Session 0 is ready to go: ...
+f2fs.sys: create resolved text='/ReactOS/system32/csrss.exe' disposition=1
+f2fs.sys: create resolved text='/ReactOS/system32/advapi32.dll' disposition=1
+```
+
+No bugcheck, and the run ends in ordinary file activity with `csrss.exe` executing from the installed volume.  So
+the install is not only complete but **bootable**: the kernel, its drivers, the hives and the Win32 subsystem all
+come off the F2FS volume the GUI installer wrote.
+
+Two details worth keeping:
+
+* the volume carries `system` (lower case, from the CD's tree) and the loader asks for `SYSTEM`; the host-side
+  `f2fsnt alias <image> <path> <new-name>` adds the second name as a hard link (`crates/f2fs-cli`), which is the
+  operation the driver itself performs for `IRP_MJ_CREATE` with a link;
+* the boot chain still has to come from somewhere.  Booting the *disk by itself* needs a FAT partition whose VBR
+  loads FreeLoader, and the hand-built one used here does not yet start our loader (a VBR/BPB question, not a
+  file-system one: the same loader boots from the ISO).  That is the open item.

@@ -87,6 +87,22 @@ fn dispatch() -> CliResult<ExitCode> {
             f2fs_cli::cat(&device(0)?, &path_arg(1), &mut io::stdout())?;
             Ok(ExitCode::SUCCESS)
         }
+        // A second name for an existing file, which is what the boot fixture needs for a hive the loader
+        // asks for in another case.  Writable by design, like `install`.
+        "alias" => {
+            let path = pos
+                .get(0)
+                .ok_or_else(|| String::from("alias: a volume (image or device path) is required"))?;
+            let existing = pos
+                .get(1)
+                .ok_or_else(|| String::from("alias: the path to alias is required"))?;
+            let new_name = pos
+                .get(2)
+                .ok_or_else(|| String::from("alias: the new name is required"))?;
+            let dev = FileDevice::open(path, true)?;
+            f2fs_cli::alias(&dev, existing, new_name, &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
         "stat" => {
             f2fs_cli::stat(&device(0)?, &path_arg(1), &mut io::stdout())?;
             Ok(ExitCode::SUCCESS)

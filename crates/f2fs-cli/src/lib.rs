@@ -233,6 +233,35 @@ pub fn cat(dev: &dyn BlockDevice, path: &str, out: &mut dyn Write) -> CliResult<
 ///
 /// # Errors
 /// A missing path, or I/O.
+/// Adds a second name for an existing file, in the directory it already lives in.
+///
+/// This is the host-side tool the boot fixture needs: a ReactOS tree cloned off a CD carries `system` in
+/// `System32/config`, and a loader that asks for `SYSTEM` by exact case cannot find it.  A hard link gives the
+/// volume both names without copying 200 KiB, and it is the operation the driver itself performs when NT asks
+/// for one.
+pub fn alias(dev: &dyn BlockDevice, path: &str, new_name: &str, out: &mut dyn Write) -> CliResult<()> {
+    if new_name.is_empty() || new_name.len() > F2FS_NAME_LEN {
+        return Err(format!("alias: {new_name:?} is not a name this volume can hold").into());
+    }
+    // Resolve first, with the read-only view, so a bad path fails before anything is opened for writing.
+    let (ino, parent) = {
+        let fs = F2fs::mount(dev)?;
+        let inode = fs.lookup_path_ci(path)?;
+        let (dir, _name) = match path.rsplit_once('/') {
+            Some((dir, name)) if !name.is_empty() => (dir, name),
+            _ => return Err(format!("alias: {path:?} has no directory component").into()),
+        };
+        let dir = if dir.is_empty() { "/" } else { dir };
+        let parent = fs.lookup_path_ci(dir)?;
+        (inode.ino, parent.ino)
+    };
+    let mut writer = f2fs_core::Writer::open(dev)?;
+    writer.link(ino, parent, new_name.as_bytes())?;
+    writer.commit()?;
+    writeln!(out, "linked {path} as {new_name} (ino {ino}, parent {parent})")?;
+    Ok(())
+}
+
 pub fn stat(dev: &dyn BlockDevice, path: &str, out: &mut dyn Write) -> CliResult<()> {
     let fs = F2fs::mount(dev)?;
     let inode = fs.lookup_path(path)?;
