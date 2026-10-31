@@ -1,0 +1,135 @@
+# Phase E3: bootloader staging
+
+Phase E ended with two measured halves and one gap between them:
+
+* the GUI installer **writes a complete ReactOS system onto an F2FS volume** and flushes it cleanly
+  (`docs/vm-evidence.md`, "the install COMPLETES");
+* that volume **boots to a user session** when the loader is started from the medium (83,417 serial lines,
+  `Session 0 is ready`, `csrss.exe` from `/ReactOS/system32`).
+
+The gap is that the disk does not carry its own boot chain yet.  That is expected and planned for: f2fs's
+loader code is far more complex than FAT's, so the boot chain lives on a **small FAT partition** and the system
+root lives on the F2FS volume.  E3 is the staging: get the chain onto the disk, from our own build outputs,
+reproducibly.
+
+## Scope
+
+In scope: the MBR and VBR installation, the boot files on the FAT partition, the `freeldr.ini` that points at
+the F2FS system root, and the path that produces that layout (a host tool first, the setup afterwards).
+
+Out of scope: an F2FS VBR.  FreeLoader can *read* f2fs (`boot/freeldr/freeldr/lib/fs/f2fs.c`, measured in
+`docs/vm-evidence.md` "the loader reads a ReactOS root from F2FS"), but the first-stage sector that loads
+`freeldr.sys` stays FAT.  That is the design, not a limitation to remove in E3.
+
+## The evidence E3 starts from
+
+All of this is measured; none of it needs re-deriving.
+
+| fact | where it came from |
+| --- | --- |
+| FAT16 VBRs use CHS derived from the **BPB geometry**, and the BPB must match the BIOS (63 sectors/track, 16 heads on this QEMU) | `mkfs.vfat` defaults (32/2) gave `Ldr not found`; `-g 16/63` made the same image boot |
+| the working Phase-D fixture's layout is `reserved 4, FATs 2, FAT size 127, 512 root entries, 1 sector/cluster, hidden 2048` | `boot_fat.fat`'s BPB, compared field by field with ours |
+| the boot sector must **merge into** the partition's BPB, never replace it | `InstallBootCodeToFile`/`InstallFatBootCode`, `base/setup/lib/fsutil.c:452-486`: the new sector takes `OemName..BootCodeAndData` from the **original** sector |
+| `dosmbr.bin` is a whole sector and must be written **before** `fdisk`, which preserves bytes 0..439 and fills the table | a `dosmbr.bin` written after `fdisk` produced an empty partition table |
+| our `freeldr.sys` **does** start from the FAT VBR | it ran and showed "Unable to load second stage loader. Press any key" |
+| the second stage is `rosload.exe`, looked up as `<boot path>\rosload.exe` then `<boot path>\loader\rosload.exe` | `boot/freeldr/freeldr/freeldr.c:LoadRosload` |
+| the setup copies `\loader\freeldr.sys` and `\loader\rosload.exe` to the **system root** | `base/setup/lib/bootsup.c:848,860` |
+| the setup locks and **dismounts** the volume before installing boot code | `base/setup/lib/bootsup.c:InstallBootCodeToDisk` (needs `FSCTL_LOCK_VOLUME` and `FSCTL_DISMOUNT_VOLUME`, which this driver now answers with success -- commit `657b4c5`) |
+| the live medium was missing `AppPatch\drvmain.sdb`, which the loader reads | `f2fs.c` trace: `lookup of '\ReactOS\AppPatch\drvmain.sdb' failed`; the file is now on the medium and a fresh install carries it (ino 41) |
+| `rosload.exe` differs between builds: ours 326,923 B, the Phase-D fixture 384,435 B | file sizes; only ours is built from the current tree |
+
+## Design
+
+### Layout
+
+```
+disk 0  (small, e.g. 34 MiB)      disk 1  (the system)
++---------------------------+     +-----------------------------------+
+| MBR: dosmbr.bin           |     | partition 1: F2FS, type 0x83       |
+| p1 FAT16, active, 16 MiB  |     |   \ReactOS  (the installed tree)   |
+|   \freeldr.sys            |     +-----------------------------------+
+|   \rosload.exe            |
+|   \freeldr.ini            |
+|   VBR: fat.bin + p1's BPB |
++---------------------------+
+```
+
+`freeldr.ini` on the FAT partition:
+
+```ini
+[FREELOADER]
+DefaultOS=ReactOS
+TimeOut=3
+Debug=/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200
+
+[Operating Systems]
+ReactOS="ReactOS (F2FS system root)"
+
+[ReactOS]
+BootType=Windows2003
+SystemPath=multi(0)disk(0)rdisk(1)partition(1)\ReactOS
+Kernel=ntoskrnl.exe
+Options=DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS
+```
+
+The system disk stays separate because the FAT16 chain is documented to break above ~504 MiB of disk
+(`docs/vm-evidence.md`, Phase-D trap 2).  E3 will test whether a **single** 1.5 GB disk with a 16 MiB FAT
+partition also works once the geometry is right; if it does not, the two-disk shape is the product, exactly as
+planned.
+
+### Carriers, in the order E3 builds them
+
+1. **`f2fsnt stage-boot` (host tool).** Deterministic, host-testable, no guest in the loop.  It does what
+   `bootsup.c` does, byte for byte, without a running Windows: write the MBR code, make the FAT16 partition
+   (geometry, hidden sectors), copy `freeldr.sys`, `rosload.exe` and `freeldr.ini`, merge the VBR code into the
+   partition's BPB, then **read back** and verify each of those.
+2. **Setup-side staging.** Teach the install plan to put the boot chain on the FAT partition (the setup's own
+   `InstallBootManagerAndBootEntries` already does FAT: `bootsup.c:1962-1988`), so a GUI install produces a
+   self-booting two-partition disk in one pass.  This is where the unattended keys and the system-partition
+   choice come in.
+
+Doing (1) first is deliberate: it turns every rule above into an assertion, and then (2) can be judged against
+the same checks instead of against a screenshot.
+
+### Invariants (all enforced by `stage-boot`, all unit-tested)
+
+1. `dosmbr.bin` is written before the partition table, never after.
+2. A VBR is merged as `[0,3)` and `[0x3E,512)` from the source over the existing sector; the BPB (`OemName`
+   through `BootCodeAndData`) is the partition's own.
+3. The FAT16 BPB carries `hidden = partition start sector` and the geometry the BIOS reports for that disk.
+4. `freeldr.sys` and `rosload.exe` are the root entries the loader looks for, and `freeldr.ini` is the root
+   entry it reads.
+5. The `SystemPath` in `freeldr.ini` names the F2FS volume's partition number, and `Options=` carries the
+   kernel's slash-free form while `[FREELOADER] Debug=` carries the loader's slashed form.
+6. After writing, the tool reads the disk back: the partition table, the BPB, the directory entries, the VBR's
+   first bytes and the MBR code -- and fails loudly on any mismatch.
+
+## Work breakdown
+
+| step | what it delivers | acceptance |
+| --- | --- | --- |
+| **E3.1** second stage isolated | the loader reaches its second stage from the FAT partition: `rosload.exe` from **our** build at the root, loader `Debug=` output on COM1 | serial shows `Loading second stage loader '\rosload.exe'` and the boot continues past it |
+| **E3.2** `f2fsnt stage-boot` | the host tool and its unit tests (merge ranges, ordering, geometry, readback) | `cargo test -p f2fs-cli` covers the rules; the tool stages the fixture disk reproducibly |
+| **E3.3** disk boots by itself | `qemu -hda boot.img -hdb f2fs.img -boot c`, no CD attached | `Session 0 is ready` from the F2FS volume, in a log with the ARC path `rdisk(1)partition(1)` |
+| **E3.4** one disk or two? | the measured answer to the single-1.5 GB-disk question, with the geometry fixed | either a single-disk boot, or the two-disk shape recorded as the product with the reason |
+| **E3.5** setup produces it | the install path stages the chain itself (system partition = FAT) | a fresh unattended install leaves a disk that boots with no host staging step |
+| **E3.6** docs and limits | `docs/phase-e3-bootloader-staging.md` (this file) with the measured results; `docs/vm-runbook.md` trap list updated | the phase closes on the gate plus the serial evidence |
+
+E3.1 and E3.2 are independent and can run in parallel; E3.3 needs both; E3.5 needs E3.3's configuration.
+
+## Risks
+
+* **Second stage mismatch.** The Phase-D `ROSLOAD.EXE` is from a different build than our `freeldr.sys`; using
+  ours (`/home/erkinalp/libernt-build/boot/freeldr/freeldr/rosload.exe`) is the only configuration that can be
+  reproducible, and E3.1 is exactly the measurement that says whether it works.
+* **CHS vs LBA.** The VBR's own CHS math is the fragile part; every fixture in E3 must state the geometry it was
+  built with, or a `Ldr not found` result means nothing.
+* **Case.** f2fs is case sensitive; the loader asks for `System32\config\SYSTEM` while the cloned tree stores
+  `system32` and `system`.  `f2fsnt rename` and `f2fsnt alias` exist for this; if E3.3 needs them, the install
+  path has to produce the casing itself rather than rely on a host fix-up.
+
+## What closes E3
+
+A disk that was produced **from our own build outputs**, with **no CD attached**, boots into the ReactOS system
+root that the GUI installer wrote to F2FS, and reaches a user session; the whole chain is reproducible by one
+documented command, and the gate stays green.
