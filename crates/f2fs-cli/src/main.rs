@@ -91,7 +91,7 @@ fn dispatch() -> CliResult<ExitCode> {
         // asks for in another case.  Writable by design, like `install`.
         "alias" => {
             let path = pos
-                .get(0)
+                .first()
                 .ok_or_else(|| String::from("alias: a volume (image or device path) is required"))?;
             let existing = pos
                 .get(1)
