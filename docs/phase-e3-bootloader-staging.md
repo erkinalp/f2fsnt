@@ -123,21 +123,34 @@ built for the wrong shape.
 | 34 MiB disk, one 16 MiB FAT16 partition, our loader + ini | **the loader runs** (its own message appears on screen) |
 | 1.5 GiB disk, one 16 MiB FAT16 partition at 2048, the same partition image | VBR runs, **`Ldr not found`** |
 | 1.5 GiB disk, only a 32 MiB FAT16 partition | VBR runs, **`Ldr not found`** |
-| 1.5 GiB disk, 64 MiB **FAT32** partition, `fat32.bin` merged at 0x5A | the VBR does not reach the loader at all (nothing after "Booting from Hard Disk...") |
+| 1.5 GiB disk, 64 MiB **FAT32** partition, `fat32.bin` merged at 0x5A (first sector only) | the VBR does not reach the loader at all (nothing after "Booting from Hard Disk...") -- `fat32.bin` is 1024 bytes: boot sector **and** backup, plus FSInfo |
+| 1.5 GiB disk, 16 MiB FAT16 with the BPB geometry **255 heads / 63 sectors** | **it boots**: kernel banner, `ARC Paths: ... partition(2) \ReactOS\`, `f2fs.sys registered`, `Session 0 is ready to go` |
 
-The BIOS reports the same geometry for both disks (`heads 16, sectors/track 63`; 69 cylinders on the small disk,
-3120 on the big one), and the small disk's partition image moved unchanged to the big disk still fails -- so the
-variable is **disk size**, not the filesystem, the geometry field or the partition offset.  That is the Phase-D
-trap, now isolated to the VBR rather than to the loader.
+Surface geometry from the BIOS (`int 13h AH=48h`) is `16 heads / 63 sectors` on both disks, so the geometry
+field looked right -- and the small disk's partition image, moved unchanged to the big disk, still failed.  The
+variable was **disk size**, and the missing piece turned out to be the **translation**: above roughly 504 MiB
+the BIOS translates CHS calls with 255 heads, so a BPB that says 16 heads makes the VBR's own CHS reads land on
+the wrong sectors.  Setting the BPB geometry to `255 heads / 63 sectors per track` -- the geometry the BIOS
+actually uses for those calls -- makes the *same* fixture boot:
 
-Consequences for the plan:
+```
+(ntoskrnl/kd64/kdinit.c:95) ReactOS 0.4.16-x86 (Build 20260829-0.4.16-release-0-g822e864)
+(ntoskrnl/kd64/kdinit.c:103) ARC Paths: multi(0)disk(0)rdisk(0)partition(1) \ multi(0)disk(0)rdisk(0)partition(2) \ReactOS\
+f2fs.sys: registered as a filesystem; majors=17 handlers=16
+(ntoskrnl/mm/ARM3/session.c:795) Session 0 is ready to go: 0xBF7F0000 0xAF079000, 2899 0xB1FD6E00
+```
 
-* **the measured-working shape is the two-disk one** (small FAT boot disk + F2FS system disk).  It is what E3.1,
-  E3.2 and E3.3 are built against.
-* the one-disk shape needs VBR work that is its own increment: for FAT32 that means writing **both** sectors of
-  `fat32.bin` (it is 1024 bytes: the boot sector and its backup) and the FSInfo sector, which the fixture above
-  did not do; for FAT16 it means understanding why the same sector boots at 34 MiB and not at 1.5 GiB.  Both are
-  inside E3.4, but neither is allowed to block E3.1-E3.3.
+**So no two-disk stage is needed.**  The one-disk shape is what E3 builds, and the rule is:
+
+> the FAT BPB's geometry must be the geometry the BIOS uses for its CHS calls -- `16/63` on a small disk,
+> `255/63` above the translation threshold (~504 MiB).
+
+The whole fixture is one command now: `scripts/one-disk-boot-fixture.sh <disk.img> <f2fs-partition.img>` writes the
+MBR, the 16 MiB FAT16 partition with our `freeldr.sys` and `rosload.exe`, the merged VBR and the F2FS partition
+(8 seconds, deterministic), and `scripts/fatput.py` is the mtools-free FAT16/FAT32 writer it uses.
+
+This also answers E3.1: with the geometry right, **our own** `freeldr.sys` (269,312 B) and `rosload.exe`
+(326,923 B) carry the boot -- the Phase-D pair is not needed.
 
 ## UEFI: what the tree has, and what our build ships
 
@@ -157,10 +170,10 @@ staging becomes its own increment, it reuses that partition and replaces the VBR
 
 | step | what it delivers | acceptance |
 | --- | --- | --- |
-| **E3.1** second stage isolated | the loader reaches its second stage from the FAT partition: `rosload.exe` from **our** build at the root, loader `Debug=` output on COM1 | serial shows `Loading second stage loader '\rosload.exe'` and the boot continues past it |
+| **E3.1** second stage isolated | **done**: our `freeldr.sys` + our `rosload.exe` boot the installed F2FS root | `Session 0 is ready` on the one-disk fixture |
 | **E3.2** `f2fsnt stage-boot` | the host tool and its unit tests (merge ranges, ordering, geometry, readback) | `cargo test -p f2fs-cli` covers the rules; the tool stages the fixture disk reproducibly |
 | **E3.3** disk boots by itself | `qemu -hda boot.img -hdb f2fs.img -boot c`, no CD attached | `Session 0 is ready` from the F2FS volume, in a log with the ARC path `rdisk(1)partition(1)` |
-| **E3.4** one disk or two? | the measured answer to the single-1.5 GB-disk question, with the geometry fixed | either a single-disk boot, or the two-disk shape recorded as the product with the reason |
+| **E3.4** one disk or two? | **done**: one disk, with the BPB geometry set to the BIOS's translated geometry | single-disk boot to a session; the two-disk shape is not needed |
 | **E3.5** setup produces it | the install path stages the chain itself (system partition = FAT) | a fresh unattended install leaves a disk that boots with no host staging step |
 | **E3.6** docs and limits | `docs/phase-e3-bootloader-staging.md` (this file) with the measured results; `docs/vm-runbook.md` trap list updated | the phase closes on the gate plus the serial evidence |
 
