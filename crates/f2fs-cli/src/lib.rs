@@ -262,6 +262,33 @@ pub fn alias(dev: &dyn BlockDevice, path: &str, new_name: &str, out: &mut dyn Wr
     Ok(())
 }
 
+/// Renames an entry inside the directory it lives in.
+///
+/// A ReactOS tree cloned off a CD carries the source tree's case (`system32`), while the loader that reads an F2FS
+/// root asks for `System32`; f2fs is case sensitive, so the tree has to carry the case the loader uses.  Renaming
+/// a directory is the one operation a hard link cannot stand in for.
+pub fn rename(dev: &dyn BlockDevice, path: &str, new_name: &str, out: &mut dyn Write) -> CliResult<()> {
+    if new_name.is_empty() || new_name.len() > F2FS_NAME_LEN {
+        return Err(format!("rename: {new_name:?} is not a name this volume can hold").into());
+    }
+    let (parent, old_name) = {
+        let fs = F2fs::mount(dev)?;
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((dir, name)) if !name.is_empty() => (dir, name),
+            _ => return Err(format!("rename: {path:?} has no directory component").into()),
+        };
+        let dir = if dir.is_empty() { "/" } else { dir };
+        let parent = fs.lookup_path_ci(dir)?;
+        let _ = fs.lookup_path_ci(path)?;
+        (parent.ino, name.to_owned())
+    };
+    let mut writer = f2fs_core::Writer::open(dev)?;
+    writer.rename(parent, old_name.as_bytes(), parent, new_name.as_bytes())?;
+    writer.commit()?;
+    writeln!(out, "renamed {old_name} -> {new_name} in ino {parent}")?;
+    Ok(())
+}
+
 pub fn stat(dev: &dyn BlockDevice, path: &str, out: &mut dyn Write) -> CliResult<()> {
     let fs = F2fs::mount(dev)?;
     let inode = fs.lookup_path(path)?;

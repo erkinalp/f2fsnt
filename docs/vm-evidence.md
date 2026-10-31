@@ -7632,3 +7632,30 @@ Two details worth keeping:
 * the boot chain still has to come from somewhere.  Booting the *disk by itself* needs a FAT partition whose VBR
   loads FreeLoader, and the hand-built one used here does not yet start our loader (a VBR/BPB question, not a
   file-system one: the same loader boots from the ISO).  That is the open item.
+
+### The FAT boot chain, measured piece by piece
+
+The installed volume boots when the loader is started from the medium; making a **disk boot by itself** needs
+a FAT partition whose VBR starts FreeLoader, and the measurements below say exactly where that stands.  All of
+them used the same 34 MiB boot disk (MBR code from `dosmbr.bin`, one active FAT16 partition at sector 2048) with
+the installed F2FS volume as disk 1.
+
+| what was tried | result |
+|---|---|
+| `mkfs.vfat` defaults (sectors/track 32, heads 2), VBR from `fat.bin` | VBR runs, answers `Ldr not found` -- the BPB geometry does not match the BIOS's (63/16), so its CHS math reads the wrong sectors |
+| `-g 16/63 -s 1 -R 4 -r 512` (the geometry the working Phase-D fixture has: 4 reserved, 127 FAT sectors, 512 root entries, 1 sector/cluster) | the FS is byte-comparable with that fixture and 7z reads it; our loader now starts |
+| writing `fat.bin` over the whole boot sector | wrong: `fat.bin` carries its own BPB, so the volume stops matching its FAT. Merge **only the code** (bytes 0..2 and 0x3E..511) and keep the BPB mkfs wrote |
+| writing `dosmbr.bin` after `fdisk` | wrong: `dosmbr.bin` is a whole sector and wipes the partition table. Write it first, then let `fdisk` fill the table, which preserves the code in bytes 0..439 |
+| our own `freeldr.sys` alone on the FAT partition | the loader starts and says **"Unable to load second stage loader. Press any key"** |
+| the same, plus `rosload.exe` at the root | no message, no serial output |
+
+So the loader image is fine and the missing piece is the **second stage**: `freeldr.c:LoadRosload` opens
+`<boot path>\rosload.exe` and falls back to `loader\rosload.exe`, and the ReactOS `ROSLOAD.EXE` (the NT loader
+proper, 384,435 bytes in the Phase-D fixture) is what it wants.  With `rosload.exe` present the boot produced
+neither the message nor serial trace, which is the next thing to isolate: the loader's own `Debug=` output is
+the clue that is missing, and `[FREELOADER] Debug=/DEBUG /DEBUGPORT=COM1 /BAUDRATE=115200` is in the ini that
+the partition carries.
+
+Two helpers came out of this round and stay: `f2fsnt alias` and `f2fsnt rename` (both write, both in
+`crates/f2fs-cli`), the first for a hive the loader asks for in another case, the second for a directory whose
+case the loader fixes (`system32` -> `System32`).

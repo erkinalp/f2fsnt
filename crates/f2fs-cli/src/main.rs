@@ -103,6 +103,21 @@ fn dispatch() -> CliResult<ExitCode> {
             f2fs_cli::alias(&dev, existing, new_name, &mut io::stdout())?;
             Ok(ExitCode::SUCCESS)
         }
+        // Renaming inside one directory: what a case-sensitive tree needs when the loader asks for another case.
+        "rename" => {
+            let path = pos
+                .first()
+                .ok_or_else(|| String::from("rename: a volume (image or device path) is required"))?;
+            let existing = pos
+                .get(1)
+                .ok_or_else(|| String::from("rename: the path to rename is required"))?;
+            let new_name = pos
+                .get(2)
+                .ok_or_else(|| String::from("rename: the new name is required"))?;
+            let dev = FileDevice::open(path, true)?;
+            f2fs_cli::rename(&dev, existing, new_name, &mut io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
         "stat" => {
             f2fs_cli::stat(&device(0)?, &path_arg(1), &mut io::stdout())?;
             Ok(ExitCode::SUCCESS)
