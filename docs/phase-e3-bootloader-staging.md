@@ -42,19 +42,21 @@ All of this is measured; none of it needs re-deriving.
 
 ### Layout
 
+Decided for E3: **one disk**, a 16 MiB FAT boot partition first and the F2FS system root second.
+
 ```
-disk 0  (small, e.g. 34 MiB)      disk 1  (the system)
-+---------------------------+     +-----------------------------------+
-| MBR: dosmbr.bin           |     | partition 1: F2FS, type 0x83       |
-| p1 FAT16, active, 16 MiB  |     |   \ReactOS  (the installed tree)   |
-|   \freeldr.sys            |     +-----------------------------------+
-|   \rosload.exe            |
-|   \freeldr.ini            |
-|   VBR: fat.bin + p1's BPB |
-+---------------------------+
+one disk (1.5 GiB)
++------------------------------------------------+
+| MBR: dosmbr.bin                                |
+| p1  FAT16, 16 MiB, active, at sector 2048      |
+|       \freeldr.sys   \rosload.exe              |
+|       \freeldr.ini   VBR: fat.bin + p1's BPB    |
+| p2  F2FS, type 0x83                            |
+|       \ReactOS  (the tree the installer wrote) |
++------------------------------------------------+
 ```
 
-`freeldr.ini` on the FAT partition:
+`freeldr.ini` on the FAT partition (the system root is the same disk's second partition):
 
 ```ini
 [FREELOADER]
@@ -67,15 +69,21 @@ ReactOS="ReactOS (F2FS system root)"
 
 [ReactOS]
 BootType=Windows2003
-SystemPath=multi(0)disk(0)rdisk(1)partition(1)\ReactOS
+SystemPath=multi(0)disk(0)rdisk(0)partition(2)\ReactOS
 Kernel=ntoskrnl.exe
 Options=DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS
 ```
 
-The system disk stays separate because the FAT16 chain is documented to break above ~504 MiB of disk
-(`docs/vm-evidence.md`, Phase-D trap 2).  E3 will test whether a **single** 1.5 GB disk with a 16 MiB FAT
-partition also works once the geometry is right; if it does not, the two-disk shape is the product, exactly as
-planned.
+The FAT16 chain is documented to break above ~504 MiB of disk (`docs/vm-evidence.md`, Phase-D trap 2), and
+every earlier single-disk attempt here failed -- but those attempts also had the wrong BPB geometry, so the
+trap was never isolated.  **E3.4 therefore runs first in substance:** with the geometry taken from what the BIOS
+reports for a 1.5 GiB disk, does the FAT partition boot?  If it does, the one-disk shape above is the product;
+if it does not, the fallback is the Phase-D two-disk shape (small FAT boot disk, F2FS system disk), which is
+measured working.
+
+Artefacts: `freeldr.sys` and `rosload.exe` come from **our** build
+(`libernt-build/boot/freeldr/freeldr/{freeldr.sys,rosload.exe}`); the Phase-D pair (339,968 / 384,435 bytes) is
+kept as a documented fallback, not as the shipped configuration.
 
 ### Carriers, in the order E3 builds them
 
@@ -103,6 +111,47 @@ the same checks instead of against a screenshot.
    kernel's slash-free form while `[FREELOADER] Debug=` carries the loader's slashed form.
 6. After writing, the tool reads the disk back: the partition table, the BPB, the directory entries, the VBR's
    first bytes and the MBR code -- and fails loudly on any mismatch.
+
+## E3.4 measured first: the one-disk question
+
+The decision above says one disk.  Before writing any tool, the question "does a FAT boot partition on a
+1.5 GiB disk start the loader at all?" was put to the machine, because if the answer is no the tool would be
+built for the wrong shape.
+
+| fixture | result |
+| --- | --- |
+| 34 MiB disk, one 16 MiB FAT16 partition, our loader + ini | **the loader runs** (its own message appears on screen) |
+| 1.5 GiB disk, one 16 MiB FAT16 partition at 2048, the same partition image | VBR runs, **`Ldr not found`** |
+| 1.5 GiB disk, only a 32 MiB FAT16 partition | VBR runs, **`Ldr not found`** |
+| 1.5 GiB disk, 64 MiB **FAT32** partition, `fat32.bin` merged at 0x5A | the VBR does not reach the loader at all (nothing after "Booting from Hard Disk...") |
+
+The BIOS reports the same geometry for both disks (`heads 16, sectors/track 63`; 69 cylinders on the small disk,
+3120 on the big one), and the small disk's partition image moved unchanged to the big disk still fails -- so the
+variable is **disk size**, not the filesystem, the geometry field or the partition offset.  That is the Phase-D
+trap, now isolated to the VBR rather than to the loader.
+
+Consequences for the plan:
+
+* **the measured-working shape is the two-disk one** (small FAT boot disk + F2FS system disk).  It is what E3.1,
+  E3.2 and E3.3 are built against.
+* the one-disk shape needs VBR work that is its own increment: for FAT32 that means writing **both** sectors of
+  `fat32.bin` (it is 1024 bytes: the boot sector and its backup) and the FSInfo sector, which the fixture above
+  did not do; for FAT16 it means understanding why the same sector boots at 34 MiB and not at 1.5 GiB.  Both are
+  inside E3.4, but neither is allowed to block E3.1-E3.3.
+
+## UEFI: what the tree has, and what our build ships
+
+The DoorsOS tree **does** carry a UEFI FreeLoader: `boot/freeldr/freeldr/uefi.cmake` plus
+`boot/freeldr/freeldr/arch/uefi/` with `i386`, `amd64`, `arm64` and `riscv64` back-ends (the loader's UEFI work,
+copyright 2023 Justin Miller).  Our build ships **none of it**: the build is configured `ARCH=i386 SARCH=pc`, and
+the UEFI loader is selected through a `BOOTLOADER_UEFI` target property
+(`sdk/cmake/CMakeMacros.cmake:1079`), which no target in this configuration sets.  So a UEFI install is not a
+matter of copying a file -- it needs the EFI loader built and its loader-block path validated against the
+0.4.16-based kernel we boot.
+
+The layout in this plan is already ESP-shaped: a FAT partition first, the system root behind it.  When UEFI
+staging becomes its own increment, it reuses that partition and replaces the VBR with
+`\EFI\BOOT\BOOTIA32.EFI`; nothing about the F2FS side changes.
 
 ## Work breakdown
 
