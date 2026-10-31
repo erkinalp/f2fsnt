@@ -112,22 +112,44 @@ Honest limits:
 * **The one remaining cache-manager item is an optimisation, not a capability**: the fast-io read/write
   entries are published (the kernel asserts they exist for a cached handle) but return FALSE, so the IRP
   path serves the cache.  Only that path is measured.
-* **Phase E (in progress, measured): the F2FS-capable live medium.**  A ReactOS **Live CD** / LiberNT
-  **Live DVD** that boots from ISO, runs the GUI, creates a partition in its partition manager, and installs
-  into an **F2FS root**.  Measured so far: the 0.4.16 BootCD boots to the ReactOS LiveCD window; with a disk
-  attached its partition manager lists the disk and offers Create/Format; its "Create and Format Partition"
-  dialog offers **only Not Formatted / FAT / FAT32** (`base/setup/lib/bootsup.c:1899`), so F2FS has to be
-  registered in the setup code; a medium that carries `f2fs.sys` + `uf2fs.dll` and the matching
-  `txtsetup.sif` entries boots and is built by `docs/phase-e-medium.md`'s recipe; and the wizard's own binary
-  (`i386/reactos.exe`) has been identified, rebuilt from this tree with F2FS as the planned system file
-  system, and driven headless through QMP input.  Two measured blockers remain for a GUI install that writes
-  F2FS: the rebuilt wizard's disk list renders no rows in this revision (the disk APIs themselves answer:
-  one disk, `Partition0` opens, geometry/SCSI/MBR reads succeed), and the **live session cannot load a
-  driver** (`OpenSCManager` -> `ERROR_PATH_NOT_FOUND`, `NtLoadDriver` -> `0x61` for every image path), so a
-  volume formatted as F2FS cannot be mounted to receive the installation -- it needs a live-hive boot entry
-  or an offline writer.  What is already proven for the boot half is Phase D: a GUI-installed ReactOS tree,
-  copied onto an F2FS volume, boots to a user session.
-* **Next frontier: Phase D, the boot.**  The loader side is already green -- `contrib/freeldr-f2fs/` reads
+* **Phase E is CLOSED AND MEASURED (2026-10-31).**  A ReactOS **Live CD** / LiberNT **Live DVD** boots from
+  ISO, runs the GUI, and installs **through the GUI installer into an F2FS root partition**; the disk it
+  leaves behind **reboots into that F2FS root by itself** and reaches a user session.  In the order the
+  measurements were needed: the medium carries `f2fs.sys` + `uf2fs.dll` and the matching `txtsetup.sif`
+  entries (`docs/phase-e-medium.md`); the wizard formats the destination **with F2FS** (`10 20 f5 f2`,
+  `fsck.f2fs` clean), mounts it (`f2fs.sys: root open: mounted`) and copies the whole system (1,230-1,232
+  creates; `system32` 830 entries, `config` 6, `drivers` 108); the registry phase passes without
+  `NtSaveKeyEx` (hives kept from the copy, an empty `[HiveInfs.Fresh]`, an unattended language default, and
+  the second stage's `ERROR_ALREADY_EXISTS` accepted as the clone-install success case); the volume is
+  flushed and marked clean (`f2fs.sys: clean shutdown; volume marked clean`, host `fsck.f2fs -f` all
+  `[Ok..]`); and the installed system boots from the disk with nothing attached -- `ARC Paths: ...
+  partition(2) \ReactOS\`, `f2fs.sys registered`, `Session 0 is ready to go` (133,173 serial lines).
+* **Substage E2 (Transactions)** closed the durability-granularity gap the installer exposed: the write-back
+  session publishes at a budget (4 MiB or half the main area, whichever is smaller) that is consulted only
+  *between* requests, so an aborted install leaves the tree that had already been published instead of an
+  empty root.  Measured with the guest killed mid-copy: 830 entries under `system32`, `fsck` clean.
+* **Substage E3 (bootloader staging)** closed Phase E's last gap.  Its rule cost the most to find: the boot
+  chain lives on a **16 MiB FAT16 partition** (f2fs's loader code is far more complex than FAT's, which is
+  the design), and its BPB must carry **the geometry the BIOS uses for CHS calls** -- `16/63` below about
+  504 MiB and `255/63` above, because above that the BIOS translates CHS with 255 heads and the VBR's own
+  reads otherwise land on the wrong sectors.  Also measured: `dosmbr.bin` must be written before the
+  partition table exists; a VBR is merged as `[0,3)` plus `[0x3E,512)` over the partition's own BPB; hidden
+  sectors are the partition start; the loader needs `rosload.exe` as its second stage; and `Options=` is
+  parsed by the kernel, whose tokens are bare (`/FASTDETECT` produced a silently undiagnosable boot).
+  Tooling: `f2fsnt stage-boot` (its rules are thirteen host tests, and its read-back names any wrong field)
+  with `scripts/one-disk-boot-fixture.sh` as a wrapper.  The **installer stages the chain itself** -- its
+  plan already picks the FAT partition as the system partition (`E3_SYSPART_TRACE: install partition 2 on
+  disk 0, system partition 1 on disk 0`) -- so one unattended GUI install ends with a disk that boots with
+  nothing attached.  Honest limits: FAT32 staging is not implemented (`fat32.bin` is boot sector *and*
+  backup plus FSInfo; only the first sector was ever merged, which is why that fixture never reached the
+  loader), and UEFI staging is a separate increment (the tree carries `arch/uefi` for four architectures,
+  but this build produces no `.efi`).
+* **Next frontier: the Windows-side surface that is left.**  The cache-manager fast-io entries are published
+  but return FALSE, so only the IRP path is measured; the encryption feature is parked in `git stash@{0}`
+  (f2fs `ENCRYPT`, the `c` context xattr, `F2FS_ENCRYPT_FL`, `FILE_ATTRIBUTE_ENCRYPTED`, a `user.$EFS`
+  mapping) until the user asks for it; and the FAT32/UEFI staging increments above are the boot-side work
+  that remains.  None of them blocks the install path any more.
+* **Phase D (closed): the boot.**  The loader side is already green -- `contrib/freeldr-f2fs/` reads
   F2FS and the harness's Phase-2 journeys 09, 10, 11, 12, 13, 14, 15 and 17 all pass (10 passed, 0 pending
   when rebuilt from the PR branch).  With sections in place the reason a system root could not live on F2FS
   is gone: `smss.exe` is an image section, and image sections now load from the volume.  **That chain is now
