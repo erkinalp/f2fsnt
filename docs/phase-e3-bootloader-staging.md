@@ -195,3 +195,34 @@ E3.1 and E3.2 are independent and can run in parallel; E3.3 needs both; E3.5 nee
 A disk that was produced **from our own build outputs**, with **no CD attached**, boots into the ReactOS system
 root that the GUI installer wrote to F2FS, and reaches a user session; the whole chain is reproducible by one
 documented command, and the gate stays green.
+
+## Task list
+
+Kept here so the work cannot drift; each line is done only when its acceptance line is measured.
+
+- [ ] **E3.2.1** rules as pure functions in `f2fs-cli`: `geometry_for(disk_bytes)`, `merge_vbr(partition_sector,
+      vbr)`, `write_mbr_code`, FAT16 root-entry placement for an 8.3 name.  *Acceptance:* the functions exist and
+      are reachable from a test without touching a disk.
+- [ ] **E3.2.2** unit tests: geometry picks `16/63` below the translation threshold and `255/63` above it; the VBR
+      merge keeps the partition's BPB byte for byte and takes `[0,3)` + `[0x3E,512)` from the source; the MBR
+      write touches only the first 440 bytes; an 8.3 name is upper-cased and split correctly.  *Acceptance:*
+      `cargo test -p f2fs-cli` covers all four, and each test fails if its rule is inverted.
+- [ ] **E3.2.3** `f2fsnt stage-boot <disk.img> --f2fs=<part.img> --freeldr=<f> --rosload=<r> --ini=<i>`: writes the
+      MBR code, the 16 MiB FAT16 partition, the three boot files, the merged VBR and the F2FS partition.
+      *Acceptance:* one command turns a bare disk image plus a system partition into the fixture that boots.
+- [ ] **E3.2.4** read-back verification in the same command: partition table, BPB geometry and hidden sectors, the
+      three directory entries, the VBR's first bytes, the MBR code.  *Acceptance:* a tampered field makes it exit
+      non-zero and name the field.
+- [ ] **E3.2.5** CLI integration test: stage a scratch disk, verify clean, flip one byte, verify fails and names the
+      field.  *Acceptance:* part of the normal test run, not a manual step.
+- [ ] **E3.2.6** `scripts/one-disk-boot-fixture.sh` becomes a thin wrapper over `f2fsnt stage-boot`; the duplicate
+      logic is deleted.  *Acceptance:* the script and the tool produce byte-identical disks for the same inputs.
+- [ ] **E3.3** boot the staged disk twice, each in a fresh VM, no CD attached.  *Acceptance:* both serial logs reach
+      `Session 0 is ready to go` and name `partition(2) \ReactOS\` as the system root.
+- [ ] **E3.5** the setup stages the chain itself: an unattended install leaves a disk that boots with no host step.
+      *Acceptance:* one VM run installs, then that disk boots to a session with no fixture script in between.
+- [ ] **E3.6** close the phase: this document updated with the measured results, `docs/vm-runbook.md` traps updated,
+      the FAT32 caveat (dual-sector VBR + FSInfo) and the UEFI increment recorded, gate green, commit local only.
+
+Standing constraints for every line above: measure on the guest or on the image, never claim from reasoning;
+the gate must be green before each commit; commits stay local (nothing is pushed); docs carry the honest limits.
