@@ -1,1 +1,0 @@
-qemu-system-i386: -drive file=reactos.img,format=raw,media=disk,if=ide,index=0: Could not open 'reactos.img': No such file or directory

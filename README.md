@@ -66,6 +66,38 @@ scripts/e2e/f2fs-boot.sh all --boot-files <dir with FREELDR.SYS and ROSLOAD.EXE>
 It will tell you if that build is older than the driver sources, because judging a stale build is how
 it once reported two false failures.
 
+## Release build
+
+`scripts/release.sh` produces the release tree and tarball, and it will not produce one whose gate did not
+pass:
+
+```sh
+./scripts/release.sh                    # -> /media/BNG/relbuild/dist/f2fsnt-<version>{,.tar.gz}
+OUT=/some/where ./scripts/release.sh    # a different output root
+```
+
+It reads the version from `Cargo.toml`, runs `scripts/gate.sh`, builds the host CLI, both kernel images
+through `scripts/build-driver.sh`, and `uf2fs.dll` from `nt-shim/`, then lays them out as
+
+```
+f2fsnt-<version>/
+  bin/f2fsnt
+  bin/f2format
+  driver-i686/f2fs.sys
+  driver-x86_64/f2fs.sys
+  user-mode/uf2fs.dll
+  docs/  README.md  STATUS.md  CHANGELOG.md  RELEASE.md  LICENSE  NOTICE
+  SHA256SUMS  MANIFEST.txt
+```
+
+with a `tar.gz` beside the tree.  `MANIFEST.txt` records the version, the commit and `git describe`, the
+build date and timezone, the rustc version, the target list, the gate summary line and every artifact's
+size.  The gate is where a release *starts* rather than ends: nothing is published from a run that did not
+print `GATE PASS`, and the notes quote that run's totals.
+
+What ships, which targets are built, how to verify the result, and -- more importantly -- what it
+deliberately does not do: [RELEASE.md](RELEASE.md).
+
 ## Status
 
 **The core is complete for what it claims.**  Format, checksums, superblock,
@@ -96,7 +128,7 @@ accessors rather than `#[repr(C)]` field lists because the headers align
 individual members -- `QueryFile.FileInformationClass` sits at 16, not 12 -- and
 Rust aligns a whole structure rather than a member.
 
-`majors.rs` documents **17 majors: 13 `Implemented`, 2 `Delegating`, 2 `Scaffold`**, with 15 handlers
+`majors.rs` documents **17 majors: 14 `Implemented`, 2 `Delegating`, 1 `Scaffold`**, with 16 handlers
 installed; the documented states and the installed handlers are checked against each other in both
 directions, so neither can drift ahead of the other.  A test asserts the volume does **not** advertise
 `FILE_PERSISTENT_ACLS`, because the security descriptor is enforced on the two security majors only and
@@ -112,9 +144,9 @@ not selectable -- see `docs/roadmap.md` for why that is deliberate).
 buffer protocol, with the scan position kept on the **handle** -- without which a
 caller's enumeration restarts and never ends.
 
-Both driver images link: x86-64 through the gate (17 `ntoskrnl` imports, `DRIVER IMAGE OK`), and i386
-through `scripts/build-driver.sh i686` (765021 bytes, `machine=0x14c`, `subsystem=1`, the same 17
-imports).  What remains unverified on the NT side is **a write surviving a remount**.
+Both driver images link: x86-64 through the gate (47 `ntoskrnl` imports, `DRIVER IMAGE OK`), and i386
+through `OPT_LEVEL=0 scripts/build-driver.sh i686` (1,270,471 bytes, `machine=0x14c`, `subsystem=1`, the
+same 47 imports -- `-O0` because above `-O1` the optimiser drops `IoCompleteRequest`).  What remains unverified on the NT side is **a write surviving a remount**.
 
 "Nothing has run on Windows" is still true, and it is the one sentence here that has survived every
 revision: the driver runs on ReactOS, and the x86-64 image is also compile-verified and linked in release

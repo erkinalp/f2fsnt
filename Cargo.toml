@@ -11,7 +11,7 @@ members = [
 default-members = ["crates/f2fs-core", "crates/f2fs-host", "crates/f2fs-cli", "crates/f2fs-install"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-2.0-only"

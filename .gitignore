@@ -10,3 +10,10 @@
 # Python bytecode from the torture tools
 __pycache__/
 *.pyc
+
+# QEMU leftovers: the monitor socket and redirected console output are per-run files, not inputs
+*.sock
+qemu-*.out
+
+# Release output, when someone points OUT at the repository itself
+/dist/

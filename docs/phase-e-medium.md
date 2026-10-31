@@ -78,14 +78,82 @@ F2FS registration lives in `diskpage.c`: `PlanSystemVolumeFormat()` plans the sy
 that used to hardcode `L"FAT32"`/`L"NTFS"` for the system volume now goes through it.  The name reaches fmifs,
 which loads the provider from `system32` -- `uf2fs.dll`.
 
-## 5. Current blockers (measured, not guessed)
+## 5. How the two blockers closed (measured)
 
-* The rebuilt wizard's disk list shows **no rows** and Next stays disabled, although
-  `NtQuerySystemInformation(SystemDeviceInformation)` reports one disk, `\Device\Harddisk0\Partition0` opens, and
-  the geometry/SCSI/MBR reads succeed.
-* The live session **cannot load a driver**: `OpenSCManagerW` fails with `ERROR_PATH_NOT_FOUND` (no SCM) and
-  `NtLoadDriver` answers `0x61` for every image path tried.  So a volume formatted as F2FS cannot be mounted to
-  receive the installation; that needs a live-hive `Services\f2fs` entry (boot-time load) or an offline writer.
+Both items that stood here were closed after this document was written, and each closing has a measurement
+behind it -- a blocker removed without one is just an edited paragraph.
 
-The boot half is already proven (Phase D): a GUI-installed tree copied onto an F2FS volume boots to a user
-session.
+**The disk list.**  The page showed no rows while the disk APIs were fine:
+`NtQuerySystemInformation(SystemDeviceInformation)` reported one disk, `\Device\Harddisk0\Partition0`
+opened, and the geometry/SCSI/MBR reads succeeded -- so it was a regression in that revision's list view,
+not in disk enumeration.  The same page also had an ordering defect that the unattended path hit: it drew
+its list before the partitions existed, so `SelectRegion` matched no row, the page never advanced and the
+install stopped at **zero creates**.  The split now calls `RedrawDiskList` after it creates the pair
+(`E4_UNATTEND_LAYOUT`), and the measured E4 run went on to install 1,230 files.
+
+**The driver load.**  `0x00000061` was not a missing file: it is `STATUS_PRIVILEGE_NOT_HELD` with its
+severity bits dropped, because `NtLoadDriver` requires `SeLoadDriverPrivilege` and the setup had never
+enabled it.  With `AdjustTokenPrivileges(SeLoadDriverPrivilege)` in place the answer became the one that
+mattered:
+
+```
+\SystemRoot\system32\drivers\f2fs.sys     -> 0xc000010e   STATUS_IMAGE_ALREADY_LOADED
+\??\C:\reactos\system32\drivers\f2fs.sys  -> 0xc000011f
+```
+
+`STATUS_IMAGE_ALREADY_LOADED` means the kernel had **already loaded `f2fs.sys` at boot** from the hive's
+`Services\f2fs` entry (`Start=1`, `Type=2`, `Group = "Boot File System"`, `ImagePath =
+system32\drivers\f2fs.sys` -- the shape `ntfs.sys` uses), so the live session does not need a run-time
+load at all.  `Device present: no` is expected at that point: `\Device\F2fsVolume<N>` is created by
+`IRP_MN_MOUNT_VOLUME`, which only runs when a volume is claimed.
+
+**With both closed, Phase E measured end to end.**  A live medium carrying `f2fs.sys` and `uf2fs.dll`
+formats the destination with F2FS through the provider, mounts it (`f2fs.sys: root open: mounted`), copies
+the whole system (1,230-1,232 creates; `system32` 830 entries), gets through the registry phase, and marks
+the volume clean (`f2fs.sys: clean shutdown; volume marked clean`).  The disk that install leaves behind
+then reboots **with no medium attached** and reaches a user session (`ARC Paths: ... partition(2)
+\ReactOS\`, `f2fs.sys registered`, `Session 0 is ready to go`); `STATUS.md`'s Phase E section and
+`docs/vm-evidence.md` hold the transcripts and the numbers.
+
+The boot half was already proven in Phase D (a GUI-installed tree copied onto an F2FS volume boots to a
+user session); Phase E is the same property produced by the installer instead of by hand.
+
+## 6. Unattended seeds: `BootPartitionSize`
+
+An unattended seed can now describe the whole layout, including the boot partition, on a disk that carries
+nothing but MBR code.  The key is read from `[Unattend]`:
+
+| key | unit | meaning |
+| --- | --- | --- |
+| `BootPartitionSize` | MiB | size of the FAT boot partition the installer creates **ahead of** the install partition |
+
+When it is present the installer creates two partitions, not one: the FAT boot partition first, the F2FS
+system root second.  It formats the FAT one with the name `FAT` (not `FAT16`: fmifs maps `FAT` and `FAT32`
+onto the MBR types and rejects anything else), marks it **active** in the MBR, and records it as the
+*system* partition -- which is what puts the boot chain there while the system root stays on F2FS.  With a
+16 MiB partition that is FAT16 and the MBR type is `0x04`.  When the key is absent the installer seeds
+**16 MiB / FAT16 (`0x04`)** for the same case, so a bare disk still gets a bootable partition rather than
+an unbootable system volume.
+
+A complete seed is one paragraph of an unattend file; this is the one the E4 measurement used:
+
+```ini
+[Unattend]
+DestinationDiskNumber = 0
+DestinationPartitionNumber = 2
+AutoPartition = 1
+BootPartitionSize = 16          ; MiB, FAT, created ahead of the install partition
+```
+
+On a disk with nothing but MBR code, one run of that seed produced a 16 MiB FAT16 partition at sector 2048
+(`p1 start=2048 size=32728 type=04 bootable`) and the F2FS root at sector 34776 (`p2 start=34776
+size=3110940 type=83`); it staged `freeldr.sys` (our build), `rosload.exe`, a generated `freeldr.ini`
+with `SystemPath=...partition(2)\ReactOS`, `BOOTSECT.OLD` and `mbr.old` on the first, and installed 1,230
+files into the second before `f2fs.sys: clean shutdown; volume marked clean`.  That disk then boots with no
+medium attached.  The trace lines to look for are
+`E4_UNATTEND_LAYOUT: boot partition 0 (16 MiB, FAT, active), install partition 0` and
+`E3_SYSPART_TRACE: install partition 2 on disk 0, system partition 1 on disk 0`.
+
+Two limits of this key, both measured rather than assumed: the **wizard** parses it, so it needs a medium
+built from the LiberNT tree (section 4 above) -- it is not a key this repository's tools read; and the FAT
+partition it creates is booted by the **BIOS** chain only, with UEFI staging a separate increment.
