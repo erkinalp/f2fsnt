@@ -219,10 +219,36 @@ Kept here so the work cannot drift; each line is done only when its acceptance l
       logic is deleted.  *Acceptance:* the script and the tool produce byte-identical disks for the same inputs.
 - [x] **E3.3** boot the staged disk twice, each in a fresh VM, no CD attached.  *Acceptance:* both serial logs reach
       `Session 0 is ready to go` and name `partition(2) \ReactOS\` as the system root.
-- [ ] **E3.5** the setup stages the chain itself: an unattended install leaves a disk that boots with no host step.
+- [x] **E3.5** the setup stages the chain itself: an unattended install leaves a disk that boots with no host step.
       *Acceptance:* one VM run installs, then that disk boots to a session with no fixture script in between.
 - [ ] **E3.6** close the phase: this document updated with the measured results, `docs/vm-runbook.md` traps updated,
       the FAT32 caveat (dual-sector VBR + FSInfo) and the UEFI increment recorded, gate green, commit local only.
+
+### What E3.5 measured: the setup stages the chain itself
+
+The install plan already treats the FAT partition as the **system** partition; what was missing was the kernel's
+option syntax.  `bootsup.c` wrote `OsLoadOptions = L"/FASTDETECT"`, and `Options=` is parsed by the *kernel*,
+whose tokens are bare -- the slash form is the loader's `[FREELOADER] Debug=` syntax.  With `FASTDETECT` (and,
+on a debug build, the serial channel) the disk the setup staged boots by itself:
+
+```
+(ntoskrnl/kd64/kdinit.c:103) ARC Paths: multi(0)disk(0)rdisk(0)partition(1) \ multi(0)disk(0)rdisk(0)partition(2) \ReactOS\
+f2fs.sys: registered as a filesystem; majors=17 handlers=16
+(ntoskrnl/mm/ARM3/session.c:795) Session 0 is ready to go: 0xBF7F0000 0xAEFBE000, 28e9 0xB1FACE00
+```
+
+133,173 serial lines, no CD attached, no host staging step: one unattended GUI install, then that disk boots to a
+user session from the F2FS root.
+
+The wizard's own trace of the choice, from the same install:
+
+```
+E3_SYSPART_TRACE: install partition 2 on disk 0, system partition 1 on disk 0
+```
+
+and the boot partition it wrote: `freeldr.sys` (269,312 -- our build's loader), `rosload.exe`, `freeldr.ini` with
+`SystemPath=multi(0)disk(0)rdisk(0)partition(2)\ReactOS`, `BOOTSECT.OLD` and `mbr.old` as the backups the setup
+takes before replacing those sectors.
 
 ### What E3.2 and E3.3 measured
 
