@@ -12,6 +12,7 @@
 
 
 pub mod format;
+pub mod stage;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

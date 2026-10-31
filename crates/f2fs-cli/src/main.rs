@@ -87,6 +87,40 @@ fn dispatch() -> CliResult<ExitCode> {
             f2fs_cli::cat(&device(0)?, &path_arg(1), &mut io::stdout())?;
             Ok(ExitCode::SUCCESS)
         }
+        // Staging the boot chain onto a disk: the MBR, the FAT16 boot partition with the loader, and the F2FS
+        // system partition behind it, then a read-back of everything it just wrote.
+        "stage-boot" => {
+            let value = |name: &str| -> Option<String> {
+                flags
+                    .iter()
+                    .find_map(|f| f.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+                    .map(str::to_owned)
+            };
+            let disk = pos
+                .first()
+                .ok_or_else(|| String::from("stage-boot: a disk image (to create or verify) is required"))?;
+            let f2fs = value("--f2fs")
+                .ok_or_else(|| String::from("stage-boot: --f2fs=<f2fs-partition.image> is required"))?;
+            let loader_dir = value("--loader-dir")
+                .ok_or_else(|| String::from("stage-boot: --loader-dir=<build/boot/freeldr> is required"))?;
+            let ini = value("--ini");
+            let size = match value("--size") {
+                Some(v) => v
+                    .parse::<u64>()
+                    .map_err(|_| format!("stage-boot: --size={v} is not a byte count"))?,
+                None => f2fs_cli::stage::DEFAULT_DISK_BYTES,
+            };
+            let code = f2fs_cli::stage::run(
+                std::path::Path::new(disk),
+                std::path::Path::new(&f2fs),
+                std::path::Path::new(&loader_dir),
+                ini.as_deref().map(std::path::Path::new),
+                size,
+                flags.contains(&"--verify-only"),
+                &mut io::stdout(),
+            )?;
+            Ok(ExitCode::from(code))
+        }
         // A second name for an existing file, which is what the boot fixture needs for a hive the loader
         // asks for in another case.  Writable by design, like `install`.
         "alias" => {
