@@ -7872,7 +7872,9 @@ power IRQ arrives (the stack is fastfat's, not this driver's), so the F2FS volum
 boot-time repair reconciles it and the boot proceeds.  And the first-boot device install is slow under this
 host (2 % in four minutes), so "the desktop" is not yet re-measured after the HAL fix.
 
-**What is still open.**  The last measured screen of that first boot is the device-install page:
+**What is still open.**  A second boot of the same disk reproduces it: the device-install page comes back
+at 0 % and does not move (`q2.png`), so it is deterministic rather than a one-off.  The last measured screen
+of the first boot is the device-install page:
 "Installing devices" 0 % then 2 %, QEMU at ~108 % CPU, unchanged for thirty minutes (`b5.png` in the run
 directory).  A trace-instrumented boot of the same install (the driver rebuilt with `request-trace`, the
 volume rebuilt with `sload.f2fs`, `DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS` appended to the same
