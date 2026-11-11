@@ -7817,3 +7817,57 @@ The same driver answers directory-change notification (`ReadDirectoryChangesW` c
 `FILE_NOTIFY_INFORMATION`, `FILE_ACTION_ADDED`, `a.txt`) and derives 8.3 names at runtime (`dir /x` shows
 `LONGFI~1.TXT`, `type C:\LONGFI~1.TXT` reads the long file, and `FileAlternateNameInformation` answers
 `LONGFI~1.TXT`), with no bytes added to the on-disk format.
+
+## 2026-11-12: the installed boot was a HAL pair, not a loader hang
+
+The 2026-11-10 round ended with the installed system "hanging at the TianoCore logo": OVMF started
+Boot0001/0002, the screen never changed, QEMU spun at ~100 %, and COM1 carried no kernel line.  It was
+recorded as a FreeLoader UEFI problem.  It was not.
+
+**The measurement that named it.**  The kernel prints a bugcheck to COM1 whether or not the kernel was built
+for debugging; what it needs is the serial channel named in the boot options.  Adding
+`DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS` to the installed `freeldr.ini` and booting the same disk with
+`-enable-kvm` printed, within seconds:
+
+```
+*** Fatal System Error: 0x00000079
+                       (0x00000002,0x00000000,0x00000002,0x00000000)
+Backtrace: #00 ntoskrnl.exe+0xa1bc5  #01 hal.dll+0x9238d  #02 ntoskrnl.exe+0x43ca22 ...
+```
+
+`0x79` is `MISMATCHED_HAL`, and `hal/halx86/generic/halinit.c:121` raises it as
+`KeBugCheckEx(MISMATCHED_HAL, 2, Prcb->BuildType, HalpBuildType, 0)`: the kernel's `BuildType` was **0**
+(the free multiprocessor kernel `ntkrnlmp.exe`) and the HAL's was **2** (`PRCB_BUILD_UNIPROCESSOR`, the
+free uniprocessor `hal.dll`).  The bugcheck runs before any video mode is set, so the last frame on screen is
+the firmware's logo -- exactly the "hang" that was measured.
+
+**Why the installer booted and the installed system did not.**  The medium's own root `freeldr.ini` names the
+HAL: `Options=/KERNEL=ntkrnlmp.exe /HAL=halmacpi.dll /FASTDETECT /MININT ...`.  The template that the setup
+copies to the installed volume (`boot/bootdata/preinstall.ini`) named only the kernel, so FreeLoader picked a
+HAL by machine type and chose the uniprocessor one.
+
+**The fix** is in the LiberNT tree, commit `ae2e52c877`:
+
+```ini
+Options=/KERNEL=ntkrnlmp.exe /HAL=halmacpi.dll /FASTDETECT /KDWATCHDOG=0
+```
+
+**Proof, end to end on the medium.**  The template was patched in the *working* medium (`usit-medium.iso`) by
+writing the new `loader/freeldr.ini` into its existing 343-byte ISO extent (a remaster with xorriso changed
+the ISO layout enough that the medium's UEFI bootmgr could no longer find `\EFI\LiberNT\Boot\winload.efi`, so
+the file was replaced in place).  A fresh install on a 1.5 GB GPT disk then produced an ESP whose
+`freeldr.ini` carries the HAL line, and the first boot of that disk, with no medium attached:
+
+| point | observation |
+| --- | --- |
+| FreeLoader | `f2fs: mounted device 0, root ino 3`, then "Loading boot drivers..." |
+| kernel | no `0x79`; the boot splash paints and animates |
+| smss | "The system will now check the file system." then "Loading your personal settings" (winlogon) |
+| first boot | "Installing devices 0 %" -- the documented first-boot device install |
+
+Screenshots: `b1.png` (loader), `b2.png` (winlogon), `b3.png`/`b4.png` (device install).
+
+**Two honest limits.**  The install's final shutdown still bugchecks `0x139` in `fastfat.sys` when the
+power IRQ arrives (the stack is fastfat's, not this driver's), so the F2FS volume is left dirty; the
+boot-time repair reconciles it and the boot proceeds.  And the first-boot device install is slow under this
+host (2 % in four minutes), so "the desktop" is not yet re-measured after the HAL fix.
