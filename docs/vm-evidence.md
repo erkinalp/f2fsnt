@@ -7871,3 +7871,15 @@ Screenshots: `b1.png` (loader), `b2.png` (winlogon), `b3.png`/`b4.png` (device i
 power IRQ arrives (the stack is fastfat's, not this driver's), so the F2FS volume is left dirty; the
 boot-time repair reconciles it and the boot proceeds.  And the first-boot device install is slow under this
 host (2 % in four minutes), so "the desktop" is not yet re-measured after the HAL fix.
+
+**What is still open.**  The last measured screen of that first boot is the device-install page:
+"Installing devices" 0 % then 2 %, QEMU at ~108 % CPU, unchanged for thirty minutes (`b5.png` in the run
+directory).  A trace-instrumented boot of the same install (the driver rebuilt with `request-trace`, the
+volume rebuilt with `sload.f2fs`, `DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS` appended to the same
+`Options=` line) reaches winlogon, loads `user32.dll` (ino 1463, 1,671,235 bytes) and `win32k.sys`
+(ino 1490, 2,137,513 bytes), then raises winlogon's own `0xC000021A` hard error
+(`base/system/winlogon/winlogon.c:464`) after opening `imm32.dll` and `nfs41_np.dll`.  Every FSD request
+before it is a **completed** read (the trace's last line is `read: done`), so this is the session manager's
+next step, not a request this driver left pending.  The trace also shows the kernel's boot log and crash-dump
+paths sending `FSCTL_GET_RETRIEVAL_POINTERS` (`0x90073`), which this driver answers
+`STATUS_INVALID_DEVICE_REQUEST`; that is the dump writer reacting, not a cause.
