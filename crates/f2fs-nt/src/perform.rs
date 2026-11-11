@@ -2127,6 +2127,37 @@ pub(crate) fn commit_pending(state: &mut crate::context::DeviceState) -> core::r
     Ok(())
 }
 
+/// **A dismount is the volume's last acknowledged request, so it writes the clean claim.**
+///
+/// `FSCTL_DISMOUNT_VOLUME` asks the file system to take the volume out of service.  What makes that
+/// request meaningful is what happens to a machine that dies afterwards: the next mount reads the
+/// checkpoint's `CP_UMOUNT_FLAG`, and a driver that acknowledged the dismount without setting it turns
+/// a clean bye into a crash.  Measured on an installed volume: the setup dismounts the F2FS volume
+/// before staging the boot chain, the machine then bugchecks in `fastfat` on the way down, and the
+/// volume was left dirty -- so the first boot ran a consistency check that a clean dismount would
+/// have skipped.
+///
+/// The order is the same as [`flush`]'s: publish the session, then the checkpoint, then the device.
+/// The mount is kept, because the mount manager may hand the volume back; a later write simply makes
+/// it dirty again, which is what a written-to volume is.
+///
+/// # Errors
+/// The mapped status when the volume is not mounted or the commit fails.
+pub(crate) fn dismount(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
+    let _held = crate::gate::enter();
+    if state.volume.mount.is_none() {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
+    // One writer at a time: the shared writer must go before `clean_shutdown` opens its own.
+    commit_pending(state)?;
+    let dev = {
+        let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+        Mount::device_of(mount)
+    };
+    clean_shutdown(dev)?;
+    Ok(())
+}
+
 /// Whether an operation's effect has to reach a checkpoint before the request returns.
 ///
 /// This is the write-back design decision, made explicit per call site rather than left to the mode:
@@ -3544,6 +3575,34 @@ mod tests {
             "four megabytes retired at least one segment (before {before}, after {})",
             state.volume.facts.available_units
         );
+    }
+
+    /// **A dismount owes the next boot a clean checkpoint.**  The setup dismounts the volume before
+    /// staging the boot chain; acknowledging that without writing `CP_UMOUNT_FLAG` leaves a volume that
+    /// was cleanly taken out of service looking crashed to the next mount.
+    #[test]
+    fn a_dismount_leaves_a_clean_checkpoint() {
+        use f2fs_core::checkpoint::Checkpoint;
+        use f2fs_core::superblock::Superblock;
+
+        let mut state = state();
+        create(&mut state, "/dismounted.txt", create::FILE_CREATED, Step::Create, 0)
+            .expect("create");
+        {
+            // Mark it the way a mount does; the fixture's own commits are clean.
+            let dev = Mount::device_of(state.volume.mount.as_ref().expect("mounted"));
+            Writer::open(dev).expect("open").checkpoint(false).expect("mark dirty");
+            let sb = Superblock::read(dev).expect("superblock");
+            let before = Checkpoint::read(dev, &sb).expect("checkpoint");
+            assert!(!before.is_umount(), "a written-to volume is dirty before the dismount");
+        }
+
+        dismount(&mut state).expect("dismount");
+
+        let dev = Mount::device_of(state.volume.mount.as_ref().expect("mounted"));
+        let sb = Superblock::read(dev).expect("superblock");
+        let after = Checkpoint::read(dev, &sb).expect("checkpoint");
+        assert!(after.is_umount(), "the dismount wrote the clean claim the next boot reads");
     }
 
     /// The arithmetic a volume query answers with, isolated: whole segments, and the **live** count is

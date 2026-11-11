@@ -2864,9 +2864,26 @@ unsafe fn serve_fsctl(
         // **A volume lock succeeds.**  The setup's boot-code step locks the volume before it writes a boot sector,
         // and refusing it (the old `STATUS_INVALID_DEVICE_REQUEST`) ended that step with `0xc0000010`.  This driver
         // already serialises every request through one gate, so the promise the lock asks for is one it keeps.
-        fsctl::Answer::LockVolume | fsctl::Answer::UnlockVolume | fsctl::Answer::DismountVolume => {
+        fsctl::Answer::LockVolume | fsctl::Answer::UnlockVolume => {
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
             ffi::STATUS_SUCCESS
+        }
+        // **A dismount takes the volume out of service, so it owes the next boot a clean checkpoint.**
+        // The setup sends this before it stages boot code and reboots; acknowledging it without writing
+        // the clean bit is how an installed volume ended up dirty even though every request it served
+        // had been acknowledged (measured: the install's final shutdown bugchecks in fastfat, and the
+        // next boot then runs a check on a volume whose own driver had already said goodbye).
+        fsctl::Answer::DismountVolume => {
+            let Some(state) = (unsafe { device_state_of(device) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            match crate::perform::dismount(state) {
+                Ok(()) => {
+                    irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+                    ffi::STATUS_SUCCESS
+                }
+                Err(status) => unsafe { fail(irp, status) },
+            }
         }
         // **Retrim is where the Optimize button meets the allocator.**  `FSCTL_FILE_LEVEL_TRIM`
         // names file ranges, but this is a log-structured volume: a range is not the unit discard
