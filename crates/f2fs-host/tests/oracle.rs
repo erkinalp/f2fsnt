@@ -984,6 +984,109 @@ fn a_sparse_file_past_the_indirect_levels_is_accepted_by_fsck_f2fs() {
     );
 }
 
+/// The acceptance test for **compaction**: churn strands live blocks in a segment, compaction moves
+/// them out and frees the segment, and `fsck.f2fs` -- an implementation that knows nothing about
+/// this code -- must still accept the volume.  Our own reader agreeing would only prove the model is
+/// mirrored; this is the half that can fail for the right reason.
+#[test]
+fn a_compacted_volume_is_accepted_by_fsck_f2fs() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-compacted.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    // 171 three-block files fill the first data segment.  One block is rewritten (it moves to the
+    // next segment), then all but two of the files are deleted: the segment keeps a handful of live
+    // blocks, which is the state a compaction exists for.
+    let content = vec![0x5Au8; 3 * 4096];
+    #[cfg(target_os = "linux")]
+    let mut host_blocks_before = 0u64;
+    let mut inos = Vec::new();
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        for i in 0..171u32 {
+            let name = format!("f{i:03}");
+            inos.push(w.create_file(3, name.as_bytes(), &content).expect("create"));
+        }
+        w.commit().expect("commit");
+        w.write_at(inos[0], 0, &[0xA5u8; 4096]).expect("rewrite one block");
+        for i in 1..169u32 {
+            let name = format!("f{i:03}");
+            w.unlink(3, name.as_bytes()).expect("unlink");
+        }
+        w.commit().expect("commit");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            host_blocks_before = std::fs::metadata(&image).expect("metadata").blocks();
+        }
+        let before = w.counters().free_segments;
+        let report = w.compact(4).expect("compact");
+        assert!(report.reclaimed(), "a segment must be reclaimed: {report:?}");
+        assert!(report.free_segments_after > before, "free segments rose: {report:?}");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    // **A discard only counts if the device acts on it.**  The host image is a file, so the
+    // measurable effect of `compact`'s discard is that the freed segment became a hole: fewer
+    // allocated 512-byte blocks, not a shorter file (`KEEP_SIZE`).  A 2 MiB segment is 4096 of
+    // those units; half of it is the margin for the blocks compaction itself moved in.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = std::fs::metadata(&image).expect("metadata").blocks();
+        assert!(
+            after + 2048 < host_blocks_before,
+            "the freed segment must be a hole: {host_blocks_before} -> {after} host blocks"
+        );
+    }
+
+    // The survivors are byte-exact through our reader, including the block that moved.
+    {
+        let fs = F2fs::mount(&dev).expect("mount");
+        let f0 = inode_at(&fs, "f000");
+        let mut buf = vec![0u8; content.len()];
+        let n = fs.read(&f0, 0, &mut buf).expect("read f000");
+        assert_eq!(n, content.len());
+        assert_eq!(&buf[..4096], &[0xA5u8; 4096], "the block compaction moved");
+        assert_eq!(&buf[4096..], &content[4096..], "and the blocks it left behind");
+        for name in ["f169", "f170"] {
+            let inode = inode_at(&fs, name);
+            let mut later = vec![0u8; content.len()];
+            let n = fs.read(&inode, 0, &mut later).expect("read");
+            assert_eq!(n, content.len(), "{name}");
+            assert_eq!(later, content, "{name} must be byte-exact");
+        }
+    }
+
+    if std::env::var("F2FSNT_KEEP_IMAGE").is_ok() {
+        eprintln!("KEEPING {image:?} for inspection");
+        return;
+    }
+    let Ok(out) = Command::new("fsck.f2fs").arg("-f").arg(&image).output() else {
+        eprintln!("SKIP: f2fs-tools not installed");
+        return;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("--- fsck.f2fs on a compacted volume ---\n{text}");
+    assert!(!text.contains("[Not Ok"), "fsck.f2fs rejected the compacted volume:\n{text}");
+    assert!(!text.to_ascii_lowercase().contains("fail"), "fsck.f2fs reported a failure:\n{text}");
+    assert!(
+        text.contains("valid_block_count matching with CP"),
+        "fsck.f2fs did not reach its CP cross-check:\n{text}"
+    );
+}
+
 /// A bare `mkfs.f2fs` volume used to be refused outright -- it keeps its first NAT and SIT updates in the
 /// checkpoint's journals, so the SIT area reads all zeros while the checkpoint counts two blocks.  Those
 /// journals are replayed now, which is what makes a freshly formatted drive open; see
@@ -3200,6 +3303,7 @@ fn the_volume_facts_come_from_the_reference_superblock() {
         total_units: sb.geometry.block_count,
         available_units: u64::from(sit.free_segment_count())
             * u64::from(sb.geometry.blocks_per_seg),
+        units_per_segment: sb.geometry.blocks_per_seg,
         sectors_per_unit: 8,
         bytes_per_sector: 512,
         device_type: 7,
@@ -3636,4 +3740,61 @@ fn a_deferred_write_reads_back_on_an_mkfs_volume() {
     let n = view.read(&inode, 0, &mut buf).expect("read through the view");
     let first = buf[..n].iter().zip(payload.iter()).position(|(a, b)| a != b);
     assert_eq!((n, first), (4096, None), "an mkfs volume must behave like any other");
+}
+
+/// **The orphan area survives an independent checker.**  A name removed while its inode is still
+/// wanted goes to the checkpoint's orphan list; the next open frees it and clears the list, and
+/// `fsck.f2fs` must accept the volume at both points.
+#[test]
+fn an_orphan_area_is_accepted_by_fsck_f2fs() {
+    let dir = oracle_dir().join("img");
+    std::fs::create_dir_all(&dir).expect("img dir");
+    let image = dir.join("f2fs-orphan.img");
+    {
+        let f = std::fs::File::create(&image).expect("create image");
+        f.set_len(64 << 20).expect("size the image");
+    }
+    let dev = FileDevice::open(&image, true).expect("open writable");
+    f2fs_core::format(&dev, &f2fs_core::FormatOptions::default()).expect("format");
+
+    let ino;
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        ino = w.create_file(3, b"pending.bin", &vec![0xA5u8; 8192]).expect("create");
+        w.commit().expect("commit");
+        assert_eq!(w.unlink_open(3, b"pending.bin").expect("unlink"), ino);
+        w.commit().expect("commit");
+    }
+    // The writer is gone without a clean shutdown; the orphan list is the only record of the inode.
+    dev.flush().expect("flush");
+
+    let out = Command::new("fsck.f2fs")
+        .arg("-f")
+        .arg(&image)
+        .output()
+        .expect("run fsck.f2fs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("[Not Ok"), "fsck rejected the pending orphan:\n{text}");
+
+    // The next open replays: the inode is freed and the commit clears the area from the layout.
+    {
+        let mut w = f2fs_core::Writer::open(&dev).expect("writer");
+        w.commit().expect("commit");
+    }
+    dev.flush().expect("flush");
+
+    let out = Command::new("fsck.f2fs")
+        .arg("-f")
+        .arg(&image)
+        .output()
+        .expect("run fsck.f2fs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("[Not Ok"), "fsck rejected the cleared orphan area:\n{text}");
+    let fs = f2fs_core::F2fs::mount(&dev).expect("mount");
+    let root = fs.inode(3).expect("root");
+    assert_eq!(
+        fs.lookup(&root, b"pending.bin", false).expect("lookup"),
+        None,
+        "the name is gone"
+    );
 }

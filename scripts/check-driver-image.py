@@ -52,7 +52,9 @@ def cstring(data, offset):
     return data[offset:end].decode("ascii", "replace")
 
 
-MACHINES = {0x8664: "x86_64", 0x014C: "i686"}
+# PE COFF machine types this project builds.  ARM64 (0xAA64) is PE32+ like x86-64: 64-bit code, 64-bit
+# pointers, and no stdcall decoration, so the entry symbol is the plain `DriverEntry`.
+MACHINES = {0x8664: "x86_64", 0x014C: "i686", 0xAA64: "aarch64"}
 
 
 def parse(data):
@@ -128,7 +130,7 @@ def main():
     # says which.  The first version demanded PE32+ and so called a correct i386 image broken.
     if info["machine"] not in MACHINES:
         problems.append(f"unexpected machine {info['machine']:#x}")
-    if info["plus"] != (info["machine"] == 0x8664):
+    if info["plus"] != (info["machine"] in (0x8664, 0xAA64)):
         problems.append(f"machine {info['machine']:#x} with PE32+={info['plus']}")
     if info["subsystem"] != IMAGE_SUBSYSTEM_NATIVE:
         problems.append(f"subsystem is {info['subsystem']}, not native (1)")

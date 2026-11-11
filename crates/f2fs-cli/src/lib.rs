@@ -1217,6 +1217,39 @@ mod tests {
         assert_eq!(problems, 0, "a hard link is not a problem:\n{}", text(&out));
     }
 
+    /// `--verify` means "install **and** verify"; `--verify-only` means "do not touch the image".
+    ///
+    /// The flag used to be read the other way round, so the documented `install --verify` skipped the
+    /// install and then failed to mount a file nobody had written -- which reads as a broken verifier
+    /// rather than as a flag that did not do what its own usage line said.
+    #[test]
+    fn verify_only_does_not_write_and_verify_does() {
+        let dir = std::env::temp_dir().join(format!("f2fsnt-verify-flag-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("payload")).unwrap();
+        std::fs::write(dir.join("payload/one.txt"), b"one\n").unwrap();
+        let payload = dir.join("payload");
+
+        // verify-only on an image that was never installed: it must not install, and it must say why.
+        let blank = dir.join("blank.img");
+        let f = std::fs::File::create(&blank).unwrap();
+        f.set_len(256 << 20).unwrap();
+        drop(f);
+        let mut out = Vec::new();
+        let err = install(&blank, &payload, None, None, true, &mut out)
+            .expect_err("verify-only cannot mount an image it did not write");
+        assert!(
+            err.to_string().contains("verification could not run"),
+            "unexpected error: {err}"
+        );
+
+        // install + verify: the same image is written and every check holds.
+        let mut out = Vec::new();
+        install(&blank, &payload, None, None, false, &mut out).expect("the install succeeds");
+        assert!(text(&out).contains("verified: every check held"), "{}", text(&out));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn text(out: &[u8]) -> String {
         String::from_utf8_lossy(out).into_owned()
     }

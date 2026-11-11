@@ -36,7 +36,7 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, FsError, Result};
 use crate::layout::{
-    F2fsCheckpoint, F2fsExtraInfo, F2fsNatEntry, F2fsSitEntry, NatJournalEntry, SitJournalEntry,
+    F2FS_ORPHANS_PER_BLOCK, F2fsCheckpoint, F2fsOrphanBlock, F2fsExtraInfo, F2fsNatEntry, F2fsSitEntry, NatJournalEntry, SitJournalEntry,
     BLK_SIZE, CP_CHKSUM_OFFSET, CP_COMPACT_SUM_FLAG, CP_DISABLED_FLAG, CP_ERROR_FLAG,
     CP_FASTBOOT_FLAG, CP_LARGE_NAT_BITMAP_FLAG, CP_MIN_CHKSUM_OFFSET, CP_NAT_BITS_FLAG,
     CP_ORPHAN_PRESENT_FLAG, CP_QUOTA_NEED_FSCK_FLAG, CP_TRIMMED_FLAG, CP_UMOUNT_FLAG,
@@ -158,6 +158,48 @@ impl F2fsCheckpoint {
 
 }
 
+/// The pack-relative location of the orphan inode blocks: `(first_block, count)`.
+///
+/// Kept as a free function so the arithmetic is testable without a checkpoint in hand; the two
+/// constants are the on-disk `cp_payload` and `cp_pack_start_sum`, both pack-relative.
+#[must_use]
+pub const fn orphan_block_range(
+    pack_addr: u64,
+    cp_payload: u32,
+    cp_pack_start_sum: u32,
+) -> (u64, u64) {
+    let first = pack_addr + 1 + cp_payload as u64;
+    let count = (cp_pack_start_sum as u64).saturating_sub(1 + cp_payload as u64);
+    (first, count)
+}
+
+/// Reads the orphan inode lists from `count` blocks starting at `first`.
+///
+/// Each block carries `entry_count` inode numbers; the list is returned in pack order.  The bounds
+/// check is the one `f2fs_recover_orphan_inodes` makes: an `entry_count` larger than the array is
+/// corruption, not a list to truncate, because truncating would silently leave an inode leaked.
+///
+/// # Errors
+/// [`Error::Corrupt`] for an out-of-range count, plus I/O for a block that cannot be read.
+pub fn read_orphan_blocks(
+    dev: &dyn crate::blockdev::BlockDevice,
+    first: u64,
+    count: u64,
+) -> Result<Vec<Vec<u32>>> {
+    let mut out = Vec::new();
+    for i in 0..count {
+        let mut block = alloc::vec![0u8; BLK_SIZE];
+        dev.read_block(first + i, &mut block).map_err(Error::Io)?;
+        let parsed = F2fsOrphanBlock::read(&block);
+        let entries = parsed.entry_count as usize;
+        if entries > F2FS_ORPHANS_PER_BLOCK {
+            return Err(Error::Corrupt(FsError::InconsistentSummary));
+        }
+        out.push(parsed.ino[..entries].to_vec());
+    }
+    Ok(out)
+}
+
 impl Checkpoint {
     /// Whether a `ckpt_flags` bit is set.
     #[must_use]
@@ -175,6 +217,19 @@ impl Checkpoint {
     #[must_use]
     pub const fn has_orphans(&self) -> bool {
         self.is_set(CP_ORPHAN_PRESENT_FLAG)
+    }
+
+    /// Sets or clears `CP_ORPHAN_PRESENT_FLAG`.
+    ///
+    /// The flag and the orphan area are one change: a flag without the blocks makes the next mount
+    /// read summary bytes as an inode list, and blocks without the flag leak until a Linux mount or
+    /// `fsck` clears them.
+    pub const fn set_orphans_present(&mut self, present: bool) {
+        if present {
+            self.raw.ckpt_flags |= CP_ORPHAN_PRESENT_FLAG;
+        } else {
+            self.raw.ckpt_flags &= !CP_ORPHAN_PRESENT_FLAG;
+        }
     }
 
     /// `CP_ERROR_FLAG`: the kernel stopped this volume.  Requires `fsck`.
@@ -474,6 +529,19 @@ impl Checkpoint {
 
     /// Which blocks of the pack hold the node summary blocks.
     ///
+    /// Where the **orphan inode blocks** of this pack are, as `(first_block, count)`.
+    ///
+    /// `f2fs_recover_orphan_inodes` (`recon/k_checkpoint.c:1023`) computes exactly this: the
+    /// blocks follow the checkpoint block and its payload, and stop where the summary area begins.
+    /// A pack with no gap has zero orphan blocks, which is the ordinary case -- the flag
+    /// `CP_ORPHAN_PRESENT_FLAG` is what says the list is worth reading.
+    #[must_use]
+    pub fn orphan_block_range(&self, cp_payload: u32) -> (u64, u64) {
+        orphan_block_range(u64::from(self.pack_addr), cp_payload, self.raw.cp_pack_start_sum)
+    }
+
+    /// Which blocks of the pack hold the node summary blocks.
+    ///
     /// Present only when the checkpoint reason keeps node summaries
     /// (`CP_UMOUNT_FLAG` or `CP_FASTBOOT_FLAG`).
     #[must_use]
@@ -716,6 +784,18 @@ pub fn sanity_check_ckpt(sb: &Superblock, ck: &Checkpoint) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    /// The orphan flag is one switch, and neither direction leaves a stale bit behind.
+    #[test]
+    fn the_orphan_flag_sets_and_clears() {
+        let mut ck = checkpoint_with(reference_checkpoint());
+        assert!(!ck.has_orphans());
+        ck.set_orphans_present(true);
+        assert!(ck.has_orphans());
+        ck.set_orphans_present(false);
+        assert!(!ck.has_orphans());
+    }
+
     use super::*;
     use crate::superblock::tests::reference_superblock;
 
@@ -898,5 +978,45 @@ pub(crate) mod tests {
         raw.ckpt_flags |= CP_COMPACT_SUM_FLAG;
         let compact = checkpoint_with(raw);
         assert_eq!(compact.data_sum_addrs().len(), 1);
+    }
+
+    /// The orphan reader returns the lists in pack order and refuses a count that could not fit.
+    #[test]
+    fn orphan_blocks_read_back_in_pack_order() {
+        let dev = crate::blockdev::VecDevice::zeroed(16);
+        let mut block = [0u8; BLK_SIZE];
+        let mut b = F2fsOrphanBlock::read(&block);
+        b.ino[0] = 7;
+        b.ino[1] = 9;
+        b.entry_count = 2;
+        b.write(&mut block);
+        dev.write_block(5, &block).expect("write the orphan block");
+        assert_eq!(
+            read_orphan_blocks(&dev, 5, 1).expect("read"),
+            alloc::vec![alloc::vec![7u32, 9]]
+        );
+
+        // A count larger than the array is corruption, not a list to truncate: truncating would
+        // silently leave an inode leaked.
+        let mut bad = [0u8; BLK_SIZE];
+        let mut b = F2fsOrphanBlock::read(&bad);
+        b.entry_count = u32::try_from(F2FS_ORPHANS_PER_BLOCK + 1).expect("fits");
+        b.write(&mut bad);
+        dev.write_block(6, &bad).expect("write the bad block");
+        assert!(matches!(read_orphan_blocks(&dev, 6, 1), Err(Error::Corrupt(_))));
+    }
+
+    /// The orphan blocks sit between the checkpoint block and the summary area, and a pack with no
+    /// gap has none -- the arithmetic `f2fs_recover_orphan_inodes` uses.
+    #[test]
+    fn the_orphan_blocks_sit_between_the_checkpoint_and_the_summaries() {
+        assert_eq!(orphan_block_range(512, 0, 4), (513, 3));
+        assert_eq!(orphan_block_range(512, 2, 5), (515, 2), "the payload moves the first block");
+        assert_eq!(orphan_block_range(512, 3, 2), (516, 0), "no gap means no orphans");
+        // And the checkpoint method is the same arithmetic against its own pack.
+        let ck = checkpoint_with(reference_checkpoint());
+        let (first, count) = ck.orphan_block_range(0);
+        assert_eq!(first, u64::from(ck.pack_addr) + 1);
+        assert!(count <= u64::from(ck.raw.cp_pack_start_sum));
     }
 }

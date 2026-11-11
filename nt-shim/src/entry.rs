@@ -15,7 +15,7 @@
 //!   `fslib/vfatlib.h:15-37` / `ext2lib.h:13-37` declare `VfatChkdsk`/`VfatFormat` in the same shapes.
 //! * The **documented** signatures (`fmifs.h:109-168`, `PWCHAR` first) are `fmifs.dll`'s *own*
 //!   exports -- what `chkdsk.exe` and `format.com` call on fmifs, not what fmifs calls on a provider.
-//!   They are exported here under `f2fs_uf2fs_fmifs_*` names, kept because they are the shape a reader
+//!   They are exported here under `f2fs_usit_fmifs_*` names, kept because they are the shape a reader
 //!   of the header expects and because the host caller exercises both side by side.  **No caller should
 //!   resolve them expecting fmifs to.**
 //!
@@ -41,7 +41,7 @@ use crate::fmifs::{
 };
 use crate::format_cmd::run_format;
 
-/// The fmifs-API-shaped `Format` — `fmifs.h:149-157` — exported as `f2fs_uf2fs_fmifs_format`.
+/// The fmifs-API-shaped `Format` — `fmifs.h:149-157` — exported as `f2fs_usit_fmifs_format`.
 ///
 /// This is the signature `fmifs.dll` *publishes* to `format.com`, not the one it calls on a provider.
 /// It is kept, and exported under a prefixed name, so the two shapes can be compared side by side and
@@ -58,7 +58,7 @@ use crate::format_cmd::run_format;
 /// # Safety
 /// Called by the loader with a `PFMIFSCALLBACK` and NUL-terminated UTF-16 strings, or null.
 #[allow(non_snake_case)]
-#[export_name = "f2fs_uf2fs_fmifs_format"]
+#[export_name = "f2fs_usit_fmifs_format"]
 pub unsafe extern "system" fn Format(
     drive_root: Pwchar,
     media_flag: Ulong,
@@ -75,7 +75,7 @@ pub unsafe extern "system" fn Format(
 }
 
 /// The fmifs-API-shaped `FormatEx` — `fmifs.h:159-168` — exported as
-/// `f2fs_uf2fs_fmifs_formatex`.  Not to be confused with the provider's `Format`; see the module docs.
+/// `f2fs_usit_fmifs_formatex`.  Not to be confused with the provider's `Format`; see the module docs.
 ///
 /// ```text
 /// VOID NTAPI FormatEx(PWCHAR DriveRoot, FMIFS_MEDIA_FLAG MediaFlag, PWCHAR Format, PWCHAR Label,
@@ -85,7 +85,7 @@ pub unsafe extern "system" fn Format(
 /// # Safety
 /// As [`Format`].
 #[allow(non_snake_case)]
-#[export_name = "f2fs_uf2fs_fmifs_formatex"]
+#[export_name = "f2fs_usit_fmifs_formatex"]
 pub unsafe extern "system" fn FormatEx(
     drive_root: Pwchar,
     media_flag: Ulong,
@@ -121,7 +121,7 @@ pub unsafe extern "system" fn FormatEx(
     }
 }
 
-/// The fmifs-API-shaped `Chkdsk` — `fmifs.h:109-120` — exported as `f2fs_uf2fs_fmifs_chkdsk`.
+/// The fmifs-API-shaped `Chkdsk` — `fmifs.h:109-120` — exported as `f2fs_usit_fmifs_chkdsk`.
 ///
 /// This is the shape `chkdsk.exe` calls on `fmifs.dll`, not the one fmifs calls on a provider: the
 /// plain `Chkdsk` name carries `PULIB_CHKDSK`, which has eleven arguments and a `PUNICODE_STRING`
@@ -138,7 +138,7 @@ pub unsafe extern "system" fn FormatEx(
 /// # Safety
 /// As [`Format`].
 #[allow(non_snake_case)]
-#[export_name = "f2fs_uf2fs_fmifs_chkdsk"]
+#[export_name = "f2fs_usit_fmifs_chkdsk"]
 pub unsafe extern "system" fn Chkdsk(
     drive_root: Pwchar,
     format: Pwchar,
@@ -170,7 +170,7 @@ pub unsafe extern "system" fn Chkdsk(
 }
 
 /// The fmifs-API-shaped `ChkdskEx` — `fmifs.h:122-133` — the same nine parameters as
-/// [`Chkdsk`]'s fmifs shape, exported as `f2fs_uf2fs_fmifs_chkdskex`.
+/// [`Chkdsk`]'s fmifs shape, exported as `f2fs_usit_fmifs_chkdskex`.
 ///
 /// **The plain `ChkdskEx` name is deliberately not exported.**  Its *provider* side has no documented
 /// shape -- `fmifs.h:242` is a `FIXME` -- and this crate's rule is that a name is not exported until
@@ -182,7 +182,7 @@ pub unsafe extern "system" fn Chkdsk(
 /// # Safety
 /// As [`Format`].
 #[allow(non_snake_case)]
-#[export_name = "f2fs_uf2fs_fmifs_chkdskex"]
+#[export_name = "f2fs_usit_fmifs_chkdskex"]
 pub unsafe extern "system" fn ChkdskEx(
     drive_root: Pwchar,
     format: Pwchar,

@@ -7795,3 +7795,25 @@ f2fs.sys: registered as a filesystem; majors=17 handlers=16
 with `freeldr.ini` on the boot partition carrying
 `SystemPath=multi(0)disk(0)rdisk(0)partition(2)\ReactOS` and
 `Options=FASTDETECT DEBUG DEBUGPORT=COM1 BAUDRATE=115200 SOS` (the measurement build's form).
+
+### 2026-11-04: the setup stages its own UEFI chain, a fresh install boots to the desktop
+
+The install no longer needs a hand-staged ESP.  The medium carries FreeLoader as `efi/boot/bootia32.efi`
+(`loader/uefildr.efi` too) and a `loader/freeldr.ini` template (`SystemPath=partition(3)\Windows`), and
+`base/setup/lib/bootsup.c` installs the loader and copies the ini to the ESP.  Two platform traps were
+measured and fixed there: creating a file through a custom `NtCreateFile` path (or copying the 1.4 MB loader a
+second time) bugchecked fastfat inside `FatCreateNewFile` (`0x1E`, `0xC0000005` at `fastfat+0x1DBC4`), and
+`CombinePaths` arguments must not begin with a backslash (`0xC0000033`).  The installed system must be booted
+with **`-m 1024`**: with 2 GB the loader leaves a descriptor above the kernel's 1 GB direct map and
+`ntoskrnl/nvs/arch/i386/boot.c` bugchecks `0x1A (0x444D4150 "DMAP", ...)`.
+
+Measured on `/tmp/inst3.iso` (441,450,496 B) with a fresh 1.5 GB GPT disk: the wizard reaches "LiberNT is
+installed"; the ESP carries `freeldr.ini` and `EFI/LiberNT/Boot/bootmgfw.efi` (the FreeLoader copy); the next
+boot, with no medium attached and `-m 1024`, goes FreeLoader -> `freeldr.ini` -> `ntkrnlmp` on F2FS -> autochk
+-> the first-boot device install -> the desktop, with no fatal system errors (screenshots `bootv2a.png`,
+`bootv3a.png`, `bootv3b.png`, `bootv3c.png` in the run directory).
+
+The same driver answers directory-change notification (`ReadDirectoryChangesW` completed with a 22-byte
+`FILE_NOTIFY_INFORMATION`, `FILE_ACTION_ADDED`, `a.txt`) and derives 8.3 names at runtime (`dir /x` shows
+`LONGFI~1.TXT`, `type C:\LONGFI~1.TXT` reads the long file, and `FileAlternateNameInformation` answers
+`LONGFI~1.TXT`), with no bytes added to the on-disk format.

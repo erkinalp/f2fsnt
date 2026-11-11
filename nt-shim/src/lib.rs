@@ -13,8 +13,8 @@
 //! | export | shape | why |
 //! | --- | --- | --- |
 //! | `Format`, `Chkdsk` | the **measured** `PULIB_FORMAT`/`PULIB_CHKDSK` provider ABI | the plain names, because that is what `fmifs.dll` calls *on a provider* |
-//! | `f2fs_uf2fs_fmifs_format`, `…_formatex`, `…_chkdsk`, `…_chkdskex` | the **documented** `fmifs.h:109-168` signatures | fmifs's own API -- what `format.com`/`chkdsk.exe` call *on fmifs*, not what fmifs calls on us |
-//! | `f2fs_uf2fs_check` | this crate's own, prefixed | the verdict path the earlier evidence covers |
+//! | `f2fs_usit_fmifs_format`, `…_formatex`, `…_chkdsk`, `…_chkdskex` | the **documented** `fmifs.h:109-168` signatures | fmifs's own API -- what `format.com`/`chkdsk.exe` call *on fmifs*, not what fmifs calls on us |
+//! | `f2fs_usit_check` | this crate's own, prefixed | the verdict path the earlier evidence covers |
 //!
 //! The two shapes are not the same signature -- `PWCHAR` against `PUNICODE_STRING` in argument 1, and a
 //! different tail (9 arguments against 11, 6 against 7) -- so one name cannot honour both.  `entry.rs`
@@ -62,7 +62,7 @@ pub struct F2fsVerdict {
 /// # Safety
 /// `path` must point at a NUL-terminated string that stays valid for the call.
 #[no_mangle]
-pub unsafe extern "C" fn f2fs_uf2fs_check(path: *const u8) -> F2fsVerdict {
+pub unsafe extern "C" fn f2fs_usit_check(path: *const u8) -> F2fsVerdict {
     let mut verdict = F2fsVerdict { status: 2, problems: 0 };
     if path.is_null() {
         return verdict;

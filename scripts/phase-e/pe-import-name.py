@@ -1,4 +1,4 @@
-"""Point uf2fs.dll's WaitOnAddress import at a DLL we ship instead of the image's apiset.
+"""Point usit.dll's WaitOnAddress import at a DLL we ship instead of the image's apiset.
 
 The ReactOS 0.4.16 image resolves api-ms-win-core-* names through its apiset schema, so the DLL named in the
 import table can never be provided by the medium (measured: the same missing-entry-point error with a

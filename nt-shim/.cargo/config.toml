@@ -25,3 +25,14 @@ linker = "./link-user-mode.sh"
 # before the std rlib on the link line.
 [build]
 rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition"]
+
+# The same wrapper, for the 64-bit variant: it picks `x86_64-w64-mingw32-gcc` from the `-m64` rustc puts on
+# the link line, and drops the 64-bit driver flags the parent workspace's `[target.x86_64-pc-windows-gnu]`
+# entry contributes.
+[target.x86_64-pc-windows-gnu]
+linker = "./link-user-mode.sh"
+
+# ARM64 (LLVM target): the parent workspace's entry for this triple carries the driver's link flags, so the
+# same wrapper removes them and links against the LLVM distribution's ARM64 compiler.
+[target.aarch64-pc-windows-gnullvm]
+linker = "./link-user-mode.sh"

@@ -70,6 +70,26 @@ pub fn has_parent_component(units: &[u16]) -> bool {
     name.split(['\\', '/']).any(|component| component == "..")
 }
 
+/// Whether a component uses NT's **stream separator**.
+///
+/// `:` is reserved in NT for `name:stream`, and this volume deliberately does not advertise
+/// `FILE_NAMED_STREAMS` (F2FS has no alternate data streams, and xattrs are not a substitute).
+/// The policy is not "reject the name", though -- the Linux round trip forbids that:
+///
+/// * **reading** is literal.  A dentry Linux created as `foo:bar` is a name like any other, and
+///   refusing it would make a file the driver lists unopenable.  Lookup already treats it as bytes;
+///   nothing here is consulted on that path.
+/// * **creating** a new name with a colon is refused with `STATUS_OBJECT_NAME_INVALID`, because
+///   the dentry would be a name every other NT component reads as a stream request.  The reference
+///   is fastfat (`FsRtlIsFatDbcsLegal` and `FsRtlIsAnsiCharacterLegalHpfs` both exclude `:`).
+///
+/// This predicate answers the second question only, and callers apply it to names they are about
+/// to mint (`Step::Create`, a rename target, a link target).
+#[must_use]
+pub fn contains_stream_separator(component: &[u8]) -> bool {
+    component.contains(&b':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +146,16 @@ mod tests {
         assert!(path.starts_with(b"/a"));
         assert!(path.ends_with(b"b"));
         assert!(path.len() > 4, "the replacement character took three bytes");
+    }
+
+    /// `:` is stream syntax, not a name character, on a volume without `FILE_NAMED_STREAMS`.
+    #[test]
+    fn a_colon_is_stream_syntax_not_a_name_character() {
+        assert!(contains_stream_separator(b"foo:bar"));
+        assert!(contains_stream_separator(b"foo:"));
+        assert!(contains_stream_separator(b":bar"));
+        assert!(!contains_stream_separator(b"foo"));
+        assert!(!contains_stream_separator(b"a.b"));
+        assert!(!contains_stream_separator(b""), "an empty component carries nothing");
     }
 }

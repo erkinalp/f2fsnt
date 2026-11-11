@@ -25,6 +25,8 @@ pub const METHOD_BUFFERED: u32 = 0;
 pub const METHOD_NEITHER: u32 = 3;
 /// `FILE_ANY_ACCESS`.
 pub const FILE_ANY_ACCESS: u32 = 0;
+/// `FILE_WRITE_DATA`, the access bit `FSCTL_FILE_LEVEL_TRIM` requires.
+pub const FILE_WRITE_DATA: u32 = 0x0002;
 
 /// `CTL_CODE`, exactly as `winioctl.h` expands it.
 #[must_use]
@@ -44,6 +46,16 @@ pub const FSCTL_GET_VOLUME_BITMAP: u32 =
 /// `FSCTL_MOVE_FILE`.
 pub const FSCTL_MOVE_FILE: u32 =
     ctl_code(FILE_DEVICE_FILE_SYSTEM, 29, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+/// `FSCTL_FILE_LEVEL_TRIM`: Windows' **Retrim**, the code `defrag.exe /L` and the Optimize button
+/// send.  Function 130, `METHOD_BUFFERED`, `FILE_WRITE_DATA`.
+///
+/// On NTFS it trims the ranges named in a `FILE_LEVEL_TRIM` input.  On a log-structured volume the
+/// useful unit is the **segment**, not a file range: discard only pays once a whole segment is free,
+/// so the driver answers this by compacting (bounded) and then handing the freed segments to the
+/// device.  The input ranges are deliberately ignored rather than misread as file offsets.
+pub const FSCTL_FILE_LEVEL_TRIM: u32 =
+    ctl_code(FILE_DEVICE_FILE_SYSTEM, 130, METHOD_BUFFERED, FILE_WRITE_DATA);
 
 /// `VOLUME_IS_DIRTY`, the flag `FSCTL_IS_VOLUME_DIRTY` reports.
 /// `FSCTL_LOCK_VOLUME`: the caller wants exclusive use of the volume -- the setup's boot-code step takes it
@@ -67,6 +79,10 @@ pub enum Answer {
     IsVolumeDirty,
     /// Record that the volume must be repaired before it is trusted.
     MarkVolumeDirty,
+    /// **Retrim**: compact a bounded number of segments, free them, and hand them to the device.
+    FileLevelTrim,
+    /// Serve the volume bitmap at segment granularity (`FSCTL_GET_VOLUME_BITMAP`).
+    GetVolumeBitmap,
     /// A recognised control this filesystem does not perform: `STATUS_NOT_SUPPORTED`.
     Recognised,
     /// Take the volume's lock: it succeeds, because this driver serialises every request through its own gate and
@@ -93,7 +109,11 @@ pub fn classify(code: u32) -> Answer {
         Answer::UnlockVolume
     } else if code == FSCTL_DISMOUNT_VOLUME {
         Answer::DismountVolume
-    } else if code == FSCTL_GET_VOLUME_BITMAP || code == FSCTL_MOVE_FILE {
+    } else if code == FSCTL_FILE_LEVEL_TRIM {
+        Answer::FileLevelTrim
+    } else if code == FSCTL_GET_VOLUME_BITMAP {
+        Answer::GetVolumeBitmap
+    } else if code == FSCTL_MOVE_FILE {
         Answer::Recognised
     } else {
         Answer::Unknown
@@ -116,6 +136,8 @@ mod tests {
         assert_eq!(FSCTL_LOCK_VOLUME, 0x0009_0018);
         assert_eq!(FSCTL_UNLOCK_VOLUME, 0x0009_001c);
         assert_eq!(FSCTL_DISMOUNT_VOLUME, 0x0009_0020);
+        // Retrim: function 130 with `FILE_WRITE_DATA`, so the access bits are not zero.
+        assert_eq!(FSCTL_FILE_LEVEL_TRIM, 0x0009_8208);
     }
 
     #[test]
@@ -126,7 +148,13 @@ mod tests {
         assert_eq!(classify(FSCTL_LOCK_VOLUME), Answer::LockVolume);
         assert_eq!(classify(FSCTL_UNLOCK_VOLUME), Answer::UnlockVolume);
         assert_eq!(classify(FSCTL_DISMOUNT_VOLUME), Answer::DismountVolume);
-        assert_eq!(classify(FSCTL_GET_VOLUME_BITMAP), Answer::Recognised);
+        assert_eq!(classify(FSCTL_GET_VOLUME_BITMAP), Answer::GetVolumeBitmap);
+        assert_eq!(classify(FSCTL_FILE_LEVEL_TRIM), Answer::FileLevelTrim);
+        // Retrim is a write, so the same function number with `FILE_ANY_ACCESS` is a different code.
+        assert_eq!(
+            classify(ctl_code(FILE_DEVICE_FILE_SYSTEM, 130, METHOD_BUFFERED, FILE_ANY_ACCESS)),
+            Answer::Unknown
+        );
         // A near miss must not be treated as a hit: one bit in the function number.
         assert_eq!(classify(FSCTL_IS_VOLUME_DIRTY + 4), Answer::Unknown);
         assert_eq!(classify(0), Answer::Unknown);

@@ -22,6 +22,11 @@ EXPORTS
     FsRtlFastCheckLockForWrite@24
     FsRtlFastUnlockAll@16
     FsRtlFreeFileLock@4
+    FsRtlNotifyCleanup@12
+    FsRtlNotifyFullChangeDirectory@40
+    FsRtlNotifyFullReportChange@36
+    FsRtlNotifyInitializeSync@4
+    FsRtlNotifyUninitializeSync@4
     FsRtlProcessFileLock@12
     FsRtlUninitializeFileLock@4
     IoBuildAsynchronousFsdRequest@24
@@ -46,6 +51,8 @@ EXPORTS
     MmMapLockedPages@8
     MmUnlockPages@4
     MmUnmapLockedPages@8
+    ProbeForRead@12
+    ProbeForWrite@12
     SeAccessCheck@40
     SeCaptureSubjectContext@4
     SeReleaseSubjectContext@4

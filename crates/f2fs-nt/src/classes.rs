@@ -70,6 +70,8 @@ pub const FILE_POSITION_INFORMATION: u32 = 14;
 pub const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
 /// `FileFullEaInformation`.
 pub const FILE_FULL_EA_INFORMATION: u32 = 15;
+/// `FileAlternateNameInformation` -- the derived 8.3 name, which is never stored on F2FS.
+pub const FILE_ALTERNATE_NAME_INFORMATION: u32 = 21;
 /// `FileModeInformation`.
 pub const FILE_MODE_INFORMATION: u32 = 16;
 /// `FileAlignmentInformation`.
@@ -124,6 +126,7 @@ pub const fn query_for(class: u32) -> Option<Query> {
         FILE_NAME_INFORMATION => Some(Query::Name),
         FILE_NETWORK_OPEN_INFORMATION => Some(Query::NetworkOpen),
         FILE_ATTRIBUTE_TAG_INFORMATION => Some(Query::AttributeTag),
+        FILE_ALTERNATE_NAME_INFORMATION => Some(Query::AlternateName),
         _ => None,
     }
 }
@@ -249,6 +252,8 @@ mod tests {
         assert_eq!(query_for(FILE_EA_INFORMATION), Some(Query::Ea));
         assert_eq!(query_for(FILE_NETWORK_OPEN_INFORMATION), Some(Query::NetworkOpen));
         assert_eq!(query_for(FILE_NAME_INFORMATION), Some(Query::Name));
+        assert_eq!(FILE_ALTERNATE_NAME_INFORMATION, 21);
+        assert_eq!(query_for(FILE_ALTERNATE_NAME_INFORMATION), Some(Query::AlternateName));
 
         assert_eq!(volume_query_for(FILE_FS_SIZE_INFORMATION), Some(Query::FsSize));
         assert_eq!(volume_query_for(FILE_FS_FULL_SIZE_INFORMATION), Some(Query::FsFullSize));

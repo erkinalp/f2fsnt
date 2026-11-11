@@ -146,6 +146,11 @@ pub struct DeviceState {
     /// and the header's valid-data length to fill a page -- so they share one allocation.  See
     /// [`crate::inode`].
     pub inodes: crate::inode::InodeTable,
+    /// The volume's directory-change watches.
+    ///
+    /// One `NOTIFY_SYNC` and one watch list per volume, exactly as fastfat keeps them on the VCB,
+    /// because the notification package completes a watch by walking that list.
+    pub notify: crate::notify::Notify,
 }
 
 impl Default for DeviceState {
@@ -156,6 +161,7 @@ impl Default for DeviceState {
             open_counts: OpenCounts::default(),
             locks: crate::locks::LockTable::new(),
             inodes: crate::inode::InodeTable::new(),
+            notify: crate::notify::Notify::new(),
         }
     }
 }
@@ -194,6 +200,14 @@ pub struct FileContext {
     pub parent_ino: u32,
     /// The last component of the path this handle was opened by.
     pub name: alloc::vec::Vec<u8>,
+    /// Whether this handle compares names case-insensitively.
+    ///
+    /// Taken from the create's `SL_CASE_SENSITIVE` and kept for the handle's life, because the flags
+    /// that follow the open do not carry it again: a `SET_INFORMATION` delete, a rename, and a
+    /// directory enumeration all compare names *for this handle*, so they must fold exactly when the
+    /// open did.  `SET_INFORMATION` carries no case flag at all; the create is the only place it is
+    /// said.
+    pub case_insensitive: bool,
     /// Whether the handle was opened with `FILE_WRITE_THROUGH`, which promises that a write is durable
     /// when it returns.
     ///

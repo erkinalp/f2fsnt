@@ -834,7 +834,7 @@ fn write_checkpoint_pack(dev: &dyn BlockDevice, base: u64, ck: &F2fsCheckpoint) 
             "cp_pack_total_block_count does not describe the pack being written",
         ));
     }
-    write_pack(dev, base, ck, &[], &data_sums, &node_sums)
+    write_pack(dev, base, ck, &[], &[], &data_sums, &node_sums)
 }
 
 /// Builds the compacted data summary **blocks** of a pack.
@@ -925,6 +925,7 @@ pub(crate) fn write_pack(
     base: u64,
     ck: &F2fsCheckpoint,
     version_bitmap: &[u8],
+    orphan_blocks: &[Vec<u8>],
     data_summaries: &[Vec<u8>],
     node_summaries: &[Vec<u8>],
 ) -> Result<u64> {
@@ -947,6 +948,15 @@ pub(crate) fn write_pack(
 
     dev.write_block(base, &cp_block).map_err(Error::Io)?;
     written += 1;
+    // **The orphan area sits immediately before the summaries.**  Deriving its start from
+    // `cp_pack_start_sum` rather than assuming `base + 1` keeps it right for a pack with a
+    // checkpoint payload: the caller counts the payload and the orphan blocks into that field,
+    // and this loop must not disagree with the field a reader locates the summaries by.
+    let orphan_start = u64::from(ck.cp_pack_start_sum) - orphan_blocks.len() as u64;
+    for (i, b) in orphan_blocks.iter().enumerate() {
+        dev.write_block(base + orphan_start + i as u64, b).map_err(Error::Io)?;
+        written += 1;
+    }
     // `cp_pack_start_sum` is the first summary block, and the data summaries come
     // before the node summaries.
     for (i, b) in data_summaries.iter().enumerate() {

@@ -468,6 +468,14 @@ unsafe extern "system" {
     /// This is the process identity the lock package records and compares, so it is the one an
     /// enforcement check must pass.
     pub fn IoGetRequestorProcess(Irp: PVOID) -> PVOID;
+
+    /// The probe primitives the `METHOD_NEITHER` path uses, with the exception frame built in
+    /// `seh-shim.c`: an inaccessible address raises, and the shim's handler turns that raise into a
+    /// return value.  The driver itself never calls them -- the C object does -- but declaring them
+    /// here is what puts them in the import library the object links against.
+    pub fn ProbeForRead(Address: *const c_void, Length: usize, Alignment: u32);
+    /// The write-side counterpart of [`ProbeForRead`].
+    pub fn ProbeForWrite(Address: *mut c_void, Length: usize, Alignment: u32);
 }
 
 // The values are re-exported so the kernel-facing code keeps reading `ffi::STATUS_*`; they
@@ -549,6 +557,57 @@ unsafe extern "C" {
     pub fn DbgPrint(Format: *const u8, ...) -> ULONG;
 }
 
+unsafe extern "system" {
+    /// Allocates the opaque `NOTIFY_SYNC` a directory-watch list is serialized by.
+    ///
+    /// ReactOS's signature takes a **pointer to the slot** (`FsRtlNotifyInitializeSync(PNOTIFY_SYNC
+    /// *)`) and allocates the structure itself (`ntoskrnl/fsrtl/notify.c:1596`), which is why the
+    /// argument is `*mut PVOID` rather than `PVOID`.
+    pub fn FsRtlNotifyInitializeSync(NotifySync: *mut PVOID);
+
+    /// Frees a `NOTIFY_SYNC` from [`FsRtlNotifyInitializeSync`].
+    pub fn FsRtlNotifyUninitializeSync(NotifySync: *mut PVOID);
+
+    /// Queues `NotifyIrp` as a directory-change watch on `FullDirectoryName`.
+    ///
+    /// `FsContext` is the per-handle context `FsRtlNotifyCleanup` is later given; `NotifyList` is
+    /// the per-volume list the watches are linked into.  `FullDirectoryName` is a **Unicode**
+    /// string, and the package keeps the pointer rather than copying it, so the buffer must outlive
+    /// the watch.
+    pub fn FsRtlNotifyFullChangeDirectory(
+        NotifySync: PVOID,
+        NotifyList: *mut ListEntry,
+        FsContext: PVOID,
+        FullDirectoryName: *mut UnicodeString,
+        WatchTree: BOOLEAN,
+        IgnoreBuffer: BOOLEAN,
+        CompletionFilter: ULONG,
+        NotifyIrp: PVOID,
+        TraverseCallback: PVOID,
+        SubjectContext: PVOID,
+    );
+
+    /// Reports one change, completing watches whose filter matches.
+    ///
+    /// `FullTargetName` is the full Unicode path of the changed name, and `TargetNameOffset` is the
+    /// byte offset of its **last component** (the convention `fatprocs.h:2169` records: the byte
+    /// before that offset is the separating backslash).
+    pub fn FsRtlNotifyFullReportChange(
+        NotifySync: PVOID,
+        NotifyList: *mut ListEntry,
+        FullTargetName: *mut UnicodeString,
+        TargetNameOffset: USHORT,
+        StreamName: *mut UnicodeString,
+        NormalizedParentName: *mut UnicodeString,
+        FilterMatch: ULONG,
+        Action: ULONG,
+        TargetContext: PVOID,
+    );
+
+    /// Cancels the watches a file object owns, on cleanup.
+    pub fn FsRtlNotifyCleanup(NotifySync: PVOID, NotifyList: *mut ListEntry, FsContext: PVOID);
+}
+
 /// `FSRTL_CACHE_TOP_LEVEL_IRP`: the `IoSetTopLevelIrp` marker fastfat sets while the cache manager is
 /// the top level (`fastfat/resrcsup.c:479-486`), so a re-entered request is not mistaken for a
 /// recursive one.
@@ -609,7 +668,28 @@ pub unsafe fn current_irql() -> u8 {
         unsafe { core::arch::asm!("mov {0:e}, dword ptr gs:[0x24]", out(reg) value, options(nostack, readonly, preserves_flags)) };
         (value & 0xff) as u8
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        // **ARM64 reads IRQL through x18, which holds the current PCR on Windows and on this tree.**
+        // Measured against the target kernel's own headers rather than guessed: `sdk/include/ndk/arm64/`
+        // `ketypes.h:1020` defines `ARM64_KPCR_CURRENT_IRQL 0x038`, and `ketypes.h:1086-1092` spells the
+        // accessor exactly as `ldrb %w0, [x18, #0x38]`.  `x18` is the platform register, reserved by the
+        // OS on ARM64, and this is the same register the kernel keeps the PCR in
+        // (`KeArm64PcrRegister`, `ketypes.h:1053`).
+        let value: u32;
+        // SAFETY: as above -- x18 holds the current processor's PCR in kernel mode.
+        unsafe {
+            // No `readonly`: the header's version carries a full `"memory"` clobber, and `readonly`
+            // would let the compiler move this read across the memory operations it orders.
+            core::arch::asm!(
+                "ldrb {0:w}, [x18, #0x38]",
+                out(reg) value,
+                options(nostack, preserves_flags)
+            )
+        };
+        (value & 0xff) as u8
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         compile_error!("the KPCR offset is architecture-specific")
     }

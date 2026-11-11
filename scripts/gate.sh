@@ -30,9 +30,14 @@ declare -A per_crate
 
 for crate in f2fs-core f2fs-host f2fs-winvol f2fs-cli f2fs-install f2fs-nt; do
     out=$(cargo test -j "$JOBS" -p "$crate" 2>&1)
-    suites=$(grep -cE '^test result:' <<<"$out")
-    passed=$(grep -E '^test result:' <<<"$out" | awk '{s+=$4; if ($2 != "ok") bad=1} END {print s+0}')
-    failed_lines=$(grep -cE '^test result: FAILED' <<<"$out")
+    # **Count occurrences, not lines.**  A test that writes a very long line without a trailing
+    # newline glues the summary onto it, so `grep -c '^test result:'` reports zero suites for a
+    # crate whose tests all passed (`f2fs-core`: 202 passed, reported as "no test results at all",
+    # and the total silently lost them).
+    suites=$(grep -oE 'test result:' <<<"$out" | wc -l)
+    passed=$(grep -oE 'test result: (ok|FAILED)\. [0-9]+ passed' <<<"$out" |
+             grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | awk '{s+=$1} END {print s+0}')
+    failed_lines=$(grep -oE 'test result: FAILED' <<<"$out" | wc -l)
     if [ "$suites" -eq 0 ]; then
         echo "GATE FAIL: $crate produced no test results at all"
         echo "$out" | tail -5
@@ -42,7 +47,7 @@ for crate in f2fs-core f2fs-host f2fs-winvol f2fs-cli f2fs-install f2fs-nt; do
         echo "GATE FAIL: $crate has a failing suite"
         # Say *which* test and *why*.  The first version of this only reported the count, so a
         # flaky test could fail the gate and leave nothing behind to diagnose it with.
-        grep -E '^test result: FAILED' <<<"$out" | head -3
+        grep -oE 'test result: FAILED[^\n]*' <<<"$out" | head -3
         sed -n '/^failures:$/,/^test result/p' <<<"$out" | head -20
         grep -A6 'panicked at' <<<"$out" | head -20
         fail=1

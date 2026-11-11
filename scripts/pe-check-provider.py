@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Check that the ReactOS 0.4.16 `uf2fs.dll` can load, and that its shims actually cover it.
+"""Check that the ReactOS 0.4.16 `usit.dll` can load, and that its shims actually cover it.
 
 This is the check that exists because 1.0.0 shipped a provider that could not load on the image it was
-built for: `uf2fs.dll` statically imported NT 6 entry points (`kernel32.dll!CompareStringOrdinal`,
+built for: `usit.dll` statically imported NT 6 entry points (`kernel32.dll!CompareStringOrdinal`,
 `ws2_32.dll!GetHostNameW`, the `api-ms-win-core-synch` wait/wake calls and `bcryptprimitives!ProcessPrng`)
 that ReactOS 0.4.16 does not have.  The loader printed
 
-    (ntdll/ldr/ldrpe.c:1034) Failed to snap kernel32.dll!CompareStringOrdinal for uf2fs.dll
+    (ntdll/ldr/ldrpe.c:1034) Failed to snap kernel32.dll!CompareStringOrdinal for usit.dll
 
 and the installer showed an "Entry Point Not Found" box.  The fix has two halves, and this checker asserts
 both of them against the artefacts that will ship:
@@ -22,8 +22,8 @@ Both halves are read from the PE files themselves.  `objdump -p` was what found 
 text output is a rendering, not a contract; the import and export directories are the contract.
 
 Usage:
-    pe-check-provider.py <renamed-uf2fs.dll> --shim=<name>=<path> [--shim=...]
-    pe-check-provider.py <plain-uf2fs.dll> --plain
+    pe-check-provider.py <renamed-usit.dll> --shim=<name>=<path> [--shim=...]
+    pe-check-provider.py <plain-usit.dll> --plain
 
 `--plain` is the other half of "do not silently replace the plain DLL": the NT 6+ build must still import the
 real DLLs (its whole point is that it does not need the shims), so a renamed file in its place is a failure.

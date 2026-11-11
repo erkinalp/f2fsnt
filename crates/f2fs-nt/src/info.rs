@@ -574,6 +574,20 @@ impl BothDirInformation {
         }
     }
 
+    /// Fills `ShortName`/`ShortNameLength` from a derived 8.3 name.
+    ///
+    /// The field is fixed at twelve UTF-16 units; a name that is not exactly that long leaves the
+    /// rest zero, and `ShortNameLength` counts bytes, not units.
+    #[must_use]
+    pub fn with_short_name(mut self, short: Option<&[u16]>) -> Self {
+        if let Some(units) = short {
+            let length = units.len().min(crate::shortname::SHORT_NAME_UNITS);
+            self.short_name[..length].copy_from_slice(&units[..length]);
+            self.short_name_length = u8::try_from(length * 2).unwrap_or(u8::MAX);
+        }
+        self
+    }
+
     /// The offset `FileName` begins at, which every record's name is measured from.
     pub const FILE_NAME_OFFSET: usize = 94;
 
@@ -737,5 +751,33 @@ mod tests {
         assert_eq!(nt_time(1), 116_444_736_010_000_000);
         // 2020-01-01T00:00:00Z, which is a plausible creation time.
         assert_eq!(nt_time(1_577_836_800), 132_223_104_000_000_000);
+    }
+
+    /// The fixed `ShortName` field is filled from the derived 8.3 name, in bytes, by
+    /// [`BothDirInformation::with_short_name`].
+    #[test]
+    fn with_short_name_fills_the_fixed_field() {
+        let entry = BothDirInformation {
+            next_entry_offset: 0,
+            file_index: 1,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            end_of_file: 0,
+            allocation_size: 0,
+            file_attributes: 0x20,
+            ea_size: 0,
+            short_name_length: 0,
+            short_name: [0u16; 12],
+            file_name: vec![],
+        };
+        let units = [b'L' as u16, b'O' as u16, b'N' as u16, b'G' as u16, b'~' as u16, b'1' as u16];
+        let entry = entry.with_short_name(Some(&units));
+        assert_eq!(entry.short_name_length, 12, "six units, in bytes");
+        assert_eq!(&entry.short_name[..6], &units);
+        let bytes = entry.encode();
+        assert_eq!(bytes[68], 12, "ShortNameLength at 68");
+        assert_eq!(&bytes[70..82], &units.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>()[..]);
     }
 }

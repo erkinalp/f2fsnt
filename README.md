@@ -20,7 +20,7 @@ what is not.  Licensing and attribution: see `NOTICE`.
 | `f2fs-host` | host block devices: image files and raw volumes. |
 | `f2fs-cli` | `f2fsnt` inspection tooling, and `f2format` for formatting. |
 | `f2fs-nt` | the NT kernel driver: the dispatch table, the volume probe, the IRP device, and the layers that fill NT's information classes.  Compiles only for Windows targets. |
-| `nt-shim/` | **not a workspace member** — its own workspace, because the main one carries the driver's kernel link flags for the same target.  The user-mode `uf2fs.dll` that `fmifs.dll` loads, with no checking logic of its own: it calls `f2fs-cli`'s. |
+| `nt-shim/` | **not a workspace member** — its own workspace, because the main one carries the driver's kernel link flags for the same target.  The user-mode `usit.dll` that `fmifs.dll` loads, with no checking logic of its own: it calls `f2fs-cli`'s. |
 
 `contrib/freeldr-f2fs/` is the boot-stage F2FS reader for FreeLoader (BIOS installs), submitted as
 `LiberNT/LiberNT` PR #103; `docs/freeldr-f2fs.md` is its design, `contrib/freeldr-f2fs/*/README.md` the
@@ -86,8 +86,8 @@ f2fsnt-<version>/
   bin/f2format
   driver-i686/f2fs.sys
   driver-x86_64/f2fs.sys
-  user-mode/uf2fs.dll                        (the NT 6+ provider)
-  user-mode/reactos-0.4.16/uf2fs.dll         (the ReactOS 0.4.16 provider, import names renamed)
+  user-mode/usit.dll                        (the NT 6+ provider)
+  user-mode/reactos-0.4.16/usit.dll         (the ReactOS 0.4.16 provider, import names renamed)
   user-mode/reactos-0.4.16/k32f2fs.dll
   user-mode/reactos-0.4.16/wf2fs.dll
   user-mode/reactos-0.4.16/f2fsshim.dll
@@ -96,7 +96,7 @@ f2fsnt-<version>/
   SHA256SUMS  MANIFEST.txt
 ```
 
-Two provider variants ship on purpose: the plain `user-mode/uf2fs.dll` is the NT 6+ build and does not
+Two provider variants ship on purpose: the plain `user-mode/usit.dll` is the NT 6+ build and does not
 depend on the shims, while the `reactos-0.4.16/` directory carries the same provider with its import
 descriptors renamed plus the three shims that image needs.  `scripts/pe-check-provider.py` checks both (it
 parses the PE import and export tables) and the release fails if either is wrong.

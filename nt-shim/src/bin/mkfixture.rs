@@ -7,7 +7,7 @@
 //! (`crates/f2fs-core/src/mutate.rs:2245-2255`) and commits, which is what a crash leaves behind.
 //!
 //! Deliberately not built by default (`required-features = ["fixtures"]` in `Cargo.toml`): it is test
-//! scaffolding, not part of `uf2fs.dll`, and `cargo build` for the DLL should not produce it.
+//! scaffolding, not part of `usit.dll`, and `cargo build` for the DLL should not produce it.
 //!
 //! ```sh
 //! cargo build --features fixtures --bin mkfixture -j1

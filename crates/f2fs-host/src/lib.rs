@@ -21,6 +21,19 @@ use std::path::Path;
 use f2fs_core::error::{IoError, IoErrorKind, Result};
 use f2fs_core::layout::{BLK_SIZE, SUPER_OFFSET};
 use f2fs_core::{BlockDevice, Error};
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `fallocate(2)`: the only dependency-free way to punch a hole in an image file.  Advisory to
+    /// the filesystem, exactly like a device discard.
+    fn fallocate(fd: core::ffi::c_int, mode: core::ffi::c_int, offset: i64, len: i64)
+        -> core::ffi::c_int;
+}
+
+#[cfg(target_os = "linux")]
+const FALLOC_FL_KEEP_SIZE: core::ffi::c_int = 0x01;
+#[cfg(target_os = "linux")]
+const FALLOC_FL_PUNCH_HOLE: core::ffi::c_int = 0x02;
+
 
 pub mod raw;
 
@@ -249,6 +262,48 @@ impl BlockDevice for FileDevice {
 
     fn is_writable(&self) -> bool {
         self.writable
+    }
+
+    fn discard(&self, offset: u64, len: u64) -> core::result::Result<(), IoError> {
+        if !self.writable {
+            return Ok(());
+        }
+        match &self.backing {
+            Backing::File(file) => {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let bytes = self.blocks.saturating_mul(BLK_SIZE as u64);
+                    let end = offset.saturating_add(len).min(bytes);
+                    if end > offset {
+                        let off = i64::try_from(offset)
+                            .map_err(|_| IoError::new(IoErrorKind::OutOfRange, 0))?;
+                        let length = i64::try_from(end - offset)
+                            .map_err(|_| IoError::new(IoErrorKind::OutOfRange, 0))?;
+                        // SAFETY: `as_raw_fd` is a live descriptor for this file, the mode is a
+                        // kernel constant, and the range is checked against the image size.
+                        let rc = unsafe {
+                            fallocate(
+                                file.as_raw_fd(),
+                                FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
+                                off,
+                                length,
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(map_io(&std::io::Error::last_os_error()));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (offset, len, file);
+                Ok(())
+            }
+            // A device needs a storage-level trim (an SRB), which this host path does not issue;
+            // the filesystem's correctness never depends on the hint.
+            #[cfg(windows)]
+            Backing::Device(_) => Ok(()),
+        }
     }
 
     fn flush(&self) -> core::result::Result<(), IoError> {

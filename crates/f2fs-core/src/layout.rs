@@ -353,6 +353,18 @@ pub const SUM_TYPE_NODE: u8 = 1;
 /// `F2FS_ORPHANS_PER_BLOCK`.
 pub const F2FS_ORPHANS_PER_BLOCK: usize = (BLK_SIZE - 4 * 4) / 4;
 
+/// `GET_ORPHAN_BLOCKS(n)`: how many orphan blocks `n` inodes occupy.
+///
+/// Zero entries need zero blocks -- a checkpoint with nothing to replay should not reserve an
+/// orphan area, because the space between the checkpoint and the summaries is otherwise payload.
+#[must_use]
+pub const fn orphan_blocks_for(entries: u32) -> u32 {
+    if entries == 0 {
+        return 0;
+    }
+    entries.div_ceil(F2FS_ORPHANS_PER_BLOCK as u32)
+}
+
 // ---------------------------------------------------------------------------
 // Inode / node geometry
 // ---------------------------------------------------------------------------
@@ -760,6 +772,31 @@ on_disk! {
         ino: u32,
         name_len: u16,
         file_type: u8,
+    }
+}
+
+on_disk! {
+    /// `struct f2fs_orphan_block`: the inodes that were unlinked but not yet freed.
+    ///
+    /// A delete whose inode is still open (or a rename that replaced an open file) is recorded
+    /// here instead of being freed immediately; the next mount replays the list.  `ino` is the
+    /// array, and the tail is [`OrphanBlockTail`]'s fields.
+    pub struct F2fsOrphanBlock {
+        ino: [u32; F2FS_ORPHANS_PER_BLOCK],
+        reserved: u32,
+        blk_addr: u16,
+        blk_count: u16,
+        entry_count: u32,
+        check_sum: u32,
+    }
+}
+
+impl F2fsOrphanBlock {
+    /// The inode numbers this block holds, bounded by `entry_count`.
+    #[must_use]
+    pub fn inodes(&self) -> &[u32] {
+        let n = (self.entry_count as usize).min(F2FS_ORPHANS_PER_BLOCK);
+        &self.ino[..n]
     }
 }
 
@@ -1243,5 +1280,33 @@ mod tests {
         assert_eq!(ino.inline_dentry_bitmap_size(), 23);
         assert_eq!(ino.inline_reserved_size(), 7);
         assert_eq!(ino.max_inline_data(), 3488);
+    }
+
+    /// The orphan block is exactly one block: 1020 inode slots plus the 16-byte tail.
+    #[test]
+    fn the_orphan_block_holds_exactly_one_blocks_worth_of_inodes() {
+        assert_eq!(F2FS_ORPHANS_PER_BLOCK, 1020);
+        let mut raw = [0u8; BLK_SIZE];
+        let mut block = F2fsOrphanBlock::read(&raw);
+        block.ino[0] = 7;
+        block.ino[1] = 9;
+        block.entry_count = 2;
+        block.write(&mut raw);
+        let back = F2fsOrphanBlock::read(&raw);
+        assert_eq!(back.inodes(), &[7, 9], "only entry_count entries are live");
+        assert_eq!(back.entry_count, 2);
+        // The tail sits after the array, where `OrphanBlockTail` expects it.
+        let tail = OrphanBlockTail::read(&raw[F2FS_ORPHANS_PER_BLOCK * 4..]);
+        assert_eq!(tail.entry_count, 2);
+    }
+
+    /// The block count rounds up, and zero entries reserve nothing.
+    #[test]
+    fn orphan_blocks_round_up_and_zero_needs_none() {
+        assert_eq!(orphan_blocks_for(0), 0);
+        assert_eq!(orphan_blocks_for(1), 1);
+        assert_eq!(orphan_blocks_for(F2FS_ORPHANS_PER_BLOCK as u32), 1);
+        assert_eq!(orphan_blocks_for(F2FS_ORPHANS_PER_BLOCK as u32 + 1), 2);
+        assert_eq!(orphan_blocks_for(F2FS_ORPHANS_PER_BLOCK as u32 * 3), 3);
     }
 }

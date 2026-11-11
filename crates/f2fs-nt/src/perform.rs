@@ -20,11 +20,13 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use alloc::format;
 use alloc::string::String;
 use core::fmt;
 
 use f2fs_core::blockdev::BlockDevice;
 use f2fs_core::fs::F2fs;
+use f2fs_core::mutate::GcReport;
 use f2fs_core::{Error, Writer};
 
 use crate::context::VolumeContext;
@@ -126,6 +128,77 @@ pub fn map_error(error: Error) -> i32 {
     crate::volume::ntstatus_for(&error)
 }
 
+/// How a name is compared, decided once per request.
+///
+/// NT spells the flag **positively** -- `SL_CASE_SENSITIVE` set means "exact" -- while
+/// [`F2fs::lookup`] takes the negative (`case_insensitive`).  The inversion used to live at each
+/// call site, which is how the create path came to fold unconditionally and the wildcard matcher
+/// came to be exact: the two disagreed.  It now happens in [`CasePolicy::from_stack_flags`] and
+/// nowhere else, and lookup, the create decision and the directory filter all take the same value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CasePolicy {
+    case_insensitive: bool,
+}
+
+impl CasePolicy {
+    /// Fold on a miss.  The default because the driver does **not** advertise
+    /// `FILE_CASE_SENSITIVE_SEARCH`: the volume presents case-insensitive search, and most of
+    /// `\WINDOWS` assumes it.
+    pub const DEFAULT: Self = Self { case_insensitive: true };
+
+    /// Exact bytes only, for a create that carried `SL_CASE_SENSITIVE`.
+    pub const SENSITIVE: Self = Self { case_insensitive: false };
+
+    /// The policy an `IRP_MJ_CREATE` asks for, from **either** carrier.
+    ///
+    /// NT has two ways to say "exact": `SL_CASE_SENSITIVE` in the stack location's `Flags`, and
+    /// `FO_OPENED_CASE_SENSITIVE` on the file object.  They do not always travel together -- this
+    /// kernel sets the file-object bit (`ntoskrnl/io/iomgr/file.c:1139`) and never touches the
+    /// stack flag, while Windows sets `SL_CASE_SENSITIVE` on some paths -- so a driver that read
+    /// only one would fold when the caller asked for exact.  Exact wins if either says so.
+    #[must_use]
+    pub const fn from_request(stack_flags: u8, file_object_case_sensitive: bool) -> Self {
+        if stack_flags & crate::irp::SL_CASE_SENSITIVE != 0 || file_object_case_sensitive {
+            Self::SENSITIVE
+        } else {
+            Self::DEFAULT
+        }
+    }
+
+    /// [`Self::from_request`] with only the stack flag, for callers that have no file object.
+    #[must_use]
+    pub const fn from_stack_flags(flags: u8) -> Self {
+        Self::from_request(flags, false)
+    }
+
+    /// The policy a handle recorded at create, for a later request on the same handle.
+    #[must_use]
+    pub const fn from_insensitive(case_insensitive: bool) -> Self {
+        Self { case_insensitive }
+    }
+
+    /// Whether a miss folds, and whether a wildcard ignores ASCII case.
+    #[must_use]
+    pub const fn folds(self) -> bool {
+        self.case_insensitive
+    }
+}
+
+/// A path lookup under the request's case policy.
+///
+/// One function rather than an `if` at each call site, so `resolve`, `create` and the writer's
+/// uncommitted view cannot answer under different policies for the same request.
+///
+/// # Errors
+/// As [`F2fs::lookup_path`] / [`F2fs::lookup_path_ci`].
+fn lookup_path_with(
+    fs: &F2fs<'_>,
+    path: &str,
+    case: CasePolicy,
+) -> core::result::Result<f2fs_core::fs::Inode, Error> {
+    if case.folds() { fs.lookup_path_ci(path) } else { fs.lookup_path(path) }
+}
+
 /// What a path resolves to, and the inode when something is there.
 ///
 /// A missing name is **not** an error here: it is one of the three states a create decision needs,
@@ -136,15 +209,27 @@ pub fn map_error(error: Error) -> i32 {
 /// [`status::STATUS_NOT_IMPLEMENTED`] if the volume has no mount yet, and the mapped status for a
 /// volume that cannot be read.
 pub fn resolve(volume: &VolumeContext, path: &str) -> core::result::Result<(Presence, u32), i32> {
+    resolve_with(volume, path, CasePolicy::DEFAULT)
+}
+
+/// [`resolve`] under an explicit case policy -- the create handler passes the request's.
+///
+/// # Errors
+/// As [`resolve`].
+pub fn resolve_with(
+    volume: &VolumeContext,
+    path: &str,
+    case: CasePolicy,
+) -> core::result::Result<(Presence, u32), i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
 
     let Some(mount) = volume.mount.as_ref() else {
-        trace_num("sec: no-mount", 0);
+        warn_num("sec: no-mount", 0);
         return Err(status::STATUS_NOT_IMPLEMENTED);
     };
     let fs = mount.open()?;
-    match fs.lookup_path_ci(path) {
+    match lookup_path_with(&fs, path, case) {
         Ok(inode) => Ok((
             if inode.is_dir() { Presence::Directory } else { Presence::File },
             inode.ino,
@@ -173,11 +258,78 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Resolves one path component written as a runtime 8.3 name to its long name.
+///
+/// The name is never on disk; it is derived from the parent's listing with
+/// [`crate::shortname::assign`], so a caller that opens `LONGFI~1.TXT` is handed the real dentry
+/// `longfilename.txt`.  Only a name containing `~` is considered, and only the **last** component:
+/// intermediate directories must be opened by their long names, which is also how a short-name
+/// path is resolved by NT.
+///
+/// # Errors
+/// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, and the mapped status for an unreadable
+/// volume; an unmatched or non-short name is `Ok(None)`.
+pub fn resolve_short_name(
+    volume: &VolumeContext,
+    path: &str,
+    case: CasePolicy,
+) -> core::result::Result<Option<String>, i32> {
+    let Some((parent, name)) = split(path) else {
+        return Ok(None);
+    };
+    if !name.contains('~') {
+        return Ok(None);
+    }
+    let _held = crate::gate::enter();
+    let Some(mount) = volume.mount.as_ref() else {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    };
+    let fs = mount.open()?;
+    let parent_inode = match lookup_path_with(&fs, parent, case) {
+        Ok(inode) if inode.is_dir() => inode,
+        Ok(_) => return Ok(None),
+        Err(Error::NotFound) => return Ok(None),
+        Err(error) => return Err(map_error(error)),
+    };
+    let mut names: Vec<(Vec<u8>, u32)> = Vec::new();
+    fs.readdir(&parent_inode, |entry| {
+        names.push((entry.name.clone(), entry.ino));
+        Ok(())
+    })
+    .map_err(map_error)?;
+    let entries: Vec<(&[u8], u32)> = names.iter().map(|(n, i)| (n.as_slice(), *i)).collect();
+    let shorts = crate::shortname::assign(&entries);
+    let wanted = name.to_ascii_uppercase();
+    for (index, (entry_name, _)) in names.iter().enumerate() {
+        let Some(units) = shorts[index] else {
+            continue;
+        };
+        let length = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let short: String = units[..length].iter().map(|&u| char::from(u as u8)).collect();
+        if short.eq_ignore_ascii_case(&wanted) {
+            let long = String::from_utf8_lossy(entry_name);
+            return Ok(Some(if parent == "/" {
+                format!("/{long}")
+            } else {
+                format!("{parent}/{long}")
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a name matches an NT wildcard pattern.
 ///
-/// `*` matches any run and `?` any single character, and the match is **case-sensitive**: F2FS is a
-/// case-sensitive filesystem and the volume advertises `FILE_CASE_SENSITIVE_SEARCH`, so matching
-/// loosely here would return files the caller's own name lookups cannot open.
+/// `*` matches any run and `?` any single character.  The comparison follows the **same
+/// [`CasePolicy`] as lookup**, and that is the point: the volume does not advertise
+/// `FILE_CASE_SENSITIVE_SEARCH`, so a create without `SL_CASE_SENSITIVE` folds, and a filter that
+/// did not fold would return fewer names than the caller can open -- `dir *.TXT` would miss
+/// `readme.txt`.  The previous version was exact and justified itself by a flag this driver does
+/// **not** set, so the two halves disagreed; the comment was wrong, not the volume.
+///
+/// Only ASCII is folded, for the same reason [`F2fs::lookup`] folds only ASCII: full Unicode
+/// casefolding needs the volume's casefold table, and a volume that carries it is refused at mount
+/// until that table exists.
 ///
 /// The three legacy wildcard codes NT uses instead of the characters above are translated first:
 /// `<` is `*`, `>` is `?` and `"` is `.`.  They are **not** an 8.3 curiosity that can be skipped --
@@ -188,19 +340,22 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
 /// direct enumeration of the same directory was correct.  Translating them is what makes `dir` list
 /// the volume.
 #[must_use]
-pub fn matches(pattern: &str, name: &str) -> bool {
+pub fn matches(pattern: &str, name: &str, case: CasePolicy) -> bool {
+    let fold = |c: char| if case.folds() { c.to_ascii_lowercase() } else { c };
     // Iterative backtracking rather than recursion: a pattern of many `*`s against a long name is
     // a stack the caller controls, and this is a kernel-resident path.
     let pattern: Vec<char> = pattern
         .chars()
-        .map(|c| match c {
-            '<' => '*',
-            '>' => '?',
-            '"' => '.',
-            other => other,
+        .map(|c| {
+            fold(match c {
+                '<' => '*',
+                '>' => '?',
+                '"' => '.',
+                other => other,
+            })
         })
         .collect();
-    let name: Vec<char> = name.chars().collect();
+    let name: Vec<char> = name.chars().map(fold).collect();
     let (mut p, mut n) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
@@ -254,6 +409,7 @@ pub fn read_directory(
     pattern: Option<&str>,
     buffer: &mut [u8],
     single: bool,
+    case: CasePolicy,
 ) -> core::result::Result<Listing, i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
@@ -286,20 +442,31 @@ pub fn read_directory(
     // it against the number of entries iterated desynchronised the two as soon as the filter skipped
     // anything -- `dir D:\*.txt` returned seven records with a duplicate, because the first match sat at
     // entry 2 while the cursor said 1.
-    let mut matching: Vec<(&Vec<u8>, u32)> = Vec::new();
-    for (name, entry_ino) in &names {
+    // **Short names are assigned over the whole directory, not per record.**  Collisions are a
+    // property of the set of names, and assigning them while placing records would make the name
+    // a file gets depend on which record the buffer could fit.
+    let shorts = {
+        let entries: Vec<(&[u8], u32)> = names.iter().map(|(name, ino)| (name.as_slice(), *ino)).collect();
+        crate::shortname::assign(&entries)
+    };
+    let mut matching: Vec<(usize, &Vec<u8>, u32)> = Vec::new();
+    for (index, (name, entry_ino)) in names.iter().enumerate() {
         if let Some(pattern) = pattern {
             let text = String::from_utf16_lossy(&crate::dirquery::name_utf16(name));
-            if !matches(pattern, &text) {
+            if !matches(pattern, &text, case) {
                 continue;
             }
         }
-        matching.push((name, *entry_ino));
+        matching.push((index, name, *entry_ino));
     }
     let mut records = Vec::new();
-    for (name, entry_ino) in matching.iter().skip(usize::try_from(from).unwrap_or(usize::MAX)) {
+    for (index, name, entry_ino) in matching.iter().skip(usize::try_from(from).unwrap_or(usize::MAX)) {
         let inode = fs.inode(*entry_ino).map_err(map_error)?;
-        records.push(crate::info::BothDirInformation::from_inode(&inode, *entry_ino, name));
+        let short = shorts[*index].as_ref().map(|units| &units[..]);
+        records.push(
+            crate::info::BothDirInformation::from_inode(&inode, *entry_ino, name)
+                .with_short_name(short),
+        );
         // `ReturnSingleEntry` -- what `FindFirstFile` sets, and the caller gets one record and a chain
         // that terminates on it (`dirquery::place` zeroes the last offset).  Answering with the whole
         // directory anyway is not a wrong list, it is a protocol violation: ReactOS asserts
@@ -362,6 +529,38 @@ pub fn rename(
     new_name: &[u8],
     replace_if_exists: bool,
 ) -> core::result::Result<(), i32> {
+    rename_with(
+        state,
+        old_parent,
+        old_name,
+        new_parent,
+        new_name,
+        replace_if_exists,
+        CasePolicy::DEFAULT,
+    )
+}
+
+/// [`rename`] under the handle's case policy, against the **stored** spellings.
+///
+/// Both the source and the replaced target are resolved to the bytes the volume stores before the
+/// writer is asked to act: the writer's `rename`/`unlink` are exact, and a handle opened as `FOO`
+/// on `foo` would otherwise try to rename a name that does not exist.  The entry's *new* name keeps
+/// the caller's spelling, which is what NT means by preserving the case it was given.
+///
+/// A rename whose two names fold to the same stored entry (a case-only change) is a no-op rather
+/// than an unlink-then-rename: the latter would delete the very dentry it is about to look for.
+///
+/// # Errors
+/// As [`rename`].
+pub fn rename_with(
+    state: &mut crate::context::DeviceState,
+    old_parent: u32,
+    old_name: &[u8],
+    new_parent: u32,
+    new_name: &[u8],
+    replace_if_exists: bool,
+    case: CasePolicy,
+) -> core::result::Result<(), i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
     require_writable(&state.volume)?;
@@ -369,6 +568,10 @@ pub fn rename(
         return Err(status::STATUS_NOT_IMPLEMENTED);
     }
     if new_name.is_empty() {
+        return Err(status::STATUS_OBJECT_NAME_INVALID);
+    }
+    // Stream syntax is not a name on this volume; see `path::contains_stream_separator`.
+    if crate::path::contains_stream_separator(new_name) {
         return Err(status::STATUS_OBJECT_NAME_INVALID);
     }
     // **Renaming a name onto itself is a no-op, and it has to be handled before the replace logic.**  The
@@ -387,15 +590,38 @@ pub fn rename(
         Ok(parent.is_dir())
     })?;
     if !parent_is_dir {
-        trace_num("rename: new-parent-not-dir", new_parent);
+        warn_num("rename: new-parent-not-dir", new_parent);
         return Err(status::STATUS_NOT_A_DIRECTORY);
     }
     // **Replace is the caller's decision, not a default.**  `MoveFile` without `MOVEFILE_REPLACE_EXISTING`
     // clears the flag, and overwriting anyway would destroy a file the caller never named.
-    let target_exists = with_view(state, |fs| {
-        let parent = fs.inode(new_parent).map_err(map_error)?;
-        Ok(fs.lookup_inode_ci(&parent, new_name).map_err(map_error)?.is_some())
+    //
+    // Both names are resolved here, under the handle's policy, to the bytes the volume stores: the
+    // writer is exact, and a handle opened as `FOO` on an entry stored `foo` must rename `foo`.
+    let (old_stored, target_stored) = with_view(state, |fs| {
+        let target = {
+            let parent = fs.inode(new_parent).map_err(map_error)?;
+            fs.lookup_name(&parent, new_name, case.folds()).map_err(map_error)?
+        };
+        let source = {
+            let parent = fs.inode(old_parent).map_err(map_error)?;
+            match fs.lookup_name(&parent, old_name, case.folds()).map_err(map_error)? {
+                Some((_, stored)) => stored,
+                // The source is the interesting name when a rename fails; report it the same way
+                // the writer would, before the target's collision has a chance to mask it.
+                None => return Err(map_error(Error::NotFound)),
+            }
+        };
+        Ok((source, target.map(|(_, stored)| stored)))
     })?;
+    let target_exists = target_stored.is_some();
+    // A rename whose target is the same stored entry -- a case-only change, or another name for the
+    // same inode -- has nothing to move, and unlinking the target first would remove the source.
+    // The stored case is left as it is: f2fs has no in-place dentry rename, and churning one to
+    // change only the spelling would cost a data-block rewrite for no semantic gain.
+    if new_parent == old_parent && target_stored.as_deref() == Some(old_stored.as_slice()) {
+        return Ok(());
+    }
     trace_num("rename: target_exists", u32::from(target_exists));
     // **The names themselves.**  A rename that answers `STATUS_OBJECT_NAME_NOT_FOUND` says nothing about
     // *which* name was not found, and the setup's copy renames a staged file onto its final name in the same
@@ -422,19 +648,19 @@ pub fn rename(
         }
     }
     if target_exists && !replace_if_exists {
-        trace_num("rename: collision", old_parent);
+        warn_num("rename: collision", old_parent);
         return Err(status::STATUS_OBJECT_NAME_COLLISION);
     }
     with_writer(state, Durability::Now, |writer| {
-        if target_exists {
+        if let Some(target) = &target_stored {
             // The core refuses to overwrite ("the new name is already in use") rather than guessing, so a
             // replacing rename is an **unlink and a rename in one writer session**.  That pair is atomic from
             // a reader's point of view because there is exactly one commit at the end: if the rename fails,
             // this returns before committing and the unlink is never published.
-            writer.unlink(new_parent, new_name).map_err(map_error)?;
+            writer.unlink(new_parent, target).map_err(map_error)?;
         }
         writer
-            .rename(old_parent, old_name, new_parent, new_name)
+            .rename(old_parent, &old_stored, new_parent, new_name)
             .map_err(map_error)
     })
 }
@@ -456,6 +682,10 @@ pub fn link(
         return Err(status::STATUS_NOT_IMPLEMENTED);
     }
     if new_name.is_empty() {
+        return Err(status::STATUS_OBJECT_NAME_INVALID);
+    }
+    // Stream syntax is not a name on this volume; see `path::contains_stream_separator`.
+    if crate::path::contains_stream_separator(new_name) {
         return Err(status::STATUS_OBJECT_NAME_INVALID);
     }
     if new_name.len() > f2fs_core::layout::F2FS_NAME_LEN {
@@ -512,7 +742,7 @@ pub fn set_security(
     let parsed = match crate::security::parse(descriptor) {
         Ok(parsed) => parsed,
         Err(_) => {
-            trace_num("sec: parse-failed", descriptor.len() as u32);
+            warn_num("sec: parse-failed", descriptor.len() as u32);
             return Err(status::STATUS_INVALID_SECURITY_DESCR);
         }
     };
@@ -693,6 +923,24 @@ pub fn query_security(
     ino: u32,
     buffer: &mut [u8],
 ) -> core::result::Result<usize, i32> {
+    let bytes = describe(volume, ino)?;
+    if bytes.len() > buffer.len() {
+        // The needed size travels in the byte count, which is how NT reports this.
+        return Err(status::STATUS_BUFFER_TOO_SMALL);
+    }
+    buffer[..bytes.len()].copy_from_slice(&bytes);
+    Ok(bytes.len())
+}
+
+/// The security descriptor itself, independent of any caller's buffer.
+///
+/// Split out of [`query_security`] because **the size a caller must allocate is a property of the
+/// descriptor, not of the call that failed**: `IRP_MJ_QUERY_SECURITY` reports it in the byte count, and
+/// a handler that reuses another call's measurement can tell the caller a size that does not fit.
+pub fn describe(
+    volume: &VolumeContext,
+    ino: u32,
+) -> core::result::Result<alloc::vec::Vec<u8>, i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
 
@@ -704,10 +952,15 @@ pub fn query_security(
     // **What was set is what comes back.**  The verbatim descriptor is preferred when it is there; the
     // mode projection is the fallback, and it has to stay, because a volume written by Linux has an ACL
     // and a mode but no NT descriptor, and a Win32 caller still deserves a coherent answer for it.
-    let bytes = match fs
+    let stored = fs
         .xattr(&inode, SECURITY_DESCRIPTOR_XATTR)
         .map_err(map_error)?
-    {
+        // A stored descriptor that does not parse is not served: answering with its length hands the
+        // caller a byte count for bytes that are not a security descriptor (measured: a 10-byte xattr
+        // reported as the required size, then a 128-byte descriptor on the retry, which the object
+        // manager refuses).  The ACL and the mode projection below are the fallbacks.
+        .filter(|raw| f2fs_core::ntsec::SecurityDescriptor::parse(raw).is_ok());
+    let bytes = match stored {
         Some(stored) => stored,
         None => {
             // **The POSIX ACL is the second source.**  A volume whose ACL was written by Linux has a DACL
@@ -740,12 +993,12 @@ pub fn query_security(
             }
         }
     };
-    if bytes.len() > buffer.len() {
-        // The needed size travels in the byte count, which is how NT reports this.
-        return Err(status::STATUS_BUFFER_TOO_SMALL);
-    }
-    buffer[..bytes.len()].copy_from_slice(&bytes);
-    Ok(bytes.len())
+    Ok(bytes)
+}
+
+/// The byte length a query for `ino` needs, for the failure byte count.
+pub fn security_descriptor_length(volume: &VolumeContext, ino: u32) -> core::result::Result<usize, i32> {
+    describe(volume, ino).map(|bytes| bytes.len())
 }
 
 /// Runs `body` against **the filesystem this request may see**: the session's live view when a writer is
@@ -798,9 +1051,9 @@ pub fn read(
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
 
-    let Some(mount) = volume.mount.as_ref() else {
+    if volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
-    };
+    }
     trace_num("read: ino", ino);
     trace_num("read: length", u32::try_from(buffer.len()).unwrap_or(u32::MAX));
     with_view(state, |fs| {
@@ -871,11 +1124,10 @@ pub fn write(
     // silently -- the write succeeds and the data is in a log.  Measured on a guest: a probe that opened with
     // `NO_BUFFERING|WRITE_THROUGH` still ran at commit-per-write speed, which is what prompted this.
     let durability = if write_through { Durability::Now } else { Durability::Deferred };
-    let out = with_writer(state, durability, |writer| {
-        let result = writer.write_at(ino, offset, buffer).map_err(map_error);
-        result
-    });
-    out
+    with_writer(state, durability, |writer| {
+        make_room(writer)?;
+        writer.write_at(ino, offset, buffer).map_err(map_error)
+    })
 }
 
 /// Sets a file's end of file, extending it with zeros or shrinking it.
@@ -927,7 +1179,7 @@ pub fn set_end_of_file(
         let inode = match writer.read_inode(ino) {
             Ok(inode) => inode,
             Err(error) => {
-                trace_num("eof: read-inode-failed", ino);
+                warn_num("eof: read-inode-failed", ino);
                 return Err(map_error(error));
             }
         };
@@ -941,7 +1193,7 @@ pub fn set_end_of_file(
             return Ok(false);
         }
         if let Err(error) = writer.end_of_file(ino, size) {
-            trace_num("eof: resize-failed", ino);
+            warn_num("eof: resize-failed", ino);
             return Err(map_error(error));
         }
         trace_num("eof: resized", ino);
@@ -1071,28 +1323,49 @@ pub fn remove(
     parent_ino: u32,
     name: &[u8],
 ) -> core::result::Result<(), i32> {
+    remove_with(state, parent_ino, name, CasePolicy::DEFAULT)
+}
+
+/// [`remove`] under the handle's case policy, and against the **stored** spelling.
+///
+/// The writer's `unlink`/`rmdir` take exact bytes, while the handle may name the entry in another
+/// case (`del FOO` on an entry stored `foo`).  So the lookup returns the stored name and the removal
+/// uses *that*: passing the caller's spelling on would fail with `STATUS_OBJECT_NAME_NOT_FOUND` on
+/// the very file the handle is holding.  The policy comes from the create that opened the handle,
+/// not from this request, because `SET_INFORMATION` carries no case flag of its own.
+///
+/// # Errors
+/// As [`remove`].
+pub fn remove_with(
+    state: &mut crate::context::DeviceState,
+    parent_ino: u32,
+    name: &[u8],
+    case: CasePolicy,
+) -> core::result::Result<(), i32> {
     let _held = crate::gate::enter();
     if state.volume.mount.is_none() {
         return Err(status::STATUS_NOT_IMPLEMENTED);
     }
-    // A read-only **file** cannot be deleted either, and NT says so with ACCESS_DENIED.  Directories are decided
-    // by the core (emptiness), so only a regular file is checked here.
-    {
-        let parent = with_view(state, |fs| fs.inode(parent_ino).map_err(map_error))?;
-        // The lookup yields the inode number; the inode itself is what carries the mode.
-        let found = with_view(state, |fs| {
-            let ino = fs.lookup(&parent, name, true).map_err(map_error)?;
-            match ino {
-                Some(ino) => Ok(Some(fs.inode(ino).map_err(map_error)?)),
-                None => Ok(None),
-            }
-        })?;
-        if let Some(found) = found {
-            if !found.is_dir() {
-                refuse_if_readonly(&found)?;
-            }
+    // A read-only **file** cannot be deleted either, and NT says so with ACCESS_DENIED.  Directories are
+    // decided by the core (emptiness), so only a regular file is checked here.  The lookup yields the
+    // inode (which carries the mode) **and the stored name**, and both are needed below.
+    let found = with_view(state, |fs| {
+        let parent = fs.inode(parent_ino).map_err(map_error)?;
+        match fs.lookup_name(&parent, name, case.folds()).map_err(map_error)? {
+            Some((ino, stored)) => Ok(Some((fs.inode(ino).map_err(map_error)?, stored))),
+            None => Ok(None),
         }
-    }
+    })?;
+    let stored = match &found {
+        Some((inode, stored)) => {
+            if !inode.is_dir() {
+                refuse_if_readonly(inode)?;
+            }
+            stored.clone()
+        }
+        // Absent: there is no stored name to use, and the writer's own `NotFound` is the answer.
+        None => name.to_vec(),
+    };
     // **`RemoveDirectoryW` arrives here too, and this used to refuse it unconditionally.**  The core has
     // had `Writer::rmdir` all along -- it checks emptiness, drops the parent's link and frees the
     // directory's blocks -- but nothing in the driver ever called it, so every `RemoveDirectory` failed
@@ -1101,17 +1374,20 @@ pub fn remove(
     //
     // The entry's type decides, read through the session so a directory this session made counts.  A name
     // that is absent is not a directory, so it takes the file path and reports `NotFound` as before.
-    let is_directory = with_view(state, |fs| {
-        let parent = fs.inode(parent_ino).map_err(map_error)?;
-        let child = fs.lookup_inode_ci(&parent, name).map_err(map_error)?;
-        Ok(child.is_some_and(|inode| inode.is_dir()))
-    })?;
+    let is_directory = found.as_ref().is_some_and(|(inode, _)| inode.is_dir());
     if is_directory {
         return with_writer(state, Durability::Now, |writer| {
-            writer.rmdir(parent_ino, name).map_err(map_error)
+            writer.rmdir(parent_ino, &stored).map_err(map_error)
         });
     }
-    with_writer(state, Durability::Now, |writer| writer.unlink(parent_ino, name).map_err(map_error))
+    // **A delete defers the inode, because NT does not promise the handle is closed.**  `FileDispositionInformation`
+    // can be set on an open handle, and reads through that handle must keep working after the name goes.  The
+    // core's `unlink_open` clears the dentry and records the inode on the checkpoint's orphan list; the next
+    // writer open (or the next mount, after a crash) frees it.  `unlink` would free the blocks under the open
+    // handle, which is the hole this closes.  The cost is one request's worth of deferred space.
+    with_writer(state, Durability::Now, |writer| {
+        writer.unlink_open(parent_ino, &stored).map(|_| ()).map_err(map_error)
+    })
 }
 
 /// Flushes the volume's device.
@@ -1132,6 +1408,123 @@ pub fn remove(
 ///
 /// # Errors
 /// Whatever the commit reports.
+/// The `VOLUME_BITMAP_BUFFER` body for `FSCTL_GET_VOLUME_BITMAP`, written into `out`.
+///
+/// One bit per 4 KiB cluster, **MSB-first** within each byte, which is the bitmap layout the FSCTL
+/// defines.  A cluster is marked **allocated** when its segment holds a live block or is one of the
+/// six current segments: on a log-structured volume the free clusters inside a live segment are not
+/// available to a defragmenter, so segment granularity is the truthful answer and lets the bitmap be
+/// built in one pass over the SIT.
+///
+/// `out` receives the full `VOLUME_BITMAP_BUFFER`: `StartingLcn`, `BitmapSize` (bytes), then the
+/// bits.  On a short buffer the size is written to the first eight bytes and
+/// `STATUS_BUFFER_TOO_SMALL` is returned, because the caller allocates once from that number and
+/// never retries.
+///
+/// # Errors
+/// `STATUS_BUFFER_TOO_SMALL` as above, `STATUS_NOT_IMPLEMENTED` without a mount, and the mapped
+/// status of a volume that cannot be read.
+pub fn volume_bitmap(
+    volume: &VolumeContext,
+    start_lcn: u64,
+    out: &mut [u8],
+) -> core::result::Result<usize, i32> {
+    let _held = crate::gate::enter();
+    let mount = volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
+    let dev = Mount::device_of(mount);
+    let sb = f2fs_core::Superblock::read(dev).map_err(map_error)?;
+    let ck = f2fs_core::Checkpoint::read(dev, &sb).map_err(map_error)?;
+    let sit = f2fs_core::Sit::load(dev, &sb.geometry, &ck).map_err(map_error)?;
+    let geo = &sb.geometry;
+    let blocks = u64::from(geo.segment_count_main) * u64::from(geo.blocks_per_seg);
+    let start = start_lcn.min(blocks);
+    let count = blocks - start;
+    let bitmap_bytes = usize::try_from(count.div_ceil(8)).unwrap_or(usize::MAX);
+    let needed = 16usize.saturating_add(bitmap_bytes);
+    if out.len() < needed {
+        if out.len() >= 8 {
+            out[..8].copy_from_slice(&(bitmap_bytes as u64).to_le_bytes());
+        }
+        return Err(status::STATUS_BUFFER_TOO_SMALL);
+    }
+    out[..16].fill(0);
+    out[..8].copy_from_slice(&start.to_le_bytes());
+    out[8..16].copy_from_slice(&(bitmap_bytes as u64).to_le_bytes());
+    let bitmap = &mut out[16..needed];
+    bitmap.fill(0);
+    for (i, byte) in bitmap.iter_mut().enumerate() {
+        for bit in 0..8u64 {
+            let cluster = start + (i as u64) * 8 + bit;
+            if cluster >= blocks {
+                break;
+            }
+            let segno = u32::try_from(cluster / u64::from(geo.blocks_per_seg)).unwrap_or(u32::MAX);
+            let current = [
+                ck.cur_data_segno(0),
+                ck.cur_data_segno(1),
+                ck.cur_data_segno(2),
+                ck.cur_node_segno(0),
+                ck.cur_node_segno(1),
+                ck.cur_node_segno(2),
+            ];
+            let live = sit.get(segno).is_some_and(|e| e.valid_blocks() > 0)
+                || current.contains(&segno);
+            if live {
+                *byte |= 0x80 >> bit;
+            }
+        }
+    }
+    Ok(needed)
+}
+
+/// The segment budget one `FSCTL_FILE_LEVEL_TRIM` may spend.
+///
+/// A clicked Optimize button must not rewrite the volume: eight segments is 16 MiB at the format's
+/// 2 MiB segment, enough to repay a churny install's worst segment and bounded enough to return.
+pub const GC_SEGMENTS_PER_REQUEST: u32 = 8;
+
+/// The free-segment watermark at which a mutating request compacts before it allocates.
+pub const GC_LOW_WATER_SEGMENTS: u32 = 2;
+
+/// Compacts before an operation allocates, when the volume is close to full.
+///
+/// This runs **before** the request has changed anything, which is what makes it safe: compaction's
+/// own commits publish a consistent volume, while compacting after a failed allocation would have to
+/// publish a half-applied operation. The per-request cap keeps one write from turning into a
+/// volume-wide rewrite; with no free segment left compaction cannot help, which is why the watermark
+/// fires while one remains.
+fn make_room(writer: &mut Writer<'_>) -> core::result::Result<(), i32> {
+    if writer.free_segments() <= GC_LOW_WATER_SEGMENTS {
+        writer.compact(GC_SEGMENTS_PER_REQUEST).map_err(map_error)?;
+    }
+    Ok(())
+}
+
+/// Compacts a bounded number of segments -- the body of Windows' **Retrim**.
+///
+/// The FSCTL's input names file ranges, but a log-structured volume does not free space by file
+/// range: discard only pays once a whole segment is empty. So the driver compacts a bounded number
+/// of the emptiest segments and lets the commit publish them; the caller gets success and a segment
+/// count rather than a range count it never asked for.
+///
+/// # Errors
+/// `STATUS_MEDIA_WRITE_PROTECTED` on a read-only volume, `STATUS_NOT_IMPLEMENTED` without a mount,
+/// and the mapped status of a volume that cannot be written.
+pub fn compact_volume(
+    state: &mut crate::context::DeviceState,
+    max_segments: u32,
+) -> core::result::Result<GcReport, i32> {
+    let _held = crate::gate::enter();
+    require_writable(&state.volume)?;
+    if state.volume.mount.is_none() {
+        return Err(status::STATUS_NOT_IMPLEMENTED);
+    }
+    with_writer(state, Durability::Now, |writer| {
+        writer.compact(max_segments).map_err(map_error)
+    })
+}
+
+/// Publishes what write-back left in the log, for `IRP_MJ_CLEANUP`.
 pub fn cleanup(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
     let _held = crate::gate::enter();
     if let Some(writer) = state.writer.as_mut() {
@@ -1163,7 +1556,9 @@ pub fn flush(state: &mut crate::context::DeviceState) -> core::result::Result<()
     // status invented for this one call.
     Mount::device_of(mount)
         .flush()
-        .map_err(|error| map_error(f2fs_core::Error::Io(error)))
+        .map_err(|error| map_error(f2fs_core::Error::Io(error)))?;
+    refresh_volume_facts(state);
+    Ok(())
 }
 
 /// What a create did.
@@ -1175,11 +1570,15 @@ pub struct Outcome {
     pub action: u32,
 }
 
-/// Prints a labelled point to the kernel debugger, or does nothing off Windows.
+/// Prints a labelled point to the kernel debugger, when the `request-trace` feature is on.
+///
+/// Per-request tracing is **not** in a shipping driver: measured on the LiberNT install it put 4.8 MB
+/// on COM1 by t=725 s and cost more than half the run's wall clock in the debugger path.  The feature
+/// exists so a diagnostic build can have it back without editing a call site.
 ///
 /// `ffi` is `#[cfg(windows)]`, and this module compiles on the host for its tests, so the guarded pair
 /// is what lets one call site be traced in both builds.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "request-trace"))]
 fn trace(label: &str) {
     use core::fmt::Write;
     let mut line = crate::allocator::PanicBuffer::new();
@@ -1188,8 +1587,8 @@ fn trace(label: &str) {
     unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
 }
 
-/// Prints a label and a number, for placing a fault in a loop.
-#[cfg(windows)]
+/// Prints a label and a number, for placing a fault in a loop.  `request-trace` only.
+#[cfg(all(windows, feature = "request-trace"))]
 pub(crate) fn trace_num(label: &str, value: u32) {
     use core::fmt::Write;
     let mut line = crate::allocator::PanicBuffer::new();
@@ -1211,13 +1610,28 @@ fn trace_text(line: &core::ffi::CStr) {
 #[cfg(not(windows))]
 fn trace_text(_line: &core::ffi::CStr) {}
 
-/// The host build has no kernel to print to.
-#[cfg(not(windows))]
-fn trace_num(_label: &str, _value: u32) {}
+/// Without the feature, or on the host build, a trace costs nothing.
+#[cfg(not(all(windows, feature = "request-trace")))]
+pub(crate) fn trace_num(_label: &str, _value: u32) {}
 
-/// The host build has no kernel to print to.
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "request-trace")))]
 fn trace(_label: &str) {}
+
+/// Prints a label and a number for something that went **wrong**, whatever the build.
+///
+/// The distinction is the point: a fault the operator has to see must not need a rebuild, and it is
+/// rare by construction, so it cannot cost the run its wall clock the way per-request tracing did.
+#[cfg(windows)]
+pub(crate) fn warn_num(label: &str, value: u32) {
+    use core::fmt::Write;
+    let mut line = crate::allocator::PanicBuffer::new();
+    let _ = write!(line, "f2fs.sys: {label}={value}\n");
+    // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
+    unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
+}
+
+#[cfg(not(windows))]
+pub(crate) fn warn_num(_label: &str, _value: u32) {}
 
 /// Carries out a create decision against the mounted volume.
 ///
@@ -1235,6 +1649,26 @@ pub fn create(
     action: u32,
     step: Step,
     options: u32,
+) -> core::result::Result<Outcome, i32> {
+    create_with(state, path, action, step, options, CasePolicy::DEFAULT)
+}
+
+/// [`create`] under an explicit case policy.
+///
+/// The policy is the request's `SL_CASE_SENSITIVE`, inverted once by [`CasePolicy`]: a
+/// case-sensitive create must not open, replace or collide with an entry whose bytes differ only in
+/// case, and a folding one must.  Both the parent walk and the final lookup take the same value, so
+/// one name cannot be resolved two ways inside one request.
+///
+/// # Errors
+/// As [`create`].
+pub fn create_with(
+    state: &mut crate::context::DeviceState,
+    path: &str,
+    action: u32,
+    step: Step,
+    options: u32,
+    case: CasePolicy,
 ) -> core::result::Result<Outcome, i32> {
     // Serialised against every other request on this volume; released on return.
     let _held = crate::gate::enter();
@@ -1264,6 +1698,16 @@ pub fn create(
     if name.is_empty() {
         return Err(status::STATUS_OBJECT_NAME_INVALID);
     }
+    // **A colon is literal on the way in, refused on the way out — and here "out" is a new dentry.**
+    // A Linux-created `foo:bar` must stay readable and deletable through NT (the round trip is the
+    // requirement), so `Step::Open` and `Step::Replace` accept the name.  `Step::Create` would mint
+    // a dentry that every other NT component reads as a stream request, and fastfat refuses that
+    // (`FsRtlIsFatDbcsLegal` / `FsRtlIsAnsiCharacterLegalHpfs` both exclude `:`).  The handler has
+    // already applied the same rule to the caller's name; this is the check a direct caller of
+    // `create` (the tests, and any future one) still needs.
+    if step == Step::Create && crate::path::contains_stream_separator(name) {
+        return Err(status::STATUS_OBJECT_NAME_INVALID);
+    }
     if name.len() > f2fs_core::layout::F2FS_NAME_LEN {
         return Err(status::STATUS_NAME_TOO_LONG);
     }
@@ -1272,7 +1716,7 @@ pub fn create(
     // The parent, which must be a directory and must exist.
     let parent = {
         let fs = mount.open()?;
-        let parent = match fs.lookup_path_ci(parent_path) {
+        let parent = match lookup_path_with(&fs, parent_path, case) {
             Ok(inode) => inode,
             Err(Error::NotFound) => return Err(status::STATUS_OBJECT_PATH_NOT_FOUND),
             Err(error) => return Err(map_error(error)),
@@ -1287,12 +1731,13 @@ pub fn create(
     if step == Step::Open {
         let ino = {
             let fs = mount.open()?;
-            fs.lookup_path_ci(path).map_err(map_error)?.ino
+            lookup_path_with(&fs, path, case).map_err(map_error)?.ino
         };
         return Ok(Outcome { ino, action });
     }
 
     with_writer(state, Durability::Now, |writer| {
+    make_room(writer)?;
     let ino = match step {
         // True because `Step::Open` returned above -- but a kernel driver returns an error rather than
         // panicking on an invariant it would like to hold.  `unreachable!` here was a bugcheck waiting
@@ -1310,7 +1755,7 @@ pub fn create(
             // find it, and a fresh mount would answer from the last checkpoint.
             let existing = {
                 let view = writer.view().map_err(map_error)?;
-                view.lookup_path(path).map_err(map_error)?.ino
+                lookup_path_with(&view, path, case).map_err(map_error)?.ino
             };
             if directory_requested {
                 // **Unreachable through `create::decide`, and that is the point.**  The I/O
@@ -1399,13 +1844,56 @@ pub fn facts_of(device: &dyn BlockDevice) -> core::result::Result<crate::serve::
         total_units: sb.geometry.block_count,
         available_units: u64::from(sit.free_segment_count())
             * u64::from(sb.geometry.blocks_per_seg),
-        sectors_per_unit: 8,
-        bytes_per_sector: 512,
+        units_per_segment: sb.geometry.blocks_per_seg,
+        // **The allocation unit comes from the superblock, not from a constant.**  F2FS validates
+        // `log_sectorsize` (9..=12) and `log_sectors_per_block` against the block size, so a volume whose
+        // sectors are 4096 bytes completes one sector to a block and one whose sectors are 512 completes
+        // eight.  Both products are 4096, which is why a hardcoded `8 * 512` still produced the right
+        // *byte* count -- and the wrong `BytesPerSector` and `SectorsPerAllocationUnit` in the two
+        // structures a caller reads (the same defect shape as the free-space bit: a number that is right
+        // on the volumes we happened to test and wrong on one we did not).
+        sectors_per_unit: 1u32 << sb.raw.log_sectors_per_block,
+        bytes_per_sector: 1u32 << sb.raw.log_sectorsize,
         // A disk device type, supplied by the driver rather than read from a header -- the one
         // constant in this module that no test asserts a value for, because none is grounded.
         device_type: 7,
         characteristics: 0,
     })
+}
+
+/// Keeps a mounted volume's free-space answer current.
+///
+/// **The facts are read once, at mount, and a volume's free space is not.**  Every segment the allocator
+/// retires changes it, and a mount-time number is wrong the moment a caller writes -- measured: `dir C:\\`
+/// on a volume that had just been used still printed the figure from mount, because nothing re-read it.
+/// A caller that sizes a copy, a log, or a quota decision from that number decides on a volume that no
+/// longer exists, and the error grows with the session.
+///
+/// The live writer is the authority while one exists: its counter is the same `free_segment_count` the next
+/// checkpoint publishes, so the answer changes exactly when the volume does.  With no writer every mutation
+/// has already committed and refreshed the figure, so there is nothing to re-read -- and deliberately no
+/// SIT read here, because a volume query can arrive above `PASSIVE_LEVEL` where this driver's device I/O is
+/// refused.  This function touches memory only, which is what makes it safe to call from the query path.
+pub(crate) fn refresh_volume_facts(state: &mut crate::context::DeviceState) {
+    let Some(free_segments) = state.writer.as_ref().map(f2fs_core::Writer::free_segments) else {
+        return;
+    };
+    set_available_units(state, free_segments);
+}
+
+/// The free figure a volume reports when the SIT says `free_segments` main-area segments are allocatable.
+///
+/// One function for the three places that answer it -- a write-through commit, a deferred commit, and a
+/// volume query -- so the figure a caller reads cannot disagree with the checkpoint it sits on.
+#[must_use]
+pub(crate) fn free_units(free_segments: u32, units_per_segment: u32) -> u64 {
+    u64::from(free_segments) * u64::from(units_per_segment)
+}
+
+/// Writes [`free_units`] into a mounted volume's facts.
+fn set_available_units(state: &mut crate::context::DeviceState, free_segments: u32) {
+    state.volume.facts.available_units =
+        free_units(free_segments, state.volume.facts.units_per_segment);
 }
 
 /// **READONLY is a permission, so it must be enforced and not merely reported.**  `SetFileAttributes` writes it
@@ -1461,6 +1949,39 @@ pub fn file_facts(
         let stored_dos = fs.dos_attributes(&inode).unwrap_or(None);
         Ok((inode, ea_size, stored_dos))
     })?;
+    // **The short name is optional, so a failure to derive it must not fail the query.**
+    // The root inode's parent is not a readable directory (its `i_pino` is 0 on a formatted
+    // volume), and treating that as an error made `C:\` itself unopenable: `dir C:\` and
+    // `GetVolumeInformation` failed with STATUS_OBJECT_NAME_NOT_FOUND while every file under the
+    // root still opened.  The same applies to an inode whose dentry cannot be read; the caller
+    // gets its other facts and an empty alternate name.
+    let short_name = with_view(state, |fs| {
+        if inode.ino == mount.root_ino {
+            return Ok(Vec::new());
+        }
+        let parent = match fs.inode(inode.i.i_pino) {
+            Ok(parent) if parent.is_dir() => parent,
+            _ => return Ok(Vec::new()),
+        };
+        let mut names: Vec<(Vec<u8>, u32)> = Vec::new();
+        fs.readdir(&parent, |entry| {
+            names.push((entry.name.clone(), entry.ino));
+            Ok(())
+        })
+        .map_err(map_error)?;
+        let entries: Vec<(&[u8], u32)> = names.iter().map(|(name, ino)| (name.as_slice(), *ino)).collect();
+        let shorts = crate::shortname::assign(&entries);
+        let own = &inode.i.i_name[..inode.i.i_namelen as usize];
+        for (index, (name, entry_ino)) in names.iter().enumerate() {
+            if *entry_ino == inode.ino && name.as_slice() == own {
+                if let Some(units) = shorts[index] {
+                    return Ok(units.iter().copied().take_while(|&unit| unit != 0).collect());
+                }
+                break;
+            }
+        }
+        Ok(Vec::new())
+    })?;
     let name = {
         let mut bytes = Vec::new();
         if inode.ino != mount.root_ino {
@@ -1485,6 +2006,7 @@ pub fn file_facts(
         alignment: 0,
         position: 0,
         name,
+        short_name,
     })
 }
 
@@ -1595,7 +2117,12 @@ fn open_writer<'d>(device: &'d dyn BlockDevice) -> f2fs_core::Result<Writer<'d>>
 /// do not benefit from write-back -- rare, and correctness is not negotiable for the alternative.
 pub(crate) fn commit_pending(state: &mut crate::context::DeviceState) -> core::result::Result<(), i32> {
     if let Some(mut writer) = state.writer.take() {
+        // Read the counter before the commit consumes the writer: it is the same number the checkpoint
+        // this commit writes carries, and the volume's facts must agree with the checkpoint a caller's
+        // next query sits on top of.
+        let free_segments = writer.free_segments();
         writer.commit().map_err(map_error)?;
+        set_available_units(state, free_segments);
     }
     Ok(())
 }
@@ -1635,6 +2162,11 @@ fn with_writer<T>(
         let mut writer = open_writer(device).map_err(map_error)?;
         let out = body(&mut writer)?;
         writer.commit().map_err(map_error)?;
+        // The writer is about to be dropped, and it is the only thing that knows how many segments this
+        // request retired.  Publish that into the volume's facts before it goes, or the answer a caller
+        // reads is the mount's.
+        let free_segments = writer.free_segments();
+        set_available_units(state, free_segments);
         return Ok(out);
     }
     if state.writer.is_none() {
@@ -1684,6 +2216,7 @@ fn with_writer<T>(
         let writer = state.writer.as_mut().expect("installed above");
         writer.commit().map_err(map_error)?;
     }
+    refresh_volume_facts(state);
     Ok(out)
 }
 
@@ -1813,6 +2346,7 @@ mod tests {
             open_counts: Default::default(),
             locks: Default::default(),
             inodes: Default::default(),
+            notify: Default::default(),
         };
         state.volume.read_only = true;
 
@@ -2075,6 +2609,58 @@ mod tests {
         );
     }
 
+    /// The size a failed query must report is the descriptor's own length, not another call's.
+    ///
+    /// The object manager allocates once from that number and never retries a second
+    /// `STATUS_BUFFER_TOO_SMALL` (`ObGetObjectSecurity`), so a size that is too small ends in
+    /// `NtSaveKeyEx` failing with `0xC000000D` — measured as the intermittent `ERROR_CREATE_HIVE`.
+    #[test]
+    fn the_failure_size_is_the_descriptors_own_length() {
+        let state = state();
+        let needed = security_descriptor_length(&state.volume, 3).expect("a length");
+        let mut small = [0u8; 8];
+        assert_eq!(
+            query_security(&state, 3, &mut small),
+            Err(crate::status::STATUS_BUFFER_TOO_SMALL),
+            "an 8-byte buffer cannot hold the descriptor"
+        );
+        assert!(needed > 8, "the reported size is the real one");
+        let mut exact = alloc::vec![0u8; needed];
+        assert_eq!(query_security(&state, 3, &mut exact), Ok(needed), "the exact size fits");
+    }
+
+    /// A stored blob that is not a descriptor is not served as one.
+    ///
+    /// Measured as the intermittent `ERROR_CREATE_HIVE`: the object manager asked for the size, was
+    /// told a stored 10-byte xattr was the descriptor, allocated that, and then the descriptor the
+    /// driver built on the retry was 128 bytes -- so the save failed with `STATUS_BUFFER_TOO_SMALL`
+    /// every time that xattr happened to be the one read.
+    #[test]
+    fn an_unparseable_stored_descriptor_falls_back_to_the_mode_projection() {
+        use f2fs_core::ntsec::SecurityDescriptor as CoreSd;
+
+        let mut state = state();
+        {
+            let mount = state.volume.mount.as_ref().expect("mounted");
+            let mut writer = open_writer(mount.device()).expect("writer");
+            writer
+                .set_xattr(
+                    3,
+                    f2fs_core::xattr::INDEX_TRUSTED,
+                    SECURITY_DESCRIPTOR_SUFFIX,
+                    &[0xA5u8; 10],
+                )
+                .expect("write the junk xattr");
+            writer.commit().expect("commit");
+        }
+
+        let mut buffer = [0u8; 512];
+        let n = query_security(&state, 3, &mut buffer).expect("the query still answers");
+        let sd = CoreSd::parse(&buffer[..n]).expect("the answer is a real descriptor, not the blob");
+        assert!(sd.dacl.is_some(), "the mode projection carries a DACL");
+        assert_ne!(n, 10, "the junk blob's length is not reported");
+    }
+
     /// A mask that does not name a part does not touch it.
     #[test]
     fn set_security_writes_only_what_the_mask_names() {
@@ -2100,7 +2686,7 @@ mod tests {
         let mut state = state();
         let mut buffer = alloc::vec![0u8; 16384];
         let listing =
-            read_directory(&state, 3, 0, None, &mut buffer, false).expect("list the root");
+            read_directory(&state, 3, 0, None, &mut buffer, false, CasePolicy::DEFAULT).expect("list the root");
         assert!(listing.information > 0, "the root has entries");
         let record = &buffer[..listing.information];
         let at = |i: usize, r: &[u8]| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
@@ -2143,12 +2729,12 @@ mod tests {
 
         // The whole directory first, so the comparison below is against a real listing.
         let mut all = alloc::vec![0u8; 16384];
-        let listed = read_directory(&state, 3, 0, None, &mut all, false).expect("list everything");
+        let listed = read_directory(&state, 3, 0, None, &mut all, false, CasePolicy::DEFAULT).expect("list everything");
         assert_ne!(at(0, &all), 0, "a multi-record chain continues past its first record");
 
         // And now one record.
         let mut one = alloc::vec![0u8; 16384];
-        let single = read_directory(&state, 3, 0, None, &mut one, true).expect("list one");
+        let single = read_directory(&state, 3, 0, None, &mut one, true, CasePolicy::DEFAULT).expect("list one");
         assert!(single.information > 0, "one entry is returned, not none");
         assert_eq!(
             at(0, &one),
@@ -2177,19 +2763,19 @@ mod tests {
     fn a_continuation_returns_the_next_entries_rather_than_matching_the_marker() {
         let mut state = state();
         let mut first = alloc::vec![0u8; 16384];
-        let one = read_directory(&state, 3, 0, None, &mut first, true).expect("the first entry");
+        let one = read_directory(&state, 3, 0, None, &mut first, true, CasePolicy::DEFAULT).expect("the first entry");
         assert!(one.information > 0);
         assert_eq!(one.next_cursor, 1, "one record, one step");
 
         // What a continuation looks like if the marker *were* used as a filter: nothing matches it.
         let mut filtered = alloc::vec![0u8; 16384];
-        let none = read_directory(&state, 3, 1, Some("no-such-name-anywhere"), &mut filtered, true)
+        let none = read_directory(&state, 3, 1, Some("no-such-name-anywhere"), &mut filtered, true, CasePolicy::DEFAULT)
             .expect("the marker as a filter");
         assert_eq!(none.information, 0, "a filter that matches nothing returns nothing");
 
         // And what the handler does instead: no filter on a continuation, so the next entry comes back.
         let mut next = alloc::vec![0u8; 16384];
-        let second = read_directory(&state, 3, 1, None, &mut next, true).expect("the next entry");
+        let second = read_directory(&state, 3, 1, None, &mut next, true, CasePolicy::DEFAULT).expect("the next entry");
         assert!(second.information > 0, "the enumeration continues past the first entry");
         assert_eq!(second.next_cursor, 2);
     }
@@ -2222,6 +2808,7 @@ mod tests {
             open_counts: Default::default(),
             locks: Default::default(),
             inodes: Default::default(),
+            notify: Default::default(),
         }
     }
 
@@ -2236,6 +2823,31 @@ mod tests {
             crate::serve::VolumeFacts::default(),
             leak(Box::new(device), 3).expect("a mount with a UUID"),
         )
+    }
+
+    /// A formatted volume carrying one dentry whose name NT would read as stream syntax.
+    ///
+    /// It is made through the **core writer**, the way Linux would make it: the driver must be able
+    /// to consume such a name even though it refuses to mint one.
+    fn volume_with_colon_name(name: &[u8]) -> crate::context::DeviceState {
+        let device = VecDevice::zeroed(16384);
+        format(&device, &FormatOptions::default()).expect("format");
+        {
+            let mut writer = Writer::open(&device).expect("open");
+            writer.create_file(3, name, b"payload").expect("create");
+            writer.commit().expect("commit");
+        }
+        crate::context::DeviceState {
+            volume: with_mount(
+                crate::serve::VolumeFacts::default(),
+                leak(Box::new(device), 3).expect("a mount with a UUID"),
+            ),
+            writer: None,
+            open_counts: Default::default(),
+            locks: Default::default(),
+            inodes: Default::default(),
+            notify: Default::default(),
+        }
     }
 
     /// A formatted volume with one empty file, mounted read-write.
@@ -2261,6 +2873,7 @@ mod tests {
                 open_counts: Default::default(),
                 locks: Default::default(),
                 inodes: Default::default(),
+                notify: Default::default(),
             },
             ino,
         )
@@ -2499,6 +3112,271 @@ mod tests {
         assert_ne!(opened.ino, 0, "and it names the file that was there");
     }
 
+    /// The request's `SL_CASE_SENSITIVE` decides whether a differently-cased name is the same file,
+    /// and the stored spelling is what delete uses.
+    ///
+    /// Three facts, and each of them was wrong before the policy was threaded through: a sensitive
+    /// create must not *open* an entry whose bytes differ (`Readme.TXT` and `readme.txt` are two
+    /// files on an F2FS volume), a folding one must, and a delete under a folded handle must remove
+    /// the **stored** name rather than the caller's spelling -- the writer is exact, so passing the
+    /// caller's bytes through failed with `STATUS_OBJECT_NAME_NOT_FOUND` on the file it held.
+    #[test]
+    fn the_case_policy_decides_identity_and_delete_uses_the_stored_name() {
+        let mut state = state();
+        let created = create_with(
+            &mut state,
+            "/Readme.TXT",
+            create::FILE_CREATED,
+            Step::Create,
+            0,
+            CasePolicy::SENSITIVE,
+        )
+        .expect("a sensitive create");
+
+        // The sensitive walk does not see it under another case; the folded one does.
+        assert_eq!(
+            resolve_with(&state, "/readme.txt", CasePolicy::SENSITIVE).unwrap().0,
+            Presence::Missing
+        );
+        assert_eq!(
+            resolve_with(&state, "/readme.txt", CasePolicy::DEFAULT).unwrap(),
+            (Presence::File, created.ino)
+        );
+
+        // A sensitive delete of the other spelling must not touch it.
+        assert_eq!(
+            remove_with(&mut state, 3, b"readme.txt", CasePolicy::SENSITIVE),
+            Err(status::STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        assert_eq!(resolve(&state, "/Readme.TXT").unwrap().0, Presence::File);
+
+        // A folded delete names the entry in another case, and removes what is stored.
+        remove_with(&mut state, 3, b"readme.txt", CasePolicy::DEFAULT).expect("folded delete");
+        assert_eq!(
+            resolve(&state, "/Readme.TXT").unwrap().0,
+            Presence::Missing,
+            "the stored entry is gone, not just the spelling the caller used"
+        );
+    }
+
+    /// `:` is NT's stream separator, so a **new** name carrying one is refused rather than minted.
+    ///
+    /// The reference is fastfat: `FsRtlIsFatDbcsLegal` and `FsRtlIsAnsiCharacterLegalHpfs` both
+    /// exclude `:`, so a create fails `STATUS_OBJECT_NAME_INVALID`.  The check is on the *name*, not
+    /// the whole path: a rename target's `FILE_RENAME_INFORMATION` may still carry a `\??\D:`
+    /// device prefix.  Reading an existing colon name is the other half, and is tested separately --
+    /// refusing it would break the Linux round trip.
+    #[test]
+    fn stream_syntax_is_refused_when_it_would_mint_a_name() {
+        let mut state = state();
+        for path in ["/foo:bar", "/foo:", "/:bar"] {
+            assert_eq!(
+                create(&mut state, path, create::FILE_CREATED, Step::Create, 0),
+                Err(status::STATUS_OBJECT_NAME_INVALID),
+                "path {path}"
+            );
+        }
+        let created = create(&mut state, "/plain", create::FILE_CREATED, Step::Create, 0)
+            .expect("a plain name still creates");
+        assert_eq!(
+            rename(&mut state, 3, b"plain", 3, b"plain:stream", false),
+            Err(status::STATUS_OBJECT_NAME_INVALID),
+            "a rename target cannot mint a stream-shaped name"
+        );
+        assert_eq!(
+            link(&mut state, created.ino, 3, b"plain:stream"),
+            Err(status::STATUS_OBJECT_NAME_INVALID),
+            "and neither can a link"
+        );
+        // The refusals did not remove or rename the file.
+        assert_eq!(resolve(&state, "/plain").unwrap(), (Presence::File, created.ino));
+    }
+
+    /// A colon name a Linux driver made must still be **readable and removable** through NT.
+    ///
+    /// This is the round-trip requirement, and it is why the refusal above is limited to
+    /// `Step::Create`: consuming a name another driver wrote is not the same as minting one this
+    /// platform cannot spell.  Enumeration, lookup, open, rename-away and delete all work; only
+    /// creating a *new* colon name is refused.
+    #[test]
+    fn a_linux_colon_name_round_trips_but_a_new_one_cannot_be_minted() {
+        let mut state = volume_with_colon_name(b"linux:name");
+
+        // Visible by the literal name, and openable -- the handle path a reader needs.
+        assert_eq!(resolve(&state, "/linux:name").unwrap().0, Presence::File);
+        let opened = create(&mut state, "/linux:name", create::FILE_OPENED, Step::Open, 0)
+            .expect("open the existing colon name");
+        assert_ne!(opened.ino, 0);
+
+        // The enumeration filter treats the colon literally too, so a backup walk can name it.
+        let mut buffer = alloc::vec![0u8; 4096];
+        let listing = read_directory(
+            &state,
+            3,
+            0,
+            Some("linux:*"),
+            &mut buffer,
+            false,
+            CasePolicy::DEFAULT,
+        )
+        .expect("list");
+        assert!(listing.information > 0, "the literal colon name is reachable by pattern");
+
+        // Replace is a modification of an existing entry, not a mint, so it is allowed as well.
+        let replaced = create(&mut state, "/linux:name", create::FILE_OVERWRITTEN, Step::Replace, 0)
+            .expect("replace the existing colon name");
+        assert_eq!(replaced.ino, opened.ino);
+
+        // Minting a new one is not.
+        assert_eq!(
+            create(&mut state, "/new:name", create::FILE_CREATED, Step::Create, 0),
+            Err(status::STATUS_OBJECT_NAME_INVALID)
+        );
+
+        // And the name can be renamed to something NT can spell, then deleted.
+        rename(&mut state, 3, b"linux:name", 3, b"spelled", false).expect("rename away");
+        assert_eq!(resolve(&state, "/spelled").unwrap().0, Presence::File);
+        remove(&mut state, 3, b"spelled").expect("delete");
+        assert_eq!(resolve(&state, "/spelled").unwrap().0, Presence::Missing);
+    }
+
+    /// `FSCTL_FILE_LEVEL_TRIM` reaches compaction, and a volume with nothing stranded answers
+    /// success without moving a block -- the button must not fail on a volume that is already tidy.
+    #[test]
+    fn retrim_compacts_and_reports_no_segments_on_a_clean_volume() {
+        let mut state = state();
+        let report = compact_volume(&mut state, 4).expect("retrim");
+        assert_eq!(report.segments, 0, "nothing is stranded on a fresh volume");
+        assert!(!report.reclaimed());
+        assert_eq!(report.free_segments_before, report.free_segments_after);
+    }
+
+    /// The directory filter folds with the handle that asked for it.
+    ///
+    /// `FindFirstFile("*.TXT")` on a case-insensitive volume must find `Hello.TXT` and `hello.txt`
+    /// alike; a handle opened with `SL_CASE_SENSITIVE` keeps the exact comparison.  The guest
+    /// rounds missed this because every fixture name was lowercase, so the exact matcher passed by
+    /// luck.
+    #[test]
+    fn the_directory_filter_folds_with_the_handles_policy() {
+        let mut state = state();
+        create(&mut state, "/Hello.TXT", 0, Step::Create, 0).expect("create");
+
+        let mut folded = alloc::vec![0u8; 4096];
+        let listing = read_directory(
+            &state,
+            3,
+            0,
+            Some("*.txt"),
+            &mut folded,
+            false,
+            CasePolicy::DEFAULT,
+        )
+        .expect("list");
+        assert!(listing.information > 0, "a folded filter finds Hello.TXT");
+
+        let mut exact = alloc::vec![0u8; 4096];
+        let none = read_directory(
+            &state,
+            3,
+            0,
+            Some("*.txt"),
+            &mut exact,
+            false,
+            CasePolicy::SENSITIVE,
+        )
+        .expect("list");
+        assert_eq!(none.information, 0, "a sensitive handle does not fold the pattern");
+    }
+
+    /// The volume bitmap's header is the FSCTL's, and a short buffer reports the size to allocate.
+    #[test]
+    fn the_volume_bitmap_has_the_fsctl_layout_and_reports_its_size() {
+        let state = state();
+        let mut out = alloc::vec![0u8; 65536];
+        let needed = volume_bitmap(&state.volume, 0, &mut out).expect("bitmap");
+        assert!(needed > 16, "the volume has blocks");
+        assert_eq!(u64::from_le_bytes(out[..8].try_into().expect("start")), 0);
+        let size = usize::try_from(u64::from_le_bytes(out[8..16].try_into().expect("size")))
+            .expect("fits");
+        assert_eq!(size, needed - 16);
+        assert!(
+            out[16..needed].iter().any(|b| *b != 0),
+            "a formatted volume has live segments"
+        );
+
+        let mut small = [0u8; 8];
+        assert_eq!(
+            volume_bitmap(&state.volume, 0, &mut small),
+            Err(status::STATUS_BUFFER_TOO_SMALL)
+        );
+        let reported =
+            usize::try_from(u64::from_le_bytes(small[..8].try_into().expect("size"))).expect("fits");
+        assert_eq!(reported, needed - 16, "the short answer names the buffer to allocate");
+    }
+
+    /// A non-zero `StartingLcn` is honoured: the header echoes it and the bitmap covers only the
+    /// range from there, which is the input contract the `METHOD_NEITHER` arm copies.
+    #[test]
+    fn the_volume_bitmap_starts_where_the_caller_asks() {
+        let state = state();
+        let mut full = alloc::vec![0u8; 65536];
+        let needed = volume_bitmap(&state.volume, 0, &mut full).expect("full bitmap");
+        let mut from_eight = alloc::vec![0u8; 65536];
+        let partial = volume_bitmap(&state.volume, 8, &mut from_eight).expect("partial bitmap");
+        assert_eq!(
+            u64::from_le_bytes(from_eight[..8].try_into().expect("start")),
+            8,
+            "StartingLcn is echoed, not normalised to zero"
+        );
+        assert!(partial <= needed, "a later start cannot need more bytes");
+        let size = usize::try_from(u64::from_le_bytes(
+            from_eight[8..16].try_into().expect("size"),
+        ))
+        .expect("fits");
+        assert_eq!(size, partial - 16, "BitmapSize excludes the header");
+        // The first full-buffer bit was segment 0; starting at 8 drops exactly its first byte.
+        assert_eq!(&from_eight[16..partial], &full[17..needed - 8 + 8], "shifted by one byte");
+    }
+
+    /// The NT flag and the core's argument have opposite polarity, and the inversion is one place.
+    ///
+    /// Both carriers are checked: this kernel records the caller's intent as
+    /// `FO_OPENED_CASE_SENSITIVE` on the file object (`ntoskrnl/io/iomgr/file.c:1139`) and does not
+    /// set `SL_CASE_SENSITIVE`, so reading only the stack flag would fold for a caller that asked
+    /// for exact.
+    #[test]
+    fn the_case_policy_is_nts_flag_inverted_once() {
+        assert_eq!(
+            CasePolicy::from_stack_flags(0),
+            CasePolicy::DEFAULT,
+            "no flag means fold"
+        );
+        assert_eq!(
+            CasePolicy::from_stack_flags(crate::irp::SL_CASE_SENSITIVE),
+            CasePolicy::SENSITIVE,
+            "SL_CASE_SENSITIVE means exact"
+        );
+        assert_eq!(
+            CasePolicy::from_request(0, true),
+            CasePolicy::SENSITIVE,
+            "the file object's flag means exact on its own"
+        );
+        assert_eq!(
+            CasePolicy::from_request(crate::irp::SL_CASE_SENSITIVE, false),
+            CasePolicy::SENSITIVE,
+            "and so does the stack flag"
+        );
+        assert_eq!(CasePolicy::from_request(0, false), CasePolicy::DEFAULT);
+        assert!(CasePolicy::DEFAULT.folds());
+        assert!(!CasePolicy::SENSITIVE.folds());
+        // The other create flags share the byte and must not be mistaken for this one.
+        assert_eq!(
+            CasePolicy::from_stack_flags(crate::irp::SL_OPEN_TARGET_DIRECTORY),
+            CasePolicy::DEFAULT
+        );
+    }
+
     /// Overwriting a file truncates it; overwriting a *directory* that is not empty is refused with
     /// the status a caller expects, rather than truncating something that is not a file.
     #[test]
@@ -2603,12 +3481,91 @@ mod tests {
         );
         assert!(facts.available_units > 0, "a fresh volume has free space");
         assert!(facts.available_units <= facts.total_units);
+        // **The allocation unit is the geometry's, not a constant.**  A 512-byte-sector volume is eight
+        // sectors to a block and a 4096-byte-sector one is a single sector; both are the same 4096 bytes,
+        // so a caller's byte figure was right either way -- and the two fields it reads were not.
+        assert_eq!(facts.bytes_per_sector, 512, "mkfs.f2fs's default sector");
+        assert_eq!(facts.sectors_per_unit, 8, "eight 512-byte sectors complete a block");
+        assert_eq!(
+            facts.sectors_per_unit * facts.bytes_per_sector,
+            4096,
+            "an allocation unit is one 4 KiB block, whichever sector size completes it"
+        );
+        assert_eq!(facts.units_per_segment, 512, "log_blocks_per_seg is 9");
+        assert_eq!(
+            facts.available_units % u64::from(facts.units_per_segment),
+            0,
+            "the free figure is whole segments, so it is exactly `free_segments * units_per_segment`"
+        );
         assert_eq!(
             facts.file_system_name,
             "F2FS".encode_utf16().collect::<Vec<u16>>(),
             "the name a caller sees"
         );
         assert_eq!(facts.component_name_limit, 255, "F2FS's name limit");
+    }
+
+    /// **A write moves the free space a volume query answers.**  The mount reads the SIT once; the
+    /// figure must then follow the volume.  This is the host-side proof of the defect the guest showed as
+    /// a `dir` that printed mount-time free space after the volume had been written to: the assertion is
+    /// against the **checkpoint's own `free_segment_count`**, the number `dump.f2fs` reads, rather than
+    /// against the driver's own arithmetic.
+    #[test]
+    fn a_write_moves_the_free_space_a_volume_query_answers() {
+        use f2fs_core::checkpoint::Checkpoint;
+        use f2fs_core::superblock::Superblock;
+
+        let mut state = state();
+        {
+            let dev = Mount::device_of(state.volume.mount.as_ref().expect("mounted"));
+            state.volume.facts = facts_of(dev).expect("facts");
+        }
+        let before = state.volume.facts.available_units;
+        assert!(before > 0, "a fresh volume has free space");
+
+        // Four megabytes is 1024 blocks -- two whole segments, more than the fixture's current segments
+        // have free, so the allocator has to retire at least one and the number must move.
+        let created = create(&mut state, "/free-space.bin", create::FILE_CREATED, Step::Create, 0)
+            .expect("create");
+        let data = alloc::vec![0x5au8; 4 * 1024 * 1024];
+        write(&mut state, created.ino, 0, &data, true).expect("write");
+
+        let dev = Mount::device_of(state.volume.mount.as_ref().expect("mounted"));
+        let sb = Superblock::read(dev).expect("superblock");
+        let ck = Checkpoint::read(dev, &sb).expect("checkpoint");
+        let checkpoint_units =
+            free_units(ck.raw.free_segment_count, state.volume.facts.units_per_segment);
+        assert_eq!(
+            state.volume.facts.available_units, checkpoint_units,
+            "the figure a caller reads is the checkpoint's, after the write that moved it"
+        );
+        assert!(
+            state.volume.facts.available_units < before,
+            "four megabytes retired at least one segment (before {before}, after {})",
+            state.volume.facts.available_units
+        );
+    }
+
+    /// The arithmetic a volume query answers with, isolated: whole segments, and the **live** count is
+    /// what a write must move.
+    #[test]
+    fn free_space_is_whole_segments_and_follows_the_writer() {
+        assert_eq!(free_units(0, 512), 0);
+        assert_eq!(free_units(1, 512), 512);
+        assert_eq!(free_units(458, 512), 234_496, "the installed volume's SIT count");
+        assert_eq!(free_units(458, 512) * 4096, 960_495_616, "the bytes `dir` printed once fixed");
+    }
+
+    /// The root has no readable parent, so the alternate name cannot be derived -- and that must
+    /// not fail the query.  Regression measured on the live guest: `dir C:\\` and
+    /// `GetVolumeInformation` returned `STATUS_OBJECT_NAME_NOT_FOUND` while a file under the root
+    /// still opened, because `file_facts` propagated the root-parent lookup error.
+    #[test]
+    fn facts_for_the_root_are_served_without_an_alternate_name() {
+        let state = state();
+        let facts = file_facts(&state, 3).expect("the root's facts must be served");
+        assert!(facts.short_name.is_empty(), "the root has no parent dentry");
+        assert_eq!(facts.index, 3, "the inode number is still reported");
     }
 
     /// A file's facts come from its inode, and a file that was just created has them.
@@ -2668,40 +3625,48 @@ mod tests {
     /// NT's wildcards, including the cases that make a naive matcher wrong.
     #[test]
     fn wildcards_match_the_way_nt_says() {
-        assert!(matches("*", "anything"));
-        assert!(matches("*", ""), "the empty name is matched by a bare star");
-        assert!(matches("*.txt", "notes.txt"));
-        assert!(!matches("*.txt", "notes.txt.bak"));
-        assert!(matches("a?c", "abc"));
-        assert!(!matches("a?c", "ac"));
-        assert!(!matches("a?c", "abbc"));
+        let fold = CasePolicy::DEFAULT;
+        let exact = CasePolicy::SENSITIVE;
+        assert!(matches("*", "anything", fold));
+        assert!(matches("*", "", fold), "the empty name is matched by a bare star");
+        assert!(matches("*.txt", "notes.txt", fold));
+        assert!(!matches("*.txt", "notes.txt.bak", fold));
+        assert!(matches("a?c", "abc", fold));
+        assert!(!matches("a?c", "ac", fold));
+        assert!(!matches("a?c", "abbc", fold));
         // A `?` and a `*` together, and the backtracking case that a greedy matcher gets wrong.
-        assert!(matches("a*b*c", "aXXbYYc"));
-        assert!(matches("a*b*c", "abc"));
-        assert!(!matches("a*b*c", "aXXbYY"));
-        assert!(matches("*b*", "b"));
-        assert!(matches("a*a*a*", "aaaa"));
-        assert!(!matches("a*a*a*b", "aaaa"));
-        // Case matters, because the volume says it does.
-        assert!(!matches("*.TXT", "notes.txt"));
-        assert!(matches("Notes.txt", "Notes.txt"));
+        assert!(matches("a*b*c", "aXXbYYc", fold));
+        assert!(matches("a*b*c", "abc", fold));
+        assert!(!matches("a*b*c", "aXXbYY", fold));
+        assert!(matches("*b*", "b", fold));
+        assert!(matches("a*a*a*", "aaaa", fold));
+        assert!(!matches("a*a*a*b", "aaaa", fold));
+        // **The filter follows the same policy as lookup.**  A folding volume (the default, because
+        // this driver does not advertise `FILE_CASE_SENSITIVE_SEARCH`) must match `*.TXT` against
+        // `notes.txt` -- the previous exact matcher missed it while the open succeeded, so `dir`
+        // returned fewer names than the caller could open.  A handle opened with
+        // `SL_CASE_SENSITIVE` keeps the exact comparison.
+        assert!(matches("*.TXT", "notes.txt", fold), "a folded pattern finds another case");
+        assert!(matches("readme.t?t", "README.TXT", fold));
+        assert!(!matches("*.TXT", "notes.txt", exact), "the sensitive handle stays exact");
+        assert!(matches("Notes.txt", "Notes.txt", exact));
         // A pattern that is not a wildcard is an ordinary comparison.
-        assert!(matches("name", "name"));
-        assert!(!matches("name", "name2"));
+        assert!(matches("name", "name", fold));
+        assert!(!matches("name", "name2", fold));
 
         // The legacy codes NT actually sends.  ReactOS's `find.c` rewrites every pattern into these, so a
         // `dir` arrives as `<` -- and matching it literally matched nothing (zero records,
         // STATUS_NO_SUCH_FILE), which is why `dir` died on a directory that enumerated correctly.
-        assert!(matches("<", "anything"), "`<` is `*`");
-        assert!(matches("<", ""));
-        assert!(matches("<\"txt", "hello.txt"), "`*.txt` arrives as `<` + `\"` + `txt`");
-        assert!(!matches("<\"txt", "hello.txt.bak"));
-        assert!(matches(">", "a"), "`>` is `?`, one character");
-        assert!(!matches(">", "ab"));
-        assert!(matches("h>.txt", "h1.txt"));
-        assert!(matches("\"txt", ".txt"), "`\"` is a dot");
+        assert!(matches("<", "anything", fold), "`<` is `*`");
+        assert!(matches("<", "", fold));
+        assert!(matches("<\"txt", "hello.txt", fold), "`*.txt` arrives as `<` + `\"` + `txt`");
+        assert!(!matches("<\"txt", "hello.txt.bak", fold));
+        assert!(matches(">", "a", fold), "`>` is `?`, one character");
+        assert!(!matches(">", "ab", fold));
+        assert!(matches("h>.txt", "h1.txt", fold));
+        assert!(matches("\"txt", ".txt", fold), "`\"` is a dot");
         // And the codes compose with the real wildcards.
-        assert!(matches("h<.txt", "hello.txt"));
+        assert!(matches("h<.txt", "hello.txt", fold));
     }
 
     /// Reading a file: the whole thing, a window into it, past its end, and the two refusals.
@@ -2971,12 +3936,24 @@ mod tests {
             Presence::Missing,
             "the name is gone from the root"
         );
-        // The inode it named is gone too, which is what `unlink`'s accounting is about -- and the
-        // status says so: the inode cannot be read because there is no longer one to read.
+        // **The inode outlives the name, on purpose.**  NT may still hold a handle to it, so the
+        // delete records it on the checkpoint's orphan list instead of freeing it; a read through
+        // the old ino keeps working, which is exactly what an open handle needs.
+        let mut buf = [0u8; 4];
+        assert!(
+            read(&state, outcome.ino, 0, &mut buf).is_ok(),
+            "a handle opened before the delete still reads"
+        );
+        // The next writer open replays the list: the inode is freed and the commit publishes it.
+        {
+            let mount = state.volume.mount.as_ref().expect("mounted");
+            let mut w = f2fs_core::Writer::open(Mount::device_of(mount)).expect("writer");
+            w.commit().expect("replay and publish");
+        }
         assert_eq!(
-            read(&state, outcome.ino, 0, &mut [0u8; 4]),
+            read(&state, outcome.ino, 0, &mut buf),
             Err(status::STATUS_OBJECT_NAME_NOT_FOUND),
-            "the inode the name referred to is gone"
+            "after replay the inode is gone"
         );
     }
 
@@ -3153,7 +4130,7 @@ mod tests {
         let mut cursor = 0u32;
         for _ in 0..3 {
             let mut buffer = alloc::vec![0u8; 16384];
-            let listing = read_directory(&state, 3, cursor, Some("*.log"), &mut buffer, true)
+            let listing = read_directory(&state, 3, cursor, Some("*.log"), &mut buffer, true, CasePolicy::DEFAULT)
                 .expect("filtered listing");
             if listing.information == 0 {
                 assert_eq!(listing.status, status::STATUS_NO_MORE_FILES, "the end is a status, not silence");
@@ -3171,7 +4148,7 @@ mod tests {
 
         // And the unfiltered listing still has everything, so the filter is not simply hiding entries.
         let mut all = alloc::vec![0u8; 16384];
-        let listed = read_directory(&state, 3, 0, None, &mut all, false).expect("everything");
+        let listed = read_directory(&state, 3, 0, None, &mut all, false, CasePolicy::DEFAULT).expect("everything");
         assert!(listed.information > 0);
         let mut count = 0;
         let mut offset = 0usize;
@@ -3195,7 +4172,7 @@ mod tests {
         let mut buffer = alloc::vec![0u8; 16384];
 
         // A pattern that cannot match anything, asked for the first time.
-        let first = read_directory(&state, 3, 0, Some("*.no-such-extension"), &mut buffer, false)
+        let first = read_directory(&state, 3, 0, Some("*.no-such-extension"), &mut buffer, false, CasePolicy::DEFAULT)
             .expect("an empty first query is a status, not an error");
         assert_eq!(first.information, 0);
         assert_eq!(
@@ -3205,7 +4182,7 @@ mod tests {
         );
 
         // The same pattern, but as a continuation.
-        let later = read_directory(&state, 3, 1, Some("*.no-such-extension"), &mut buffer, false)
+        let later = read_directory(&state, 3, 1, Some("*.no-such-extension"), &mut buffer, false, CasePolicy::DEFAULT)
             .expect("still a status");
         assert_eq!(later.information, 0);
         assert_eq!(
@@ -3222,7 +4199,7 @@ mod tests {
                 .expect("a decision");
         create(&mut state, "/sub", action, step, crate::create::FILE_DIRECTORY_FILE).expect("mkdir");
         let sub_ino = resolve(&state, "/sub").expect("resolve").1;
-        let sub = read_directory(&state, sub_ino, 0, None, &mut buffer, false).expect("a new directory");
+        let sub = read_directory(&state, sub_ino, 0, None, &mut buffer, false, CasePolicy::DEFAULT).expect("a new directory");
         assert_eq!(
             sub.status,
             status::STATUS_SUCCESS,
@@ -3325,6 +4302,12 @@ mod tests {
 
         // The remount is the judge: everything above has to be there, and the removed file has to be gone.
         let mount = state.volume.mount.as_ref().expect("mounted");
+        // The delete deferred the inode to the orphan list; the next writer open replays it, and
+        // that commit is what makes the inode absent from a fresh mount.
+        {
+            let mut w = f2fs_core::Writer::open(Mount::device_of(mount)).expect("writer");
+            w.commit().expect("replay and publish");
+        }
         let fresh = f2fs_core::F2fs::mount(Mount::device_of(mount)).expect("remount");
         let inode = fresh.inode(ino).expect("the written inode");
         let mut buf = alloc::vec![0u8; 7];

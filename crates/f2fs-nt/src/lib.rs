@@ -68,6 +68,7 @@ pub mod gate;
 pub mod info;
 pub mod irp;
 pub mod locks;
+pub mod notify;
 pub mod parameters;
 mod path;
 pub mod perform;
@@ -136,6 +137,7 @@ pub mod query;
 pub mod cache;
 pub mod inode;
 pub mod serve;
+pub mod shortname;
 #[cfg(windows)]
 pub mod startup;
 pub mod security;

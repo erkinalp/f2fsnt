@@ -27,15 +27,111 @@ and reclaimed whole. Three consequences govern the driver:
 Consequently the Windows Optimize path maps to **Retrim** (`FSCTL_IS_TRIM_SUPPORTED`,
 `FSCTL_FILE_LEVEL_TRIM`, DSA passed down), and `FSCTL_MOVE_FILE` is declined: on an LFS a move is a
 rewrite that consumes free segments ahead of releasing the old ones and adds flash wear -- the opposite
-of optimisation. `FSCTL_GET_VOLUME_BITMAP` is served at **segment granularity**, which is the truth and
-makes "already optimised" legible rather than mysterious.
+of optimisation. `FSCTL_GET_VOLUME_BITMAP` is **served**: the bitmap is produced at **segment granularity**
+(`perform::volume_bitmap`, exact `VOLUME_BITMAP_BUFFER` layout), which is the truth and makes
+"already optimised" legible rather than mysterious.  The control is `METHOD_NEITHER`, so its input
+(`Parameters.FileSystemControl.Type3InputBuffer`) and output (`Irp->UserBuffer`) are raw caller
+pointers.  The driver **probes** them with `ProbeForRead`/`ProbeForWrite`; the raise a bad address
+causes is caught by the hand-written i386 exception frame in `crates/f2fs-nt/seh-shim.c` (the
+shim is linked as an archive, and answers "unsupported" on other architectures).  This is not a
+preference: **LiberNT's `ntkrnlmp.exe` does not export `MmCopyVirtualMemory`** (measured against the
+medium's kernel), and importing it made `winload` refuse to start the OS.  A short output buffer
+writes nothing and completes with `STATUS_BUFFER_TOO_SMALL` and the required size in `Information`,
+which is the contract the defragmenter's one-allocation retry needs.
 
-A foreground GC pass (f2fs's "Insta-GC") is **not implemented**. When it is, it must be online-safe: a
-volume-level write exclusion, one victim segment per atomic unit with a commit per segment, and a
-segment budget per request so a clicked button cannot rewrite the volume. Each segment is either live or
-free, matching the erase block; and a crash mid-GC leaves a valid volume with, at worst, a leaked block
--- which the boot-time reconcile reclaims, which is why that repair path made this safer rather than
-just faster.
+**FSCTLs arrive as a file-system control, not a device control.**  `DeviceIoControl` on a *volume*
+handle is delivered as `IRP_MJ_FILE_SYSTEM_CONTROL` with minor `IRP_MN_USER_FS_REQUEST`; serving it
+only from `IRP_MJ_DEVICE_CONTROL` made the first live run answer `ERROR_INVALID_FUNCTION`.  Both
+majors now share `serve_fsctl`.
+
+The live probe (`scripts/e2e/probe-volbitmap.c`, run on the remastered medium) confirmed the driver
+loads with the shim, the F2FS volume is recognised (`fs=F2FS`), and the volume handle opens; the
+FSCTL itself is still refused before the driver on that live image and is being traced.
+
+A foreground GC pass (f2fs's "Insta-GC") is now **implemented in the core** as
+`Writer::compact(max_segments)`: it picks the emptiest non-current segment, moves each live block
+through the normal allocator, retargets the pointer that names it (the inode's `i_addr`, or the
+direct node's entry), frees the old block, and commits **per segment** -- one segment per atomic
+unit, the same shape the online pass below needs. A **node** block moves by having its NAT entry
+repointed; its children name nids, not addresses. The acceptance evidence is `fsck.f2fs` on a
+churned-then-compacted image: `valid_block_count matching with CP`, `free segment_count matched
+with CP`, and `next block offset is free` all Ok (`a_compacted_volume_is_accepted_by_fsck_f2fs`).
+The NT side is now wired for the **Retrim** half: `FSCTL_FILE_LEVEL_TRIM` reaches
+`perform::compact_volume` with a per-request budget of `GC_SEGMENTS_PER_REQUEST` (8 segments,
+16 MiB), so a clicked Optimize button cannot rewrite the volume. The FSCTL's file ranges are
+deliberately ignored -- acting on file offsets as if they were segments would trim live data; the
+segment is the unit that can be discarded. A **low-water trigger** now runs before allocation: when fewer than
+`GC_LOW_WATER_SEGMENTS` (2) remain, a write or create compacts up to eight segments first. It runs
+before the request has changed anything, so compaction's commits publish a consistent volume -- and
+it has to fire while a segment is still free, because a volume with none has nowhere to move a live
+block. **The discard is wired too.** `BlockDevice::discard` is a hint with a no-op default; the host
+`FileDevice` implements it by punching a hole (`FALLOC_FL_PUNCH_HOLE|KEEP_SIZE`), and `compact`
+calls it only **after** the commit that frees the segment -- before that, the old checkpoint still
+names its blocks. A successful discard sets `CP_TRIMMED`, which the next commit publishes; a
+failed one is ignored, because correctness never depended on the hint. The host test measures the
+effect (allocated 512-byte blocks fall by most of a 2 MiB segment), not just the call. Still open:
+`FSCTL_GET_VOLUME_BITMAP` at segment granularity, and the roll-forward work.
+
+### What is deliberately not on the roadmap
+
+* **Packed SSA.**  `F2FS_FEATURE_PACKED_SSA` changes the *summary block size* to
+  `F2FS_MIN_BLKSIZE` (4 KiB) when the filesystem block size is larger
+  (`recon/tools_f2fs_fs.h:658`).  This driver only supports 4 KiB blocks, where `F2FS_SUM_BLKSIZE`
+  equals the block size with or without the feature, so the bit is inert here and no packed layout
+  exists to parse.  It becomes real work only alongside 16 KiB-block support.
+* **Transparent compression.**  Out of scope by priority.  A boot volume is written far more than
+  it is read, so the decompression fast path would be the only part that pays, and the format's
+  cluster headers would have to be honoured on read before anything else.
+
+### Directory change notification and runtime short names: implemented
+
+`IRP_MN_NOTIFY_CHANGE_DIRECTORY` now queues a real watch.  `notify.rs` keeps one
+`FsRtlNotifyInitializeSync` per volume, a stable synthetic directory name per inode (`\D<ino>`, in
+boxed UTF-16 so the `PUNICODE_STRING` the kernel stores stays valid), and forwards
+`FsRtlNotifyFullChangeDirectory` for the request; `FsRtlNotifyFullReportChange` is called from
+create (added), delete and delete-on-close (removed), rename (old/new name) and hard link (added),
+and `FsRtlNotifyCleanup` runs on the directory handle's cleanup.  The pending IRP is marked with the
+`SL_PENDING_RETURNED` bit written **in place**: `IoMarkIrpPending` is a macro in this kernel and is
+not exported, so importing it is what made FreeLoader refuse the whole boot driver.  Live evidence:
+a probe's `ReadDirectoryChangesW` on a F2FS directory completed with a 22-byte
+`FILE_NOTIFY_INFORMATION` (`FILE_ACTION_ADDED`, `a.txt`) after the probe created the file; the
+installed system's shell queues its Desktop watches through the same path and the boot reaches the
+desktop with no bugchecks.
+
+Short names are **derived**, never written: `shortname.rs` mangles every name in a directory in inode
+order (uppercase ASCII, one `_` per non-ASCII character, eight-plus-three truncation with `~N`
+collision ordinals) and `perform::query_directory` fills `FILE_BOTH_DIR_INFORMATION.ShortName` for
+the whole listing, so `dir /x` shows `LONGFI~1.TXT`.  Opening by the derived name resolves the last
+component through the same assignment (`perform::resolve_short_name`) and hands the ordinary open
+path the long name; `type C:\LONGFI~1.TXT` reads the real `longfilename.txt`.  Nothing is added to
+the F2FS on-disk format.
+
+### The orphan inode file: implemented, and what it changes
+
+A delete in NT can be requested on an open handle (`FileDispositionInformation`), so the name must go
+before the inode can be freed.  The core now implements the f2fs answer end to end:
+
+* `Writer::unlink_open` clears the dentry, sets `i_links = 0`, and records the inode with
+  `record_orphan` instead of freeing it.  A hard-linked inode with another name left only drops the
+  count -- an orphan entry would free the storage the remaining name needs.
+* `commit` writes an orphan area between the checkpoint and the summaries when the list is
+  non-empty: `orphan_blocks_for(n)` blocks, each with `ino[]`, `entry_count`, `blk_addr` and
+  `blk_count`, and `cp_pack_start_sum` moved by exactly their count.  `CP_ORPHAN_PRESENT_FLAG` is
+  set with the area and cleared when there is none; the blocks are written at
+  `base + cp_pack_start_sum - orphan_blocks`.
+* `Writer::open` replays the list before the first request: the inodes are freed, and the next
+  commit publishes an empty area and clears the flag.  Replay is idempotent -- NAT tombstones keep a
+  freed inode's version but zero its block, and replay skips those -- so a crash during replay just
+  repeats it.
+* `IRP_MJ_SET_INFORMATION`'s delete path (`perform::remove_with`) uses `unlink_open`, so the
+  driver no longer frees an inode that an open handle can still read.  The space comes back on the
+  next writer open (i.e. the next mutating request) or at the next mount.
+
+Evidence: `a_recorded_orphan_is_written_into_the_pack_and_freed_on_replay` checks the on-disk area
+and the cleared layout, and `an_orphan_area_is_accepted_by_fsck_f2fs` runs `fsck.f2fs` on a volume
+with a pending orphan and again after replay -- both clean, with the name gone from a fresh mount.
+`removing_a_name_takes_it_out_of_the_directory` now asserts the NT semantics: the open inode still
+reads after the delete, and is gone after replay.
 
 ## Special files, and why the default is "show it inert"
 
@@ -208,9 +304,28 @@ implements:
   `\WINDOWS` assume case-insensitive lookup, so the driver performs a
   case-insensitive fallback scan on a miss.  Set it only when the volume was
   created with the F2FS `casefold` feature *and* the operator opts in.
-* `FILE_NAMED_STREAMS` — **not set**: F2FS has no alternate data streams, so
-  `name:stream` opens must fail with `STATUS_INVALID_PARAMETER` rather than being
-  silently accepted.
+* **The comparison policy is per request, and it has two carriers.**  NT says
+  "exact" either as `SL_CASE_SENSITIVE` in the create's `IO_STACK_LOCATION.Flags`
+  or as `FO_OPENED_CASE_SENSITIVE` on the `FILE_OBJECT`; this kernel uses the
+  file-object bit (`ntoskrnl/io/iomgr/file.c:1139`) and never sets the stack flag,
+  so a driver that read only one would fold for a caller that asked for exact.
+  `CasePolicy::from_request` takes both, the handle stores the answer, and every
+  later comparison on that handle -- the `SetInformation` delete and rename, and
+  the enumeration filter -- uses it.  The wildcard matcher folds under the *same*
+  value: otherwise `FindFirstFile("*.TXT")` missed `readme.txt` while the open
+  found it.  Delete and rename also use the **stored** spelling the lookup
+  returns, because the writer's name lookups are exact bytes.
+* `FILE_NAMED_STREAMS` — **not set**: F2FS has no alternate data streams.  The
+  colon policy is asymmetric, because the Linux round trip decides it:
+  **reading** a name like `linux:name` treats the colon literally, so a dentry
+  another driver made is still listable, openable, replaceable, renameable-away
+  and deletable; **minting** a new name with a colon is refused with
+  `STATUS_OBJECT_NAME_INVALID` (`FsRtlIsFatDbcsLegal` and
+  `FsRtlIsAnsiCharacterLegalHpfs` both exclude `:`), because the dentry would be
+  one every other NT component reads as a stream request.  The new-name check is
+  on the component, not the whole path, because a rename target may carry a
+  `\??\D:` device prefix.  This is the IFS contract, not an NTFS feature: a caller
+  that needs streams beyond it is relying on NTFS, like on ext or btrfs.
 * `FILE_SUPPORTS_REPARSE_POINTS` — **set**: symlinks are served as
   `IO_REPARSE_TAG_SYMLINK` reparse points (§6.2), so this bit is earned.
 * `FILE_SUPPORTS_ENCRYPTION`, `FILE_SUPPORTS_OBJECT_IDS` — **not set**: F2FS
@@ -281,7 +396,7 @@ driver must support, at minimum:
 | Symlinks | `i_mode` S_IFLNK (fast = inline data, slow = data block) | **Fully implemented as reparse points** — see §6.2.  A Linux/Android data partition routinely contains symlinks, so this is not an edge case. |
 | Hard links | `i_links` | Native; `FileLinkInformation` must work. |
 | Names | raw UTF-8 bytes, ≤255 | UTF-16 ⇄ UTF-8 at the boundary; on a decode failure use a documented lossy policy or refuse.  `F2FS_NAME_LEN` = 255 *bytes*, so a long UTF-16 name may not fit — must return `STATUS_OBJECT_NAME_INVALID`, not truncate. |
-| Case | byte-exact on disk | Exact match first, then a case-insensitive directory scan, unless `casefold` is enabled. |
+| Case | byte-exact on disk | Exact match first, then a case-insensitive directory scan — but only when the request did not ask for exact (`SL_CASE_SENSITIVE` / `FO_OPENED_CASE_SENSITIVE`).  The handle keeps the policy for its enumeration and its later deletes and renames, and those act on the **stored** spelling the lookup returns. |
 
 ### 6.2 Symlinks as reparse points
 
@@ -872,11 +987,14 @@ Two smaller decisions, both deliberate:
 * **the cursor advances by records *written*, not records considered.**  A record that did not fit
   in the caller's buffer is one the next call must return, so `place`'s count -- not the number of
   entries examined -- is what moves it;
-* **the wildcard match is case-sensitive.**  F2FS is case-sensitive and the volume advertises
-  `FILE_CASE_SENSITIVE_SEARCH`, so matching loosely would return names the caller's own lookups
-  cannot open.  The three legacy wildcards below `0x20` (`<`, `>`, `"`) are not implemented and
-  match literally, which is a gap worth naming: they exist for the 8.3 names this driver does not
-  generate.
+* **the wildcard match follows the same case policy the create resolved.**  It used to be exact,
+  justified by a `FILE_CASE_SENSITIVE_SEARCH` this volume does **not** advertise -- so a folded
+  volume returned fewer names than the caller could open (`FindFirstFile("*.TXT")` missed
+  `readme.txt`, while the open of `readme.txt` succeeded).  The filter and the lookup now take one
+  [`CasePolicy`], and the handle's policy comes from `SL_CASE_SENSITIVE` or
+  `FO_OPENED_CASE_SENSITIVE`.  The three legacy wildcard codes (`<`, `>`, `"`) are translated
+  before matching; treating them literally was a measured defect (a `dir` arrives as `<`), not a
+  gap.
 
 The matcher is iterative rather than recursive, because a pattern of many `*`s against a long name
 is a stack the caller controls and this is a kernel-resident path.

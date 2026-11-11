@@ -656,7 +656,7 @@ It is not a gate step, because it needs two scratch checkouts that exist only on
 establishes is that the symbols are *exported*, and a spec entry marked `@ stub` would still link and then fail
 at run time, which is why the stubs are worth naming when an import lands rather than assuming otherwise.
 
-## 2. `uf2fs.dll`: the formatter *and* the checker
+## 2. `usit.dll`: the formatter *and* the checker
 
 This is the shape NT actually uses, and it is worth stating because it is not obvious from outside:
 **there is no separate formatter or checker program**.  `fmifs.dll` loads a provider DLL by name and
@@ -668,7 +668,7 @@ if (GetProcAddress(hMod, "ChkdskEx"))   ...   /* a checker */
 if (GetProcAddress(hMod, "FormatEx"))   ...   /* a formatter */
 ```
 
--- so **one `uf2fs.dll` exporting `FormatEx` and `ChkdskEx`** is the formatter, the checker, and the
+-- so **one `usit.dll` exporting `FormatEx` and `ChkdskEx`** is the formatter, the checker, and the
 thing `format`, `chkdsk` and Disk Management all reach.  That is one DLL, not three products.
 
 **`FormatEx`** reuses `f2fs-core::format`, which already exists and is oracle-tested against
@@ -708,7 +708,7 @@ So: greyed out with a reason, `-s` offered honestly, geometry reported and valid
 actually conflict.  Note also that the *kernel* rediscovers the discard geometry at mount time, so
 none of this is a promise the on-disk format has to keep.
 
-### What of `uf2fs.dll` is verifiable here (corrected 2026-10-27)
+### What of `usit.dll` is verifiable here (corrected 2026-10-27)
 
 A DLL **builds and runs**: a mingw `toy.dll` exporting `F2fsProbe()` was loaded by a host `.exe` under
 **Proton 9.0 (Beta)** and returned 42.  The earlier entry here said there was no Wine; that was wrong, because
@@ -779,7 +779,7 @@ without a second independent implementation.
 
 ## 3. Partition manager integration
 
-On NT this is the *same* DLL: Disk Management and `format` go through `fmifs`, so `uf2fs.dll` is what
+On NT this is the *same* DLL: Disk Management and `format` go through `fmifs`, so `usit.dll` is what
 makes F2FS appear as a formatable filesystem there.  On the Linux side it is a **libparted filesystem
 plugin** (`PedFileSystemOps`: probe, create, check, label), which is a small C shim over the same
 `f2fs-core` entry points -- and it must present the same parameter set, for the same reason.

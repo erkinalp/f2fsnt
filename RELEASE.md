@@ -7,7 +7,7 @@ platform-independent core, host tools, and a kernel driver.  What follows is wha
 check it, and what it does **not** do — the last part is deliberately longer than the middle one.
 
 **1.0.1 exists because 1.0.0's provider could not load on the image it was built for.**  1.0.0 was tagged
-and never released (nothing was pushed).  Its `uf2fs.dll` statically imported NT 6 entry points that
+and never released (nothing was pushed).  Its `usit.dll` statically imported NT 6 entry points that
 ReactOS 0.4.16 does not export, so the loader refused it — `Failed to snap kernel32.dll!CompareStringOrdinal`
 — and the wizard showed "Entry Point Not Found".  This release ships a **ReactOS 0.4.16 variant** of the
 provider, with its import descriptors renamed to three shims that ship beside it, and **keeps the plain
@@ -23,8 +23,8 @@ medium booted, is `ea9d6fa2…`).  Rebuilding at either version reproduces that 
 | `bin/f2format` | the formatter (the same formatter the `f2fs-core` writer uses, without a volume open step) |
 | `driver-i686/f2fs.sys` | the driver for 32-bit NT / ReactOS — the image the guest measurements were made with |
 | `driver-x86_64/f2fs.sys` | the driver for 64-bit NT; links and passes the image checks, has never been loaded |
-| `user-mode/uf2fs.dll` | the `fmifs` provider for **NT 6+** — the plain build, which imports the real NT 6 DLLs and does not need the shims |
-| `user-mode/reactos-0.4.16/` | the provider for a **ReactOS 0.4.16 medium**: `uf2fs.dll` with its import descriptors renamed, plus `k32f2fs.dll`, `wf2fs.dll`, `f2fsshim.dll` and a `README.md` saying where they go (all four DLLs into `system32/`) |
+| `user-mode/usit.dll` | the `fmifs` provider for **NT 6+** — the plain build, which imports the real NT 6 DLLs and does not need the shims |
+| `user-mode/reactos-0.4.16/` | the provider for a **ReactOS 0.4.16 medium**: `usit.dll` with its import descriptors renamed, plus `k32f2fs.dll`, `wf2fs.dll`, `f2fsshim.dll` and a `README.md` saying where they go (all four DLLs into `system32/`) |
 | `docs/` | the design and evidence documents, including `vm-evidence.md` (serial transcripts) |
 | `STATUS.md` | the register: what works, what is broken, the measurement behind each claim |
 | `CHANGELOG.md`, `RELEASE.md`, `README.md`, `LICENSE`, `NOTICE` | change history, these notes, the front page, licensing |
@@ -42,8 +42,8 @@ the remastered ISO are part of the LiberNT (DoorsOS) tree, not of this repositor
 | `bin/f2fsnt`, `bin/f2format` | `x86_64-unknown-linux-gnu` | stable rustc, `--release`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"` |
 | `driver-i686/f2fs.sys` | `i686-pc-windows-gnu` | nightly rustc + `-Z build-std=core,alloc` with `compiler-builtins-mem` (the prebuilt `core` is `panic=unwind` and pulls a user-mode unwinder into a kernel image) |
 | `driver-x86_64/f2fs.sys` | `x86_64-pc-windows-gnu` | the same |
-| `user-mode/uf2fs.dll` | `i686-pc-windows-gnu` | stable rustc; a *user-mode* link, built from `nt-shim/` with its own workspace and its own linker wrapper |
-| `user-mode/reactos-0.4.16/uf2fs.dll` | `i686-pc-windows-gnu` | the same binary, with five import descriptors' names rewritten in place by `scripts/phase-e/pe-rename-imports.py` |
+| `user-mode/usit.dll` | `i686-pc-windows-gnu` | stable rustc; a *user-mode* link, built from `nt-shim/` with its own workspace and its own linker wrapper |
+| `user-mode/reactos-0.4.16/usit.dll` | `i686-pc-windows-gnu` | the same binary, with five import descriptors' names rewritten in place by `scripts/phase-e/pe-rename-imports.py` |
 | `user-mode/reactos-0.4.16/{k32f2fs,wf2fs,f2fsshim}.dll` | `i686-pc-windows-gnu` | `i686-w64-mingw32-gcc -shared` against the `.def` files in `scripts/phase-e/` |
 
 Both driver images are checked by `scripts/check-driver-image.py`: native subsystem, `DriverEntry` as
@@ -101,8 +101,8 @@ After unpacking, the binaries can be exercised without a VM:
 already ran; it is worth re-running if a driver comes from anywhere else.  The provider check is:
 
 ```sh
-python3 scripts/pe-check-provider.py user-mode/uf2fs.dll --plain
-python3 scripts/pe-check-provider.py user-mode/reactos-0.4.16/uf2fs.dll \
+python3 scripts/pe-check-provider.py user-mode/usit.dll --plain
+python3 scripts/pe-check-provider.py user-mode/reactos-0.4.16/usit.dll \
     --shim=k32f2fs.dll=user-mode/reactos-0.4.16/k32f2fs.dll \
     --shim=wf2fs.dll=user-mode/reactos-0.4.16/wf2fs.dll \
     --shim=f2fsshim.dll=user-mode/reactos-0.4.16/f2fsshim.dll
@@ -117,12 +117,12 @@ packaging detail; they are the state of the implementation.
   run on.  Windows 11 has not loaded it, and no Windows bring-up has been attempted beyond compiling and
   linking for the Microsoft ABI; `docs/windows11-bringup.md` is the checklist, not a result.  A kernel
   that could not be booted here is not a passing test.
-- **The ReactOS 0.4.16 provider depends on four files beyond itself.**  The renamed `uf2fs.dll` is only
+- **The ReactOS 0.4.16 provider depends on four files beyond itself.**  The renamed `usit.dll` is only
   loadable when `k32f2fs.dll`, `wf2fs.dll` and `f2fsshim.dll` are beside it in `system32/`; the plain
-  `user-mode/uf2fs.dll` is the NT 6+ build and needs none of them.  The shims are the same mechanism the
+  `user-mode/usit.dll` is the NT 6+ build and needs none of them.  The shims are the same mechanism the
   measurement medium used, not a portability layer, and `ProcessPrng` falls back to a PRNG (not a
   claimed CSPRNG) when advapi32's `SystemFunction036` is unavailable.
-- **`uf2fs.dll` has never been loaded by a real `fmifs.dll`.**  It is an `fmifs` provider now
+- **`usit.dll` has never been loaded by a real `fmifs.dll`.**  It is an `fmifs` provider now
   (`ProcCount=2`, `Format` writing volumes both checkers accept, `Chkdsk` reporting 0/1/2), but the
   measured ABI is Wine's, no drive letter was ever formatted through it, no raw volume (`\\.\X:`) was
   passed to it, and the `PROGRESS`/`TEXTOUTPUT` payload conventions are our reading of the header

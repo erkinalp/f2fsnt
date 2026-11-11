@@ -64,6 +64,19 @@ pub const FILE_OPEN_BY_FILE_ID: u32 = 0x0000_2000;
 pub const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 /// `FILE_OPEN_REPARSE_POINT`.
 pub const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_COMPLETE_IF_OPLOCKED`.
+pub const FILE_COMPLETE_IF_OPLOCKED: u32 = 0x0000_0100;
+/// `FILE_NO_COMPRESSION`.
+pub const FILE_NO_COMPRESSION: u32 = 0x0000_8000;
+/// `FILE_OPEN_FOR_FREE_SPACE_QUERY` -- **`0x0080_0000`**, the bit `GetDiskFreeSpaceEx` sends.
+///
+/// It used to be written here as `0x0001_0000`, which is `FILE_OPEN_REQUIRING_OPLOCK`; the
+/// free-space bit was therefore absent from the whitelist below and every `GetDiskFreeSpaceEx`
+/// got `STATUS_INVALID_PARAMETER` (`ERROR_INVALID_PARAMETER`, 87) from its
+/// `FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_FREE_SPACE_QUERY` open.
+/// The value is from `sdk/include/ndk/iotypes.h:138` and the kernel's own whitelist
+/// (`ntoskrnl/io/iomgr/file.c:3015-3027`).
+pub const FILE_OPEN_FOR_FREE_SPACE_QUERY: u32 = 0x0080_0000;
 
 /// The flags ReactOS's I/O manager **allows** alongside `FILE_DIRECTORY_FILE`.
 ///
@@ -79,12 +92,12 @@ pub const ALLOWED_WITH_DIRECTORY: u32 = FILE_DIRECTORY_FILE
     | FILE_SYNCHRONOUS_IO_ALERT
     | FILE_SYNCHRONOUS_IO_NONALERT
     | FILE_WRITE_THROUGH
-    | 0x0000_0004 // FILE_COMPLETE_IF_OPLOCKED
+    | FILE_COMPLETE_IF_OPLOCKED
     | FILE_OPEN_FOR_BACKUP_INTENT
     | FILE_DELETE_ON_CLOSE
-    | 0x0001_0000 // FILE_OPEN_FOR_FREE_SPACE_QUERY
+    | FILE_OPEN_FOR_FREE_SPACE_QUERY
     | FILE_OPEN_BY_FILE_ID
-    | 0x0000_8000 // FILE_NO_COMPRESSION
+    | FILE_NO_COMPRESSION
     | FILE_OPEN_REPARSE_POINT;
 
 /// What the resolved name turned out to be.
@@ -210,6 +223,23 @@ pub fn decide(
 mod tests {
     use super::*;
 
+    /// `GetDiskFreeSpaceEx` sends `FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+    /// FILE_OPEN_FOR_FREE_SPACE_QUERY` (`0x0080_0021`); refusing that open is what made `dir` and every
+    /// free-space caller see zero on a volume with free space.
+    #[test]
+    fn the_free_space_query_open_is_allowed_with_a_directory() {
+        assert_eq!(FILE_OPEN_FOR_FREE_SPACE_QUERY, 0x0080_0000, "the SDK's value, not 0x0001_0000");
+        let options =
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_FREE_SPACE_QUERY;
+        assert_eq!(validate(FILE_OPEN, options), Ok(()));
+        // The bit the old mask carried in its place (`FILE_OPEN_REQUIRING_OPLOCK`) is not in the
+        // kernel's whitelist, so it must still be refused with a directory.
+        assert_eq!(
+            validate(FILE_OPEN, FILE_DIRECTORY_FILE | 0x0001_0000),
+            Err(status::STATUS_INVALID_PARAMETER)
+        );
+    }
+
     /// The whole table: six dispositions against three states, every cell.
     ///
     /// Written as a loop over the eighteen because a table with a hand-written assertion per cell
@@ -306,9 +336,13 @@ mod tests {
             .is_ok(),
             "the exact combination the guest measured: options 0x200021"
         );
-        // A bit the kernel does not allow is still refused.
+        // A bit the kernel does not allow is still refused.  This assertion used to name
+        // `0x0080_0000` (`FILE_OPEN_FOR_FREE_SPACE_QUERY`) as the outside bit -- it is in the
+        // kernel's whitelist, and naming it here encoded the very bug that made `GetDiskFreeSpaceEx`
+        // fail; the free-space bit has its own test above.  `FILE_SEQUENTIAL_ONLY` is genuinely
+        // outside the whitelist.
         assert_eq!(
-            validate(FILE_OPEN, FILE_DIRECTORY_FILE | 0x0080_0000),
+            validate(FILE_OPEN, FILE_DIRECTORY_FILE | 0x0000_0004),
             Err(status::STATUS_INVALID_PARAMETER),
             "a flag outside the whitelist"
         );

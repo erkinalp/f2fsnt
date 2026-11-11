@@ -194,7 +194,11 @@ fn dispatch() -> CliResult<ExitCode> {
                 ),
                 None => None,
             };
-            let verify_only = flags.contains(&"--verify");
+            // **`--verify` is not `--verify-only`.**  The usage line promises that `--verify` lays the
+            // image out, formats it, populates it *and* verifies it -- and verification is what install
+            // does anyway.  Reading the flag as "verify only" made `install --verify` skip the install
+            // and then fail to mount a file nobody had written, which reads as a broken verifier.
+            let verify_only = flags.contains(&"--verify-only");
             f2fs_cli::install(
                 std::path::Path::new(image),
                 std::path::Path::new(&payload),
@@ -262,7 +266,7 @@ fn usage() {
          \x20 check   <volume>              read-only consistency audit\n\
          \x20 repair  <volume>              reconcile derived state so a dirty volume opens\n\
          \x20 extract <volume> <path> <dir>  copy a file or tree out of the volume\n\
-         \x20 install <image> --payload=<dir> [--boot-files=<dir>] [--align=<bytes>] [--verify]\n\
+         \x20 install <image> --payload=<dir> [--boot-files=<dir>] [--align=<bytes>] [--verify-only]\n\
          \x20                            lay out, format, populate and verify a bootable install\n\
          \x20 corrupt <volume> --class=<name>\n\
          \x20                            **destructive**: corrupt a copy on purpose, for the\n\

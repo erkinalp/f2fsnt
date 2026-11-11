@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * fmifs-host: call `uf2fs.dll`'s exports directly, with a callback that prints every message.
+ * fmifs-host: call `usit.dll`'s exports directly, with a callback that prints every message.
  *
  * This is the *caller* half of the fmifs test.  It declares the types the way the ReactOS headers
  * declare them (each declaration below names its source file and line), loads the DLL by name with
@@ -18,7 +18,7 @@
  *
  * Build (mingw, i686, because the DLL is PE32):
  *   i686-w64-mingw32-gcc -O2 -Wall -Wextra -o run/fmifs-host.exe fmifs-host.c
- * Run with uf2fs.dll beside the .exe (LoadLibraryA searches the executable's directory first).
+ * Run with usit.dll beside the .exe (LoadLibraryA searches the executable's directory first).
  *
  * Modes:
  *   classify                                    -- GetProcAddress all five names, as init.c:104-113 does
@@ -266,11 +266,11 @@ static void report_summary(const char *what)
 
 static HMODULE load(void)
 {
-    HMODULE dll = LoadLibraryA("uf2fs.dll");
+    HMODULE dll = LoadLibraryA("usit.dll");
     if (dll == NULL) {
-        die("LoadLibraryA(\"uf2fs.dll\")");
+        die("LoadLibraryA(\"usit.dll\")");
     }
-    printf("loaded uf2fs.dll at %p\n", (void *)dll);
+    printf("loaded usit.dll at %p\n", (void *)dll);
     return dll;
 }
 
@@ -357,14 +357,14 @@ int main(int argc, char **argv)
                strcmp(mode, "format") == 0 ? "Format" : "FormatEx", image, fsname, label,
                (unsigned long)cluster);
         if (strcmp(mode, "format") == 0) {
-            format_fn fn = (format_fn)resolve(dll, "f2fs_uf2fs_fmifs_format");
+            format_fn fn = (format_fn)resolve(dll, "f2fs_usit_fmifs_format");
             if (fn == NULL) {
                 return 71;
             }
             fn(wide_image, FMIFS_HARDDISK, wide_fs, wide_label, 1, trace_callback);
             printf("Format returned (it is VOID; the result must come through DONE)\n");
         } else {
-            formatex_fn fn = (formatex_fn)resolve(dll, "f2fs_uf2fs_fmifs_formatex");
+            formatex_fn fn = (formatex_fn)resolve(dll, "f2fs_usit_fmifs_formatex");
             if (fn == NULL) {
                 return 71;
             }
@@ -421,8 +421,8 @@ int main(int argc, char **argv)
                only_dirty, scan);
         {
             chkdsk_fn fn = (chkdsk_fn)resolve(dll, strcmp(mode, "chkdsk") == 0
-                                                    ? "f2fs_uf2fs_fmifs_chkdsk"
-                                                    : "f2fs_uf2fs_fmifs_chkdskex");
+                                                    ? "f2fs_usit_fmifs_chkdsk"
+                                                    : "f2fs_usit_fmifs_chkdskex");
             if (fn == NULL) {
                 return 71;
             }

@@ -133,15 +133,15 @@ pub const MAJORS: &[Major] = &[
     Major { code: 0x0c, name: "IRP_MJ_DIRECTORY_CONTROL", state: Dispatch::Implemented,
         why: "answers from the tested record builder, buffer protocol and wildcard match, with the scan position kept on the handle -- without which a caller's enumeration restarts and never ends.  IRP_MN_NOTIFY_CHANGE_DIRECTORY is refused" },
     Major { code: 0x0d, name: "IRP_MJ_FILE_SYSTEM_CONTROL", state: Dispatch::Delegating,
-        why: "IRP_MN_MOUNT_VOLUME creates the volume device, fills its extension and links the VPB; IRP_MN_VERIFY_VOLUME compares the superblock UUID.  Every other minor function is refused" },
+        why: "IRP_MN_MOUNT_VOLUME creates the volume device, fills its extension and links the VPB; IRP_MN_VERIFY_VOLUME compares the superblock UUID; IRP_MN_USER_FS_REQUEST carries the FSCTLs (DeviceIoControl on a volume handle arrives here, not at IRP_MJ_DEVICE_CONTROL).  Every other minor function is refused" },
     Major { code: 0x0e, name: "IRP_MJ_DEVICE_CONTROL", state: Dispatch::Delegating,
-        why: "answers FSCTL_IS_VOLUME_DIRTY from the last checkpoint and accepts FSCTL_MARK_VOLUME_DIRTY; refuses a recognised code it does not perform with STATUS_NOT_SUPPORTED (FSCTL_MOVE_FILE is declined because a move on a log-structured volume is a rewrite) and an unknown one with STATUS_INVALID_DEVICE_REQUEST" },
+        why: "answers FSCTL_IS_VOLUME_DIRTY from the last checkpoint, accepts FSCTL_MARK_VOLUME_DIRTY, answers FSCTL_FILE_LEVEL_TRIM with a bounded compaction (Retrim), and answers FSCTL_GET_VOLUME_BITMAP with a segment-granular bitmap copied to the caller through MmCopyVirtualMemory (METHOD_NEITHER); refuses a recognised code it does not perform with STATUS_NOT_SUPPORTED (FSCTL_MOVE_FILE is declined because a move on a log-structured volume is a rewrite) and an unknown one with STATUS_INVALID_DEVICE_REQUEST" },
     Major { code: 0x10, name: "IRP_MJ_SHUTDOWN", state: Dispatch::Implemented,
         why: "writes a checkpoint with CP_UMOUNT_FLAG set, so the next boot does not pay for a repair with nothing to repair; the volume device is registered through IoRegisterShutdownNotification, without which the handler would exist and never run" },
     Major { code: 0x11, name: "IRP_MJ_LOCK_CONTROL", state: Dispatch::Implemented,
         why: "hands the request to FsRtlProcessFileLock, which owns the IRP; the inode's FILE_LOCK is allocated on the first lock and freed after its last handle, read and write consult FsRtlFastCheckLockForRead/ForWrite, and cleanup drops the closing file object's ranges" },
     Major { code: 0x12, name: "IRP_MJ_CLEANUP", state: Dispatch::Implemented,
-        why: "completes without doing anything, and the why matters: a delete is immediate, so nothing is pending, and share access is not tracked, so nothing is released" },
+        why: "completes without doing anything, and the why matters: the name is removed at delete time and the inode goes to the checkpoint's orphan list, so nothing is pending on the handle, and share access is not tracked, so nothing is released" },
     Major { code: 0x14, name: "IRP_MJ_QUERY_SECURITY", state: Dispatch::Implemented,
         why: "answers with the descriptor the inode's mode maps to, after the kernel's SeAccessCheck grants READ_CONTROL (or ACCESS_SYSTEM_SECURITY for the SACL and label) for the parts the request names; the volume does not claim FILE_PERSISTENT_ACLS, because no path except these two majors enforces the descriptor" },
     Major { code: 0x15, name: "IRP_MJ_SET_SECURITY", state: Dispatch::Implemented,
@@ -163,6 +163,15 @@ pub fn implemented_count() -> usize {
 }
 
 // `IRP_MN_*` minors, which select behaviour inside a major.
+/// `IRP_MN_USER_FS_REQUEST`: a file-system control code from `DeviceIoControl`.
+pub const IRP_MN_USER_FS_REQUEST: u8 = 0x00;
+
+/// `IRP_MN_NOTIFY_CHANGE_DIRECTORY`: the request behind `ReadDirectoryChangesW`.
+pub const IRP_MN_NOTIFY_CHANGE_DIRECTORY: u8 = 0x02;
+
+/// `SL_PENDING_RETURNED`, the `Control` bit `IoMarkIrpPending` sets.
+pub const SL_PENDING_RETURNED: u8 = 0x01;
+
 /// `IRP_MN_MOUNT_VOLUME`.
 pub const IRP_MN_MOUNT_VOLUME: u8 = 0x01;
 /// `IRP_MN_VERIFY_VOLUME`.
@@ -295,6 +304,21 @@ pub fn query_security_failure_information(status: i32, checked: usize) -> usize 
         checked
     } else {
         0
+    }
+}
+
+/// The status an `IRP_MJ_QUERY_SECURITY` with **no buffer** must report.
+///
+/// NT sizes a security buffer in two steps, and the first step passes `Length = 0`; the kernel's own
+/// `ObGetObjectSecurity` does exactly that and treats anything other than `STATUS_BUFFER_TOO_SMALL`
+/// as a hard failure.  A zero length is therefore a probe; a missing buffer at a non-zero length is
+/// still `STATUS_INVALID_PARAMETER`.
+#[must_use]
+pub fn query_security_buffer_status(length: usize) -> i32 {
+    if length == 0 {
+        crate::status::STATUS_BUFFER_TOO_SMALL
+    } else {
+        crate::status::STATUS_INVALID_PARAMETER
     }
 }
 
@@ -607,6 +631,21 @@ mod tests {
         assert_eq!(security_verdict(0, false, STATUS_ACCESS_DENIED), Ok(()));
     }
 
+    /// A zero-length query is the kernel's size probe, and must not be reported as a bad parameter.
+    ///
+    /// `ObGetObjectSecurity` passes `Length = 0` first and accepts only `STATUS_BUFFER_TOO_SMALL`;
+    /// measured: answering `STATUS_INVALID_PARAMETER` made every `ObCheckObjectAccess` on a file
+    /// object fail, so `NtSaveKeyEx`'s kernel-handle open returned `0xC000000D` and setup reported
+    /// `ERROR_CREATE_HIVE`.  A non-zero length with no usable buffer is still a bad parameter.
+    #[test]
+    fn a_zero_length_query_is_a_probe_not_a_bad_parameter() {
+        use crate::status::{STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER};
+
+        assert_eq!(query_security_buffer_status(0), STATUS_BUFFER_TOO_SMALL);
+        assert_eq!(query_security_buffer_status(1), STATUS_INVALID_PARAMETER);
+        assert_eq!(query_security_buffer_status(512), STATUS_INVALID_PARAMETER);
+    }
+
     /// A refused query reports the buffer size the caller needs, and a failed one reports nothing.
     ///
     /// This is the two-call protocol every caller of `GetFileSecurity` uses: the refusal must carry
@@ -888,15 +927,22 @@ mod tests {
             source.contains("ffi::ExInitializeResourceLite("),
             "the FCB header's Resource must be a real ERESOURCE"
         );
-        // The cache manager: created per handle and joined to the inode's block, and dropped before
-        // the file object's contexts are cleared.
+        // The cache manager: created per handle and joined to the inode's block, and dropped in
+        // cleanup after the flush.  The kernel's `CcNtReferenceFileMap` now revives a Closing map
+        // (the old `ASSERT(!NtMap->Closing)` was why the teardown was disabled and every cached
+        // file leaked one map and one file-object reference; measured 0x1E/0x80000003 at
+        // `CcNtReferenceMap+59`).
         assert!(
             source.contains("ffi::CcInitializeCacheMap("),
             "the cache map must be created, or every cached read has no private cache map"
         );
         assert!(
             source.contains("ffi::CcUninitializeCacheMap("),
-            "the cache map must be dropped at close before the contexts are freed"
+            "the cache map must be dropped at cleanup, or every cached file leaks a map"
+        );
+        assert!(
+            source.contains("CcNtReferenceFileMap"),
+            "the teardown depends on the kernel reviving a Closing map, and that must be recorded"
         );
         // The I/O manager's fast path: once a handle has a private cache map, ReactOS insists both
         // entries exist (io/iomgr/iofunc.c:2884,3957).

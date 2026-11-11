@@ -251,6 +251,10 @@ static IMP_WAKE_BY_ADDRESS_ALL_PLAIN: WakeFn = wake_by_address_all;
 // implementations above; Rust's prebuilt std carries import thunks for the same symbols, so
 // `link-user-mode.sh` passes -Wl,--allow-multiple-definition and the definitions here (first on the link
 // line) win, which is what removes the apiset from the import table.
+// **i686 only.**  The reason for this block is the leading underscore the i686 ABI puts on every symbol,
+// which `#[export_name]` cannot avoid; on x86-64 and ARM64 symbols are undecorated, so the `#[used]`
+// statics above already define exactly the names std imports, and this asm would not even assemble there.
+#[cfg(target_arch = "x86")]
 core::arch::global_asm!(
     r#"
     .globl WaitOnAddress

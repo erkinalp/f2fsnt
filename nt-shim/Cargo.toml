@@ -4,14 +4,14 @@
 # every one of those, so it gets its own workspace with its own config and a path dependency on the crates it
 # reuses.  The logic stays in `f2fs-core`; only the entry points live here.
 [package]
-name = "uf2fs"
+name = "usit"
 version = "0.0.0"
 edition = "2021"
 license = "GPL-2.0-only"
 publish = false
 
 [lib]
-name = "uf2fs"
+name = "usit"
 crate-type = ["cdylib"]
 
 [dependencies]

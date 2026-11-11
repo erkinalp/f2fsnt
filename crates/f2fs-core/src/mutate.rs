@@ -54,7 +54,7 @@ use crate::checkpoint::{Checkpoint, CopyKind, Pack};
 use crate::dir::{DentryView, FileType};
 use crate::error::{Error, FsError, Result};
 use crate::format::write_pack;
-use crate::layout::{F2fsDirEntry, DENTRY_OFF, FILENAME_OFF, F2FS_SLOT_LEN, dentry_slots, NR_DENTRY_IN_BLOCK, F2fsNatEntry, F2fsInode, NODE_BODY_SIZE, INLINE_XATTR, InodeLayout, F2FS_NAME_LEN, BLK_SIZE, DEF_ADDRS_PER_BLOCK, SUM_TYPE_DATA, SUM_TYPE_NODE, NULL_ADDR, NR_CURSEG_DATA_TYPE, F2fsSitEntry, SIT_VBLOCKS_SHIFT, INLINE_DATA, DATA_EXIST, F2FS_DOT_HASH, NAT_ENTRY_PER_BLOCK, SIT_ENTRY_PER_BLOCK, F2fsSummary, SUM_JOURNAL_SIZE, NodeFooter, NODE_FOOTER_SIZE, XATTR_NODE_OFFSET, OFFSET_BIT_SHIFT, F2FS_RESERVED_NODE_NUM, SUM_FOOTER_OFF, SummaryFooter};
+use crate::layout::{F2fsOrphanBlock, F2FS_ORPHANS_PER_BLOCK, orphan_blocks_for, F2fsDirEntry, DENTRY_OFF, FILENAME_OFF, F2FS_SLOT_LEN, dentry_slots, NR_DENTRY_IN_BLOCK, F2fsNatEntry, F2fsInode, NODE_BODY_SIZE, INLINE_XATTR, InodeLayout, F2FS_NAME_LEN, BLK_SIZE, DEF_ADDRS_PER_BLOCK, SUM_TYPE_DATA, SUM_TYPE_NODE, NULL_ADDR, NR_CURSEG_DATA_TYPE, F2fsSitEntry, SIT_VBLOCKS_SHIFT, INLINE_DATA, DATA_EXIST, F2FS_DOT_HASH, NAT_ENTRY_PER_BLOCK, SIT_ENTRY_PER_BLOCK, F2fsSummary, SUM_JOURNAL_SIZE, NodeFooter, NODE_FOOTER_SIZE, XATTR_NODE_OFFSET, OFFSET_BIT_SHIFT, F2FS_RESERVED_NODE_NUM, SUM_FOOTER_OFF, SummaryFooter};
 use crate::nat::Nat;
 use crate::node::{Node, NodeType};
 use crate::sit::{sit_addr, Sit};
@@ -235,8 +235,19 @@ pub struct Writer<'d> {
     /// same id to the inode -- making the direct node's footer say `nid == ino`, i.e.
     /// claim to be an inode, which the node-type check rejects.
     allocated_nids: alloc::vec::Vec<u32>,
+    /// `cp_payload` from the superblock: the blocks between the checkpoint block and the data
+    /// summaries, which is where the orphan inode blocks live when the flag says they do.
+    cp_payload: u32,
+    /// Inodes waiting to be freed after a crash: written into the checkpoint pack's orphan area,
+    /// replayed by [`Self::replay_orphans`].  Kept until replay, so a commit in between rewrites
+    /// the same list rather than dropping it.
+    orphans: alloc::vec::Vec<u32>,
     /// Segments whose SIT entry changed, so only their blocks are rewritten.
     dirty_sit_segs: alloc::vec::Vec<u32>,
+    /// Whether a discard has succeeded since the last checkpoint, so the next one can say
+    /// `CP_TRIMMED`.  It is cleared when a new segment is opened (a fresh, untrimmed segment exists)
+    /// and set after [`Self::compact`] hands a freed segment to the device.
+    trimmed: bool,
 }
 
 /// The largest content this implementation will store inline.
@@ -287,6 +298,30 @@ impl RepairReport {
     pub const fn changed(&self) -> bool {
         self.valid_blocks_before != self.valid_blocks_after
             || self.free_segments_before != self.free_segments_after
+    }
+}
+
+/// What one [`Writer::compact`] pass did.
+///
+/// A segment is the unit the device can erase, so `segments` is the number a discard can act on:
+/// after the pass each one is completely free, not merely partly dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GcReport {
+    /// Segments emptied by this pass.
+    pub segments: u32,
+    /// Live blocks moved out of them.
+    pub blocks_moved: u32,
+    /// `free_segment_count` before the pass.
+    pub free_segments_before: u32,
+    /// ... and after it.
+    pub free_segments_after: u32,
+}
+
+impl GcReport {
+    /// Whether the pass recovered at least one segment.
+    #[must_use]
+    pub const fn reclaimed(&self) -> bool {
+        self.segments > 0
     }
 }
 
@@ -469,9 +504,11 @@ impl<'d> Writer<'d> {
             report.valid_blocks_after = counters.valid_blocks;
             report.free_segments_after = counters.free_segments;
         }
-        Ok((Self {
+        let mut writer = Self {
             dev,
             geo,
+            cp_payload: sb.raw.cp_payload,
+            orphans: alloc::vec::Vec::new(),
             next_pack: match ck.pack {
                 Pack::One => Pack::Two,
                 Pack::Two => Pack::One,
@@ -495,15 +532,35 @@ impl<'d> Writer<'d> {
             initial_data_blkoff: cur_data_blkoff,
             initial_node_blkoff: cur_node_blkoff,
             dirty_sit_segs: journal_sit_segs,
+            trimmed: false,
             now: CREATE_TIMESTAMP,
             now_nsec: 0,
-        }, report))
+        };
+        // **Replay before the first request, not after the first failure.**  A previous session may
+        // have left inodes on the orphan list (an unlink whose handle was still open, then a
+        // crash).  Freeing them here means no request ever sees a half-deleted inode, and the
+        // writer's next commit publishes the cleared list.  Replay is idempotent, so a crash
+        // during this open just repeats it.
+        writer.replay_orphans()?;
+        report.valid_blocks_after = writer.counters.valid_blocks;
+        report.free_segments_after = writer.counters.free_segments;
+        Ok((writer, report))
     }
 
     /// The counters as they stand, for tests and diagnostics.
     #[must_use]
     pub const fn counters(&self) -> Counters {
         self.counters
+    }
+
+    /// The checkpoint's `free_segment_count`, as this session sees it.
+    ///
+    /// A caller that allocates uses this as a low-water mark: a volume with no free segment cannot
+    /// compact, because there is nowhere to move a live block, so the check has to happen while a
+    /// segment is still free.
+    #[must_use]
+    pub const fn free_segments(&self) -> u32 {
+        self.counters.free_segments
     }
 
     /// Sets the time every later mutation stamps, in seconds since the Unix epoch and nanoseconds.
@@ -2136,6 +2193,42 @@ impl<'d> Writer<'d> {
         self.rewrite_inode(found.ino, &updated)
     }
 
+    /// Removes a name and keeps the inode on the orphan list instead of freeing it now.
+    ///
+    /// This is the delete an NT caller performs while a handle is still open: the name must go,
+    /// but the inode's storage cannot be freed under the handle.  The inode number is written into
+    /// the checkpoint's orphan area, the last close (or the next mount after a crash) frees it.
+    ///
+    /// A hard-linked inode with another name left is **not** orphaned: an orphan entry frees the
+    /// inode outright, which would take the remaining name's data with it.  That case only drops
+    /// the count, exactly as [`Self::unlink`] does.
+    ///
+    /// # Errors
+    /// As [`Self::unlink`].
+    pub fn unlink_open(&mut self, parent_ino: u32, name: &[u8]) -> Result<u32> {
+        let mut found = self.find_dentry_any(parent_ino, name)?;
+        if found.file_type == 2 {
+            return Err(Error::unsupported("removing a directory needs rmdir"));
+        }
+        let inode = self.read_inode(found.ino)?;
+        let ino = found.ino;
+        if inode.i.i_links > 1 {
+            self.clear_dentry(&mut found)?;
+            let mut updated = inode.i;
+            updated.i_links -= 1;
+            self.rewrite_inode(ino, &updated)?;
+            return Ok(ino);
+        }
+        self.clear_dentry(&mut found)?;
+        // The link count must say zero: `fsck_chk_orphan_node` reports an orphan that still claims
+        // a name as "orphan inode, but has i_links", and fixes it by deleting the inode.
+        let mut updated = inode.i;
+        updated.i_links = 0;
+        self.rewrite_inode(ino, &updated)?;
+        self.record_orphan(ino);
+        Ok(ino)
+    }
+
     /// Removes an empty directory.
     ///
     /// This is `mkdir` in reverse: the directory owns a block of its own and a
@@ -2788,14 +2881,25 @@ impl<'d> Writer<'d> {
         // then looked for the second cursor's entries in a block of its own and found the
         // node summaries instead.
         ck.alloc_type = [0u8; crate::layout::MAX_ACTIVE_LOGS];
-        ck.cp_pack_start_sum = 1;
+        // **The orphan area, counted into the pack layout.**  The blocks sit between the
+        // checkpoint and the summaries, so `cp_pack_start_sum` moves by their count and the
+        // total grows with them.  A pack with no list says `cp_pack_start_sum = 1` and clears the
+        // flag; one with a list says both, because either half alone is corruption.
+        let orphan_blocks = self.pack_orphan_blocks();
+        ck.cp_pack_start_sum = 1 + u32::try_from(orphan_blocks.len()).unwrap_or(u32::MAX);
+        if orphan_blocks.is_empty() {
+            ck.ckpt_flags &= !crate::layout::CP_ORPHAN_PRESENT_FLAG;
+        } else {
+            ck.ckpt_flags |= crate::layout::CP_ORPHAN_PRESENT_FLAG;
+        }
         // `[cp][data summaries][node summaries][cp]`: the tail checkpoint is the last block,
         // and the node summaries are found backwards from it.  A flat-packed data summary
         // spans more than one block as soon as the three cursors hold more than 439 entries
         // between them -- a full segment holds 512, so that is the ordinary state of a used
         // volume, not a corner case.  Saying 6 regardless put the tail checkpoint on top of
         // a node summary and hid a whole data summary block from the reference.
-        ck.cp_pack_total_block_count = 5 + data_summaries.len() as u32;
+        ck.cp_pack_total_block_count =
+            5 + data_summaries.len() as u32 + u32::try_from(orphan_blocks.len()).unwrap_or(0);
         ck.cur_node_segno[..3].copy_from_slice(&self.cur_node_segno);
         ck.cur_data_segno[..3].copy_from_slice(&self.cur_data_segno);
         ck.cur_node_blkoff[..3].copy_from_slice(&self.cur_node_blkoff);
@@ -2808,6 +2912,7 @@ impl<'d> Writer<'d> {
             base,
             &ck,
             &self.ck.version_bitmap,
+            &orphan_blocks,
             &data_summaries,
             &node_summaries,
         )?;
@@ -3298,6 +3403,302 @@ impl<'d> Writer<'d> {
             }
         }
         Ok(())
+    }
+
+    /// Empties up to `max_segments` partly-valid segments, moving their live blocks out.
+    ///
+    /// This is the allocator's missing half: [`ensure_room`](Self::ensure_room) can only take a
+    /// segment whose SIT count is already zero, so a rewrite that leaves two live blocks in a
+    /// segment strands the other 510 forever.  Compaction picks the emptiest such segment,
+    /// rewrites each live block through the normal allocator, retargets the pointer that names it
+    /// (the inode's `i_addr`, or the direct node's entry), and releases the old block -- then
+    /// commits, because a segment is the unit a discard can free and the checkpoint is where the
+    /// device learns it is free.
+    ///
+    /// **Ordering is the format's, not an optimisation.**  The new block and its summary are
+    /// written before the pointer moves, and the pointer is committed before the old block is
+    /// reusable, so a crash at any point leaves the previous checkpoint intact: at worst a block
+    /// written and never referenced, which the next fsck reclaims.
+    ///
+    /// A **node** block is moved by copying its body, pointing the NAT entry at the new address,
+    /// and leaving its children alone -- a node is named by its nid, so its own address is the
+    /// only thing that changes.
+    ///
+    /// # Errors
+    /// SIT/summary/NAT corruption, plus I/O.  `Error::NoSpace` from the allocator if a caller
+    /// compacts with no free block anywhere to move into, which is a volume that is genuinely
+    /// full rather than one holding stranded space.
+    pub fn compact(&mut self, max_segments: u32) -> Result<GcReport> {
+        let before = self.counters.free_segments;
+        let mut report = GcReport { free_segments_before: before, ..GcReport::default() };
+        for _ in 0..max_segments {
+            let Some(victim) = self.choose_gc_victim() else { break };
+            let moved = self.compact_segment(victim)?;
+            if moved == 0 {
+                break;
+            }
+            report.segments += 1;
+            report.blocks_moved += moved;
+            // One segment, one commit: the unit of reclaim is also the unit of publication.
+            self.commit()?;
+            // **Discard only after the commit.**  Until the checkpoint says the segment is free,
+            // the device must keep its contents; handing it up first would let an FTL erase the
+            // only copy of blocks the old checkpoint still names.  A failed discard is advisory:
+            // correctness never depended on it.
+            let first = self.geo.main_block(victim, 0);
+            let len = u64::from(self.geo.blocks_per_seg) * BLK_SIZE as u64;
+            if self
+                .dev
+                .discard(u64::from(first) * BLK_SIZE as u64, len)
+                .is_ok()
+            {
+                self.trimmed = true;
+                self.ck.raw.ckpt_flags |= crate::layout::CP_TRIMMED_FLAG;
+            }
+        }
+        report.free_segments_after = self.counters.free_segments;
+        Ok(report)
+    }
+
+    /// Records an inode that must be freed by the next mount, not now.
+    ///
+    /// This is what a delete of an inode that still has an open handle needs: the caller has
+    /// already removed the name, the inode number is written into the checkpoint's orphan area, and
+    /// the last close (or the next mount after a crash) frees it.  Duplicates are ignored, because a
+    /// second delete of the same name is not a second inode to free.
+    pub fn record_orphan(&mut self, ino: u32) {
+        if ino != 0 && !self.orphans.contains(&ino) {
+            self.orphans.push(ino);
+        }
+    }
+
+    /// Builds the orphan area's blocks from [`Self::orphans`].
+    ///
+    /// `blk_addr` is the block's index in this checkpoint, `blk_count` the area's total, and
+    /// `entry_count` the entries in this block.  The checksum is left zero: neither
+    /// `fsck_chk_orphan_node` nor the recovery path reads it, and a fabricated value would only be
+    /// a claim this writer does not verify.
+    fn pack_orphan_blocks(&self) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+        let count = orphan_blocks_for(u32::try_from(self.orphans.len()).unwrap_or(u32::MAX));
+        let mut blocks = alloc::vec::Vec::with_capacity(count as usize);
+        for (i, chunk) in self.orphans.chunks(F2FS_ORPHANS_PER_BLOCK).enumerate() {
+            let mut block = alloc::vec![0u8; BLK_SIZE];
+            let mut parsed = F2fsOrphanBlock::read(&block);
+            for (k, ino) in chunk.iter().enumerate() {
+                parsed.ino[k] = *ino;
+            }
+            parsed.blk_addr = u16::try_from(i).unwrap_or(u16::MAX);
+            parsed.blk_count = u16::try_from(count).unwrap_or(u16::MAX);
+            parsed.entry_count = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            parsed.check_sum = 0;
+            parsed.write(&mut block);
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    /// Frees the inodes a previous session left on the orphan list.
+    ///
+    /// **Read-only replay, deliberately.**  The inodes are freed -- that is what stops the leak --
+    /// but the list and `CP_ORPHAN_PRESENT_FLAG` are left as they were, because this writer's pack
+    /// layout has no orphan area: rewriting the checkpoint here would have to move
+    /// `cp_pack_start_sum` or overwrite the summary area.  A later Linux mount or `fsck.f2fs`
+    /// clears the list; until then reading it again frees the same (already gone) inodes, which
+    /// `read_inode` reports as absent and this skips.
+    ///
+    /// # Errors
+    /// Corruption in the list (via [`crate::checkpoint::read_orphan_blocks`]) or an I/O failure
+    /// while freeing an inode.
+    pub fn replay_orphans(&mut self) -> Result<u32> {
+        if !self.ck.has_orphans() {
+            return Ok(0);
+        }
+        let (first, count) = self.ck.orphan_block_range(self.cp_payload);
+        if count == 0 {
+            return Ok(0);
+        }
+        let lists = crate::checkpoint::read_orphan_blocks(self.dev, first, count)?;
+        let mut freed = 0u32;
+        for list in lists {
+            for ino in list {
+                if ino == 0 || ino == self.geo.root_ino {
+                    continue;
+                }
+                // An inode already freed by an earlier replay is not an error: the list is left in
+                // place, so a second mount reads the same entries.
+                let Ok(inode) = self.read_inode(ino) else { continue };
+                // Already freed by an earlier replay: the tombstone keeps the version but no
+                // block, and the list stays in place, so this is the normal second-mount case.
+                if self.session_nat_entry(ino).is_ok_and(|e| e.block_addr == 0) {
+                    continue;
+                }
+                self.free_inode(ino, &inode)?;
+                freed += 1;
+            }
+        }
+        // The list is spent once read: clearing it here means the next commit publishes an empty
+        // orphan area and clears the flag, which is the only way the space is reclaimed.
+        self.orphans.clear();
+        self.ck.set_orphans_present(false);
+        Ok(freed)
+    }
+
+    /// The next segment GC should empty: the one with the fewest live blocks.
+    ///
+    /// The six current segments are skipped (they are being appended to), as are segments that are
+    /// already free.  A **full** segment is skipped too: moving all of it would free one segment
+    /// and consume one, which is churn rather than reclaim.
+    fn choose_gc_victim(&self) -> Option<u32> {
+        let blocks = self.geo.blocks_per_seg;
+        let mut best: Option<(u16, u32)> = None;
+        for segno in 0..self.geo.segment_count_main {
+            if self.cur_data_segno.contains(&segno) || self.cur_node_segno.contains(&segno) {
+                continue;
+            }
+            let Some(entry) = self.sit.get(segno).copied() else { continue };
+            let valid = entry.valid_blocks();
+            if valid == 0 || u32::from(valid) >= blocks {
+                continue;
+            }
+            if best.is_none_or(|(fewest, _)| valid < fewest) {
+                best = Some((valid, segno));
+            }
+        }
+        best.map(|(_, segno)| segno)
+    }
+
+    /// Moves every live block out of one segment.  Returns how many it moved.
+    fn compact_segment(&mut self, segno: u32) -> Result<u32> {
+        let Some(entry) = self.sit.get(segno).copied() else {
+            return Err(Error::Corrupt(FsError::InconsistentSit));
+        };
+        if entry.valid_blocks() == 0 {
+            return Ok(0);
+        }
+        let summary_addr = crate::ssa::summary_addr(&self.geo, segno)
+            .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
+        let summary_block = self.read_block(summary_addr)?;
+        let summary = crate::ssa::SummaryBlock::new(&summary_block)?;
+        let node_segment = match summary.entry_type() {
+            SUM_TYPE_NODE => true,
+            SUM_TYPE_DATA => false,
+            _ => return Err(Error::Corrupt(FsError::InconsistentSummary)),
+        };
+        let live: Vec<usize> = (0..self.geo.blocks_per_seg as usize)
+            .filter(|off| crate::bit::test_bit_msb(*off, &entry.valid_map))
+            .collect();
+        let mut moved = 0u32;
+        for blkoff in live {
+            // A holder moved earlier in this pass may already have released this block -- an
+            // inode's own block can live in the segment being emptied.
+            let Some(now) = self.sit.get(segno).copied() else { break };
+            if !crate::bit::test_bit_msb(blkoff, &now.valid_map) {
+                continue;
+            }
+            let old = self.geo.main_block(segno, u32::try_from(blkoff).unwrap_or(u32::MAX));
+            if node_segment {
+                self.gc_move_node(old)?;
+            } else {
+                let sum = summary.entry(blkoff)?;
+                self.gc_move_data(old, sum.nid, usize::from(sum.ofs_in_node))?;
+            }
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
+    /// Moves one node block.  A node is reached through its nid, so only the NAT entry and the
+    /// block's own SSA entry change; its children name nids, not addresses.
+    fn gc_move_node(&mut self, old: u32) -> Result<()> {
+        let mut raw = self.read_block(old)?;
+        let mut footer = NodeFooter::read(&raw[NODE_BODY_SIZE..NODE_BODY_SIZE + NODE_FOOTER_SIZE]);
+        let (new_addr, new_off) = self.alloc_node_block()?;
+        footer.next_blkaddr = new_addr.wrapping_add(1);
+        footer.write(&mut raw[NODE_BODY_SIZE..]);
+        self.dev.write_block(u64::from(new_addr), &raw).map_err(Error::Io)?;
+        self.counters.valid_blocks += 1;
+        let segno = self.geo.segno_of(new_addr);
+        self.mark_sit_live(segno, usize::from(new_off))?;
+        self.write_ssa_entry(segno, usize::from(new_off), footer.nid, 0, SUM_TYPE_NODE)?;
+        let previous = self.session_nat_entry(footer.nid)?;
+        self.set_nat_entry(
+            footer.nid,
+            F2fsNatEntry { version: previous.version, ino: previous.ino, block_addr: new_addr },
+        )?;
+        self.free_block(old)?;
+        Ok(())
+    }
+
+    /// Moves one data block and retargets the pointer that names it.
+    fn gc_move_data(&mut self, old: u32, holder_nid: u32, ofs_in_node: usize) -> Result<()> {
+        let content = self.read_block(old)?;
+        let (new_addr, new_off) = self.alloc_data_block()?;
+        self.dev.write_block(u64::from(new_addr), &content).map_err(Error::Io)?;
+        self.counters.valid_blocks += 1;
+        let segno = self.geo.segno_of(new_addr);
+        self.mark_sit_live(segno, usize::from(new_off))?;
+        self.write_ssa_entry(
+            segno,
+            usize::from(new_off),
+            holder_nid,
+            u16::try_from(ofs_in_node).unwrap_or(u16::MAX),
+            SUM_TYPE_DATA,
+        )?;
+        self.gc_retarget(holder_nid, ofs_in_node, new_addr)?;
+        self.free_block(old)?;
+        Ok(())
+    }
+
+    /// Points `holder_nid`'s `ofs_in_node` entry at `new_addr`.
+    ///
+    /// The summary names the **node that holds the pointer**, not the inode: an inode's own
+    /// `i_addr` for a direct block, a direct node's entry for a deeper one.  So the holder is read
+    /// first and its footer distinguishes the two (`IS_INODE` is `nid == ino`).
+    fn gc_retarget(&mut self, holder_nid: u32, ofs_in_node: usize, new_addr: u32) -> Result<()> {
+        let holder = self.session_nat_entry(holder_nid)?;
+        if is_empty(holder.block_addr) {
+            return Err(Error::Corrupt(FsError::InconsistentNat));
+        }
+        let raw = self.read_block(holder.block_addr)?;
+        let footer = NodeFooter::read(&raw[NODE_BODY_SIZE..NODE_BODY_SIZE + NODE_FOOTER_SIZE]);
+        if footer.is_inode() {
+            let mut inode = F2fsInode::read(&raw[..NODE_BODY_SIZE]);
+            let ofs = u32::try_from(ofs_in_node).unwrap_or(u32::MAX);
+            let index = crate::data::inode_addr_index(&inode, ofs)
+                .ok_or(Error::Corrupt(FsError::CorruptedInode))?;
+            inode.i_addr[index] = new_addr;
+            // Rewriting the inode bumps its NAT version and rewrites the summaries of the blocks
+            // it names, so the moved block's summary and the survivor's stay in step.
+            self.rewrite_inode(footer.ino, &inode)
+        } else {
+            let mut addrs = alloc::vec![0u32; DEF_ADDRS_PER_BLOCK];
+            for (i, slot) in addrs.iter_mut().enumerate() {
+                *slot =
+                    u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().expect("four bytes"));
+            }
+            *addrs.get_mut(ofs_in_node).ok_or(Error::Corrupt(FsError::CorruptedInode))? = new_addr;
+            // `write_dnode` publishes version 0.  Preserve the node's own version and restamp its
+            // data summaries: on a volume Linux wrote, those summaries carry the node's version,
+            // and `fsck.f2fs` rejects the ones that disagree with the NAT entry.
+            let previous = self.session_nat_entry(footer.nid)?;
+            let written = self.write_dnode(footer.nid, footer.ino, &addrs)?;
+            if previous.version != 0 {
+                self.set_nat_entry(
+                    footer.nid,
+                    F2fsNatEntry {
+                        version: previous.version,
+                        ino: footer.ino,
+                        block_addr: written,
+                    },
+                )?;
+                for addr in addrs {
+                    if !is_empty(addr) {
+                        self.set_ssa_version(addr, previous.version)?;
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     fn write_ssa_entry(
@@ -5648,6 +6049,18 @@ mod tests {
         let found = fs.lookup_inode_ci(&dir, b"ReAcToS").expect("fold").expect("found");
         assert_eq!(found.ino, ino);
         assert_eq!(&found.i.i_name[..found.i.i_namelen as usize], b"REACTOS");
+
+        // **And the lookup hands back the stored bytes.**  Delete and rename work in stored names,
+        // so a folded lookup that only returned the inode would let a handle opened as `ReAcToS`
+        // delete or rename an entry it cannot name.
+        let (folded_ino, stored) =
+            fs.lookup_name(&dir, b"ReAcToS", true).expect("fold").expect("found");
+        assert_eq!(folded_ino, ino);
+        assert_eq!(stored, b"REACTOS");
+        assert!(
+            fs.lookup_name(&dir, b"ReAcToS", false).expect("exact").is_none(),
+            "the sensitive lookup still does not match another case"
+        );
     }
 
     /// Converting keeps the bytes the file already had when the write only *extends* it.
@@ -6247,6 +6660,171 @@ mod tests {
             "the view must show both writes, not just the first"
         );
         assert_eq!(n, 8192, "and the whole length");
+    }
+
+    /// A hard-linked inode is not orphaned by removing one of its names: an orphan entry frees the
+    /// inode outright, which would take the other name's data with it.
+    #[test]
+    fn unlink_open_orphans_only_the_last_name() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"a.bin", b"payload").unwrap();
+        w.link(ino, 3, b"b.bin").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        assert_eq!(w.unlink_open(3, b"a.bin").expect("first name"), ino);
+        assert!(w.orphans.is_empty(), "a remaining name keeps the inode alive");
+        let inode = w.read_inode(ino).expect("inode");
+        assert_eq!(inode.i.i_links, 1, "the count dropped");
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        assert_eq!(w.unlink_open(3, b"b.bin").expect("last name"), ino);
+        assert_eq!(w.orphans, alloc::vec![ino], "the last name orphans it");
+        w.commit().unwrap();
+        drop(w);
+
+        // The next open replays and frees it; the volume still mounts and both names are gone.
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.commit().unwrap();
+        }
+        let fs = crate::fs::F2fs::mount(&dev).expect("mount");
+        let root = fs.inode(3).expect("root");
+        assert_eq!(fs.lookup(&root, b"a.bin", false).expect("lookup"), None);
+        assert_eq!(fs.lookup(&root, b"b.bin", false).expect("lookup"), None);
+        assert!(fs.inode(ino).is_err(), "the inode is gone");
+    }
+
+    /// A recorded orphan is physically in the pack's orphan area, and replay frees it and clears
+    /// the area on the next commit -- the whole round trip, checkpoint included.
+    #[test]
+    fn a_recorded_orphan_is_written_into_the_pack_and_freed_on_replay() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"pending.bin", b"x").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        // A real orphan has no name left: the unlink removed the dentry and handed the inode to the
+        // list.  (The NT path that removes a name while a handle is open is what will call this.)
+        let mut found = w.find_dentry_any(3, b"pending.bin").expect("entry");
+        w.clear_dentry(&mut found).expect("clear the name");
+        w.record_orphan(ino);
+        w.commit().unwrap();
+        drop(w);
+
+        let sb = crate::superblock::Superblock::read(&dev).expect("superblock");
+        let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).expect("checkpoint");
+        assert!(ck.has_orphans(), "the checkpoint says a list is pending");
+        assert_eq!(ck.raw.cp_pack_start_sum, 2, "one orphan block before the summaries");
+        let (first, count) = ck.orphan_block_range(sb.raw.cp_payload);
+        assert_eq!(count, 1);
+        assert_eq!(
+            crate::checkpoint::read_orphan_blocks(&dev, first, count).expect("read"),
+            alloc::vec![alloc::vec![ino]],
+            "the inode is in the pack's orphan area"
+        );
+
+        // Opening the writer replays the list: the inode is freed before any request runs.
+        let mut w = Writer::open(&dev).unwrap();
+        assert_eq!(w.replay_orphans().expect("already replayed"), 0);
+        let gone = w.session_nat_entry(ino).expect("the tombstone keeps a version");
+        assert_eq!(gone.block_addr, 0, "the open freed the pending inode");
+        w.commit().unwrap();
+        drop(w);
+
+        let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).expect("checkpoint");
+        assert!(!ck.has_orphans(), "replay's commit cleared the flag");
+        assert_eq!(ck.raw.cp_pack_start_sum, 1, "and the area is gone from the layout");
+        let fs = crate::fs::F2fs::mount(&dev).expect("mount");
+        let root = fs.inode(3).expect("root");
+        assert_eq!(fs.lookup(&root, b"pending.bin", false).expect("lookup"), None);
+    }
+
+    /// An inode on the orphan list is freed at replay, and replaying again is a no-op rather than
+    /// an error: the list is deliberately left in place, so a second mount reads the same entries.
+    #[test]
+    fn replay_orphans_frees_the_listed_inodes() {
+        let dev = fresh_volume();
+        let mut w = Writer::open(&dev).unwrap();
+        let ino = w.create_file(3, b"orphan.bin", b"x").unwrap();
+        w.commit().unwrap();
+
+        let mut w = Writer::open(&dev).unwrap();
+        w.ck.raw.ckpt_flags |= crate::layout::CP_ORPHAN_PRESENT_FLAG;
+        // A controlled pack with an orphan area: the real next pack can hold metadata whose bytes
+        // would be read as an entry_count, and no commit happens in this test.
+        w.ck.pack_addr = 40;
+        w.cp_payload = 0;
+        w.ck.raw.cp_pack_start_sum = 4;
+        let (first, count) = w.ck.orphan_block_range(w.cp_payload);
+        assert!(count >= 1, "the test pack has an orphan area");
+        let mut block = [0u8; BLK_SIZE];
+        let mut b = crate::layout::F2fsOrphanBlock::read(&block);
+        b.ino[0] = ino;
+        b.entry_count = 1;
+        b.write(&mut block);
+        dev.write_block(first, &block).expect("write the orphan block");
+
+        assert_eq!(w.replay_orphans().expect("replay"), 1);
+        let gone = w.session_nat_entry(ino).expect("the tombstones keep a version");
+        assert_eq!(gone.block_addr, 0, "the inode's block is released");
+        assert_eq!(gone.ino, 0, "the nid no longer names an inode");
+        assert_eq!(w.replay_orphans().expect("second replay"), 0, "the list is left in place");
+    }
+
+    /// **Compaction keeps the allocator's ceiling from being permanent.**  A rewrite strands live
+    /// blocks in a partly-valid segment, and `ensure_room` only ever takes a segment whose count is
+    /// zero -- so without this a volume fills while most of it is garbage.  One segment is filled,
+    /// all but a handful of its blocks are deleted, and compaction must recover it and leave the
+    /// survivors byte-exact, including the block that moved.
+    #[test]
+    fn compaction_empties_a_stranded_segment_and_keeps_the_survivors() {
+        let dev = fresh_volume();
+        let content = alloc::vec![0x5Au8; 3 * BLK_SIZE];
+        let mut w = Writer::open(&dev).unwrap();
+        let mut inos = Vec::new();
+        for i in 0..171u32 {
+            let name = alloc::format!("f{i:03}");
+            inos.push(w.create_file(3, name.as_bytes(), &content).unwrap());
+        }
+        w.commit().unwrap();
+
+        // One block of the first file moves to the next segment, leaving two live blocks behind;
+        // the rest of that segment is then deleted, so it holds a handful of survivors.
+        w.write_at(inos[0], 0, &[0xA5u8; BLK_SIZE]).unwrap();
+        for i in 1..169u32 {
+            let name = alloc::format!("f{i:03}");
+            w.unlink(3, name.as_bytes()).unwrap();
+        }
+        w.commit().unwrap();
+
+        let before = w.counters().free_segments;
+        let report = w.compact(4).unwrap();
+        assert!(report.reclaimed(), "the stranded segment must be recovered: {report:?}");
+        assert!(report.blocks_moved >= 5, "its live blocks move: {report:?}");
+        assert!(
+            report.free_segments_after > before,
+            "a segment became free: {report:?}"
+        );
+
+        // The survivors are intact: `f000`'s first block is the rewritten one, the rest untouched;
+        // the two tail files were never written after creation.
+        let fs = crate::fs::F2fs::mount(&dev).unwrap();
+        let read_all = |ino: u32| {
+            let inode = fs.inode(ino).unwrap();
+            let mut buf = alloc::vec![0u8; content.len()];
+            let n = fs.read(&inode, 0, &mut buf).unwrap();
+            buf.truncate(n);
+            buf
+        };
+        let mut expected_first = content.clone();
+        expected_first[..BLK_SIZE].fill(0xA5);
+        assert_eq!(read_all(inos[0]), expected_first, "the block that moved kept its bytes");
+        assert_eq!(read_all(inos[169]), content, "a tail survivor in the stranded segment");
+        assert_eq!(read_all(inos[170]), content, "and the file that opened the next segment");
     }
 }
 

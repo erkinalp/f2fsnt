@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * uf2fs-host: load `uf2fs.dll` the way `fmifs.dll` would, and print the verdict.
+ * usit-host: load `usit.dll` the way `fmifs.dll` would, and print the verdict.
  *
  * This is the *caller* half of the DLL test: `LoadLibraryA` by name, `GetProcAddress` of
  * the one export, then the call.  It contains no checking logic and no knowledge of the
@@ -12,8 +12,8 @@
  * declarations matching.
  *
  * Built with mingw gcc, i686, because the DLL is a PE32 image:
- *   i686-w64-mingw32-gcc -O2 -Wall -Wextra -o uf2fs-host.exe uf2fs-host.c
- * Run with uf2fs.dll in the same directory (LoadLibraryA searches the executable's own
+ *   i686-w64-mingw32-gcc -O2 -Wall -Wextra -o usit-host.exe usit-host.c
+ * Run with usit.dll in the same directory (LoadLibraryA searches the executable's own
  * directory first, which is also where Windows' loader would look for a provider).
  */
 #define WIN32_LEAN_AND_MEAN
@@ -41,22 +41,22 @@ int main(int argc, char **argv)
         return 64;
     }
 
-    dll = LoadLibraryA("uf2fs.dll");
+    dll = LoadLibraryA("usit.dll");
     if (dll == NULL) {
-        fprintf(stderr, "LoadLibraryA(\"uf2fs.dll\") failed: GetLastError()=%lu\n",
+        fprintf(stderr, "LoadLibraryA(\"usit.dll\") failed: GetLastError()=%lu\n",
                 (unsigned long)GetLastError());
         return 70;
     }
-    printf("loaded uf2fs.dll at %p\n", (void *)dll);
+    printf("loaded usit.dll at %p\n", (void *)dll);
 
-    check = (f2fs_check_fn)(void *)GetProcAddress(dll, "f2fs_uf2fs_check");
+    check = (f2fs_check_fn)(void *)GetProcAddress(dll, "f2fs_usit_check");
     if (check == NULL) {
-        fprintf(stderr, "GetProcAddress(\"f2fs_uf2fs_check\") failed: GetLastError()=%lu\n",
+        fprintf(stderr, "GetProcAddress(\"f2fs_usit_check\") failed: GetLastError()=%lu\n",
                 (unsigned long)GetLastError());
         FreeLibrary(dll);
         return 71;
     }
-    printf("f2fs_uf2fs_check at %p, checking %s\n", (void *)check, argv[1]);
+    printf("f2fs_usit_check at %p, checking %s\n", (void *)check, argv[1]);
 
     verdict = check(argv[1]);
 

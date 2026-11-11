@@ -115,7 +115,7 @@ Honest limits:
 * **Phase E is CLOSED AND MEASURED (2026-10-31).**  A ReactOS **Live CD** / LiberNT **Live DVD** boots from
   ISO, runs the GUI, and installs **through the GUI installer into an F2FS root partition**; the disk it
   leaves behind **reboots into that F2FS root by itself** and reaches a user session.  In the order the
-  measurements were needed: the medium carries `f2fs.sys` + `uf2fs.dll` and the matching `txtsetup.sif`
+  measurements were needed: the medium carries `f2fs.sys` + `usit.dll` and the matching `txtsetup.sif`
   entries (`docs/phase-e-medium.md`); the wizard formats the destination **with F2FS** (`10 20 f5 f2`,
   `fsck.f2fs` clean), mounts it (`f2fs.sys: root open: mounted`) and copies the whole system (1,230-1,232
   creates; `system32` 830 entries, `config` 6, `drivers` 108); the registry phase passes without
@@ -456,7 +456,7 @@ Honest limits:
 * **Roll-forward recovery** is not implemented: an in-place dentry whose node id the surviving checkpoint no
   longer maps is not reconciled.  **A third level of indirect nodes** is refused with a clear error rather
   than approximated, which puts the ceiling at 4 GiB.
-* **No Windows kernel has ever loaded the driver**, and `uf2fs.dll` has never been loaded by a real
+* **No Windows kernel has ever loaded the driver**, and `usit.dll` has never been loaded by a real
   `fmifs.dll`.  It is a `fmifs` provider now -- `Format` and `Chkdsk` in the measured provider ABI, with
   `ProcCount=2`, `Format` writing volumes both checkers accept and `Chkdsk` reporting 0/1/2 -- but no drive
   letter was ever formatted, no raw volume (`\\.\X:`) was ever passed, and the `PROGRESS`/`TEXTOUTPUT`

@@ -65,6 +65,8 @@ pub enum Query {
     NetworkOpen,
     /// `FileAttributeTagInformation`, which `DeleteFileW` queries before it deletes.
     AttributeTag,
+    /// `FileAlternateNameInformation`, the derived 8.3 name.
+    AlternateName,
     /// `FileAccessInformation`.
     Access,
     /// `FileModeInformation`.
@@ -110,6 +112,9 @@ pub struct FileFacts {
     pub position: i64,
     /// The file's name, for `FileNameInformation`.
     pub name: Vec<u16>,
+    /// The derived 8.3 name, for `FileAlternateNameInformation`; empty when the parent could not be
+    /// read or the entry carries no short name.
+    pub short_name: Vec<u16>,
 }
 
 /// The bytes a fixed-size class occupies, without producing them: what a caller needs to know to
@@ -124,8 +129,8 @@ pub const fn size_of_query(query: Query) -> usize {
         Query::NetworkOpen => 56,
         Query::Access | Query::Mode | Query::Alignment => 4,
         Query::Position | Query::EndOfFile | Query::AttributeTag => 8,
-        // The fixed part of the name class; the name itself is the variable part.
-        Query::Name => 4,
+        // The fixed part of the name and alternate-name classes; the names are the variable part.
+        Query::Name | Query::AlternateName => 4,
         // Volume classes are served by `serve_volume`, and their fixed parts are here for a
         // caller sizing a retry.  The label and the file-system name are variable.
         Query::FsSize => 24,
@@ -158,6 +163,14 @@ pub struct VolumeFacts {
     pub total_units: u64,
     /// Units not in use, from the SIT's free segments.
     pub available_units: u64,
+    /// How many allocation units one main-area segment holds.
+    ///
+    /// This is what turns a **live** free-segment count back into [`available_units`](Self::available_units)
+    /// after a write, without re-reading the SIT: the mount reads the SIT once, and a volume's free space
+    /// changes every time the allocator retires a segment.  F2FS fixes it at 512 (`log_blocks_per_seg` is 9,
+    /// which `Superblock::read` enforces), but it is carried rather than assumed so the arithmetic lives next
+    /// to the geometry it comes from.
+    pub units_per_segment: u32,
     /// `SectorsPerAllocationUnit`.
     pub sectors_per_unit: u32,
     /// `BytesPerSector`.
@@ -260,6 +273,12 @@ pub fn serve(query: Query, facts: &FileFacts, buffer: &mut [u8]) -> Served {
         // created from this volume.  Measured with a probe: the driver served `len=26 first=0x5c`
         // with `status=0x0 info=4`, i.e. the length word only.
         Query::Name => return serve_name(&facts.name, buffer),
+        // The alternate name is the derived 8.3 name; when the directory could not be read there is
+        // none, and answering the long name is what NT does for a file whose name already is 8.3.
+        Query::AlternateName => {
+            let answer = if facts.short_name.is_empty() { &facts.name } else { &facts.short_name };
+            return serve_name(answer, buffer);
+        }
         // A volume class belongs to `serve_volume`.  This function refuses it rather than
         // answering something of the wrong shape, and the two functions are exact inverses.
         Query::FsSize | Query::FsFullSize | Query::FsVolume | Query::FsAttribute | Query::FsDevice => {
@@ -362,7 +381,33 @@ mod tests {
             alignment: 0,
             position: 0,
             name: (0..300).map(|i| b'a' as u16 + (i % 26) as u16).collect(),
+            short_name: Vec::new(),
         }
+    }
+
+    /// The alternate-name class answers the derived 8.3 name, and falls back to the long name when
+    /// no short name was assigned (a plain 8.3 name, or a directory that could not be read).
+    #[test]
+    fn the_alternate_name_class_serves_the_derived_name() {
+        let mut entry = facts();
+        entry.short_name = "LONGFI~1.TXT".encode_utf16().collect();
+        let mut buffer = [0u8; 1024];
+        let served = serve(Query::AlternateName, &entry, &mut buffer);
+        assert_eq!(served.status, status::STATUS_SUCCESS);
+        let length = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+        assert_eq!(length, (entry.short_name.len() * 2) as u32);
+        let text = String::from_utf16_lossy(
+            &(0..entry.short_name.len())
+                .map(|i| u16::from_le_bytes([buffer[4 + i * 2], buffer[5 + i * 2]]))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(text, "LONGFI~1.TXT");
+
+        entry.short_name.clear();
+        let served = serve(Query::AlternateName, &entry, &mut buffer);
+        assert_eq!(served.status, status::STATUS_SUCCESS);
+        let length = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+        assert_eq!(length as usize, entry.name.len() * 2, "no short name means the long name");
     }
 
     /// A buffer that fits gets the structure and a byte count; one that does not gets nothing,
@@ -554,6 +599,7 @@ mod tests {
             component_name_limit: 255,
             total_units: 65536,
             available_units: 40000,
+            units_per_segment: 512,
             sectors_per_unit: 8,
             bytes_per_sector: 512,
             // A disk device type, chosen by the caller rather than read from a header.

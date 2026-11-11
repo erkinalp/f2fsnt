@@ -44,7 +44,32 @@
 # Usage: cargo does this for you via `.cargo/config.toml`; nothing calls it by hand.
 set -euo pipefail
 
+# **The compiler follows the target, not the wrapper's name.**  rustc does not put a word-size flag on
+# the Windows GNU link lines this workspace builds (measured: an `i686-pc-windows-gnu` line carries the
+# target triple in the rlib paths but no `-m32`), so the triple is what is matched first and the
+# word-size flags are only a fallback.  Absence of a flag is **not** an ARM64 signal; defaulting to
+# i686 is the correct default for this workspace.
 gcc=i686-w64-mingw32-gcc
+for _arg in "$@"; do
+    case "$_arg" in
+        *aarch64*)
+            # ARM64: take the compiler from PATH.  `LLVM_MINGW` (a llvm-mingw tarball) is prepended
+            # when it is set, so a build can name its toolchain without any path being committed.
+            if [[ -n ${LLVM_MINGW:-} ]]; then PATH="$LLVM_MINGW/bin:$PATH"; fi
+            gcc=aarch64-w64-mingw32-clang
+            ;;
+        -m64|*-m64*|*x86_64-pc-windows-gnu*) gcc=x86_64-w64-mingw32-gcc ;;
+        -m32|*i686-pc-windows-gnu*) gcc=i686-w64-mingw32-gcc ;;
+    esac
+done
+case "$gcc" in
+    aarch64-w64-mingw32-clang)
+        command -v "$gcc" >/dev/null || {
+            echo "usit-link: ARM64 needs llvm-mingw's $gcc on PATH (or LLVM_MINGW set to the tarball)" >&2
+            exit 1
+        }
+        ;;
+esac
 
 # Every linker-visible flag the parent workspace's i686 rustflags list contributes.
 # Matched as a case pattern, so `--entry,DriverEntry@8` and a bare `--entry,DriverEntry`
@@ -58,6 +83,8 @@ is_driver_flag() {
         -Wl,--disable-dynamicbase | \
         -Wl,--as-needed | \
         -L.cargo/importlibs-i686 | \
+        -L.cargo/importlibs-x86_64 | \
+        -L.cargo/importlibs-aarch64 | \
         -lntoskrnl) return 0 ;;
         *) return 1 ;;
     esac
@@ -74,11 +101,11 @@ for arg in "$@"; do
 done
 
 if ((${#dropped[@]})); then
-    printf 'uf2fs-link: dropped the driver link flags inherited from ../.cargo/config.toml:%s\n' \
+    printf 'usit-link: dropped the driver link flags inherited from ../.cargo/config.toml:%s\n' \
         " ${dropped[*]}" >&2
 fi
-if [[ ${UF2FS_LINK_VERBOSE:-0} == 1 ]]; then
-    printf 'uf2fs-link: exec %s with %d args\n' "$gcc" "${#kept[@]}" >&2
+if [[ ${USIT_LINK_VERBOSE:-0} == 1 ]]; then
+    printf 'usit-link: exec %s with %d args\n' "$gcc" "${#kept[@]}" >&2
 fi
 
 # The DLL defines WaitOnAddress / WakeByAddressSingle / WakeByAddressAll itself (src/synch.rs), because

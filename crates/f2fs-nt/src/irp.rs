@@ -65,6 +65,15 @@ impl IoStackLocation {
         self.bytes[0]
     }
 
+    /// Sets a bit in `Control`, the fourth leading byte (`Major`, `Minor`, `Flags`, `Control`).
+    ///
+    /// `IoMarkIrpPending` is a macro in ReactOS and only does this one thing
+    /// (`sdk/include/xdk/iofuncs.h:3673`), so the driver writes the bit itself rather than importing
+    /// a symbol the kernel does not export.
+    pub fn set_control_bit(&mut self, bit: u8) {
+        self.bytes[3] |= bit;
+    }
+
     /// The four bytes `MajorFunction`, `MinorFunction`, `Flags` and `Control` occupy.
     #[must_use]
     pub fn leading_bytes(&self) -> &[u8; 4] {
@@ -113,6 +122,19 @@ impl IoStackLocation {
     #[must_use]
     pub fn open_target_directory(&self) -> bool {
         self.flags() & SL_OPEN_TARGET_DIRECTORY != 0
+    }
+
+    /// `SL_CASE_SENSITIVE` (0x80): the caller wants an **exact** name match.
+    ///
+    /// The I/O manager sets it when the create's `ObjectAttributes` did not carry
+    /// `OBJ_CASE_INSENSITIVE` -- which is how `FindFirstFileEx(FIND_FIRST_EX_CASE_SENSITIVE)`, a
+    /// case-sensitive directory, and a native caller that meant it all reach a filesystem.  Note
+    /// the polarity: NT's bit is positive ("sensitive"), while `f2fs-core`'s `lookup` takes
+    /// `case_insensitive`, so the two are **opposites** and [`crate::perform::CasePolicy`] exists
+    /// to make the inversion happen once.
+    #[must_use]
+    pub fn case_sensitive(&self) -> bool {
+        self.flags() & SL_CASE_SENSITIVE != 0
     }
 
     /// The whole stack location, for reading a `Parameters` layout off a live request.
@@ -289,6 +311,16 @@ impl IoStackLocation {
     #[must_use]
     pub fn device_io_input_length(&self) -> u32 {
         self.u32_at(crate::measured::DEVICE_IO_INLEN)
+    }
+
+    /// `Parameters.DeviceIoControl.Type3InputBuffer`: the input of a `METHOD_NEITHER` control.
+    ///
+    /// A `METHOD_BUFFERED` request puts its input in `SystemBuffer`; this one does not, which is
+    /// exactly why reading it needs [`ffi::MmCopyVirtualMemory`](crate::ffi::MmCopyVirtualMemory):
+    /// the pointer comes from the caller, and the driver has no SEH frame in which to probe it.
+    #[must_use]
+    pub fn device_io_type3_buffer(&self) -> *mut c_void {
+        self.ptr_at(crate::measured::DEVICE_IO_TYPE3)
     }
 
     /// `Parameters.QueryVolume.FsInformationClass`.
@@ -655,6 +687,18 @@ impl FileObject {
         u32::from_le_bytes(self.bytes[at..at + 4].try_into().expect("four bytes"))
     }
 
+    /// `FO_OPENED_CASE_SENSITIVE`: the caller asked for exact name matching on this open.
+    ///
+    /// This is where NT actually records the intent: `IoCreateFile` sets the bit when
+    /// `ObjectAttributes` did **not** carry `OBJ_CASE_INSENSITIVE` (`ntoskrnl/io/iomgr/file.c:1139`
+    /// in this tree, and the same shape on Windows), and a relative open later reconstructs the
+    /// attribute from it (`iofunc.c:1011`).  `SL_CASE_SENSITIVE` is the other carrier, and the two
+    /// do not always travel together -- so [`crate::perform::CasePolicy::from_request`] takes both.
+    #[must_use]
+    pub fn opened_case_sensitive(&self) -> bool {
+        self.flags() & FO_OPENED_CASE_SENSITIVE != 0
+    }
+
     /// Sets `CurrentByteOffset`, the position a synchronous file object reads from.
     ///
     /// A filesystem advances this itself; the I/O manager only sets `FO_SYNCHRONOUS_IO`.  Measured against
@@ -790,6 +834,20 @@ pub const SL_RESTART_SCAN: u8 = 0x01;
 
 /// `SL_OPEN_TARGET_DIRECTORY`: open the directory that contains the name.  `iotypes.h:1854`, measured.
 pub const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
+
+/// `SL_CASE_SENSITIVE`: the caller wants an exact, case-sensitive name match.
+///
+/// `ddk/wdm.h:5584`.  It shares the `IO_STACK_LOCATION.Flags` byte with the create's other flags
+/// (`SL_FORCE_ACCESS_CHECK` 0x01, `SL_OPEN_PAGING_FILE` 0x02, `SL_OPEN_TARGET_DIRECTORY` 0x04,
+/// `SL_STOP_ON_SYMLINK` 0x08) as **distinct values**, not aliases.
+pub const SL_CASE_SENSITIVE: u8 = 0x80;
+
+/// `FO_OPENED_CASE_SENSITIVE`: `FILE_OBJECT.Flags`, the carrier this kernel actually uses.
+///
+/// `ddk/wdm.h:5557`.  Set by `IoCreateFile` when the caller did not pass
+/// `OBJ_CASE_INSENSITIVE` (`ntoskrnl/io/iomgr/file.c:1139`), and read back by a relative open
+/// (`iofunc.c:1011`).  Both this and [`SL_CASE_SENSITIVE`] are honoured.
+pub const FO_OPENED_CASE_SENSITIVE: u32 = 0x0002_0000;
 
 /// `IRP_BUFFERED_IO`: the request's data is in `AssociatedIrp.SystemBuffer`.
 pub const IRP_BUFFERED_IO: u32 = 0x10;
@@ -1197,6 +1255,22 @@ mod tests {
         raw.bytes[3] = 0x01;
         assert_eq!(raw.leading_bytes()[3], 0x01, "and Control is the fourth");
 
+        // `SL_CASE_SENSITIVE` is bit 7 of `Flags`, and it is read from there rather than from
+        // `Parameters.Create` -- the same byte that carries the directory-scan flags.
+        assert!(!raw.case_sensitive(), "a zero Flags byte means fold");
+        raw.bytes[2] = SL_CASE_SENSITIVE;
+        assert!(raw.case_sensitive(), "0x80 asks for an exact match");
+        raw.bytes[2] = SL_OPEN_TARGET_DIRECTORY;
+        assert!(!raw.case_sensitive(), "the other create flags do not mean sensitive");
+        assert!(raw.open_target_directory());
+
+        // The file object carries the same intent on this kernel, and the driver reads both.
+        let mut file = FileObject { bytes: [0u8; crate::measured::FO_SIZE] };
+        assert!(!file.opened_case_sensitive(), "a fresh file object has not said exact");
+        let at = crate::measured::FO_FLAGS;
+        file.bytes[at..at + 4].copy_from_slice(&FO_OPENED_CASE_SENSITIVE.to_le_bytes());
+        assert!(file.opened_case_sensitive(), "0x20000 on the file object asks for exact");
+
         // The parameter blocks begin at Parameters, with their lengths first.
         assert_eq!(IoStackLocation::query_file_length(&raw) as usize, 0);
         raw.bytes[8..8 + 4].copy_from_slice(&4096u32.to_le_bytes());
@@ -1213,6 +1287,17 @@ mod tests {
         assert_eq!(IoStackLocation::query_directory_class(&raw), 3, "FileBothDirectoryInformation");
         raw.bytes[32..32 + 4].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(IoStackLocation::query_directory_index(&raw), 7);
+
+        // The `METHOD_NEITHER` input is a pointer at the measured offset, not in the union's front.
+        let pointer = 0x1234usize;
+        let width = core::mem::size_of::<usize>();
+        raw.bytes[crate::measured::DEVICE_IO_TYPE3..crate::measured::DEVICE_IO_TYPE3 + width]
+            .copy_from_slice(&pointer.to_le_bytes());
+        assert_eq!(
+            raw.device_io_type3_buffer() as usize,
+            pointer,
+            "Type3InputBuffer at DEVICE_IO_TYPE3"
+        );
     }
 
     /// The IRP's own offsets, and that reading and writing one agrees.

@@ -49,6 +49,20 @@ pub trait BlockDevice {
         false
     }
 
+    /// Tells the device that a byte range holds no live data.
+    ///
+    /// A **hint**, like every discard: a device may ignore it, a host image may punch a hole, and
+    /// nothing may depend on it for correctness.  The default is a no-op so an in-memory device
+    /// needs no code.  The range is in bytes and need not be block aligned; callers pass whole
+    /// segments, because a segment is the unit a flash device can erase.
+    ///
+    /// # Errors
+    /// A device that cannot discard may report the failure; callers treat it as advisory.
+    fn discard(&self, offset: u64, len: u64) -> core::result::Result<(), IoError> {
+        let _ = (offset, len);
+        Ok(())
+    }
+
     /// Flushes any device-level write cache.
     ///
     /// # Errors

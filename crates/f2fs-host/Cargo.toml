@@ -18,8 +18,21 @@ default = []
 # POSIX).  Off by default so that ordinary image work needs no privileges.
 raw-volume = []
 
-[lints]
-workspace = true
+# This crate is userland, not the kernel driver: it needs one FFI declaration (`fallocate`) to
+# turn a discard into a hole in the image file. Every other lint matches the workspace, and the
+# core and the driver keep `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+doc_markdown = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+module_name_repetitions = "allow"
 
 [dev-dependencies]
 f2fs-nt = { path = "../f2fs-nt" }

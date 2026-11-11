@@ -89,6 +89,10 @@ pub const STATUS_INVALID_SECURITY_DESCR: NTSTATUS = 0xC000_0079u32 as NTSTATUS;
 /// `STATUS_BUFFER_TOO_SMALL`: the buffer was smaller than the result, and the byte count says how big
 /// it needed to be.
 pub const STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC000_0023u32 as NTSTATUS;
+/// `STATUS_INVALID_USER_BUFFER`: a `METHOD_NEITHER` buffer could not be copied from or to the
+/// caller.  It is what `MmCopyVirtualMemory`'s `STATUS_PARTIAL_COPY` means for an FSCTL: the
+/// address was bad, not the request.
+pub const STATUS_INVALID_USER_BUFFER: NTSTATUS = 0xC000_00A0u32 as NTSTATUS;
 /// `STATUS_OBJECT_NAME_COLLISION`.
 pub const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = 0xC000_0035u32 as NTSTATUS;
 /// `STATUS_OBJECT_PATH_NOT_FOUND`.

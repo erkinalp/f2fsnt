@@ -1,4 +1,4 @@
-# `uf2fs.dll` — the NT-side entry points
+# `usit.dll` — the NT-side entry points
 
 `fmifs.dll` loads a provider DLL by name, decides it is a provider by **counting how many of five
 well-known names resolve** (`dll/win32/fmifs/init.c:104-113`: anything above zero), and then calls
@@ -25,11 +25,11 @@ fmifs actually calls on us, and the other shape is exported beside it under a pr
 | --- | --- | --- |
 | `Format` | `BOOLEAN NTAPI (PUNICODE_STRING, PFMIFSCALLBACK, BOOLEAN, BOOLEAN, MEDIA_TYPE, PUNICODE_STRING, ULONG)` — 7 args, symbol `_Format@28` | `fmifs.h:232-240` (`PULIB_FORMAT`) |
 | `Chkdsk` | `BOOLEAN NTAPI (PUNICODE_STRING, PFMIFSCALLBACK, BOOLEAN ×4, PVOID ×4, PULONG)` — 11 args, symbol `_Chkdsk@44` | `fmifs.h:216-228` (`PULIB_CHKDSK`) |
-| `f2fs_uf2fs_fmifs_format` | `VOID NTAPI (PWCHAR, FMIFS_MEDIA_FLAG, PWCHAR, PWCHAR, BOOLEAN, PFMIFSCALLBACK)` — 6 args | `fmifs.h:149-157` |
-| `f2fs_uf2fs_fmifs_formatex` | the same plus `ULONG ClusterSize` — 7 args | `fmifs.h:159-168` |
-| `f2fs_uf2fs_fmifs_chkdsk` | `VOID NTAPI (PWCHAR, PWCHAR, BOOLEAN ×4, PVOID ×2, PFMIFSCALLBACK)` — 9 args | `fmifs.h:109-120` |
-| `f2fs_uf2fs_fmifs_chkdskex` | the same nine arguments | `fmifs.h:122-133` |
-| `f2fs_uf2fs_check` | `F2fsVerdict (const char *)` — this crate's own, prefixed | `src/lib.rs` |
+| `f2fs_usit_fmifs_format` | `VOID NTAPI (PWCHAR, FMIFS_MEDIA_FLAG, PWCHAR, PWCHAR, BOOLEAN, PFMIFSCALLBACK)` — 6 args | `fmifs.h:149-157` |
+| `f2fs_usit_fmifs_formatex` | the same plus `ULONG ClusterSize` — 7 args | `fmifs.h:159-168` |
+| `f2fs_usit_fmifs_chkdsk` | `VOID NTAPI (PWCHAR, PWCHAR, BOOLEAN ×4, PVOID ×2, PFMIFSCALLBACK)` — 9 args | `fmifs.h:109-120` |
+| `f2fs_usit_fmifs_chkdskex` | the same nine arguments | `fmifs.h:122-133` |
+| `f2fs_usit_check` | `F2fsVerdict (const char *)` — this crate's own, prefixed | `src/lib.rs` |
 
 `FormatEx` and `ChkdskEx` are **not exported under those names** — only their fmifs-API shapes, prefixed, are.
 Their *provider*-side shape is not declared
@@ -114,7 +114,7 @@ Two behaviours of the callback are **ours, inferred**, and stated as such rather
 
 ## Per entry point, per parameter
 
-The table below is the **fmifs-API shape** (`f2fs_uf2fs_fmifs_format` / `…_formatex`), because that is the
+The table below is the **fmifs-API shape** (`f2fs_usit_fmifs_format` / `…_formatex`), because that is the
 shape whose parameter list a reader of `fmifs.h` expects.  In that shape `Format` is `FormatEx` with
 `ClusterSize = 0` — literally what `fmifs.dll` does (`format.c:27-33`).  The **provider** shape (`Format`) has
 no file-system-name parameter (fmifs already chose the DLL: `init.c:43`), takes `PUNICODE_STRING`s instead of
@@ -143,10 +143,10 @@ shape's four trailing `PVOID`s are `pUnknown1..4` (`fmifs.h:224-227`), which Rea
 | `CheckOnlyIfDirty` | implemented from the checkpoint's own flags: dirty = not cleanly unmounted (`Checkpoint::is_umount`), or `CP_ERROR_FLAG` (`is_error_state`), or `CP_FSCK_FLAG`/`CP_DISABLED_FLAG` (`needs_fsck`) — `crates/f2fs-core/src/checkpoint.rs:170-215`. Clean ⇒ the audit is **skipped** and said to be skipped; dirty ⇒ it runs and the flags are printed. If the checkpoint cannot be read, the audit runs anyway rather than skipping a damaged volume. Mapping NT's "dirty bit" onto F2FS's checkpoint flags is **our** choice; the flags are measured, the equivalence is not. |
 | `ScanDrive` | reads **every block** of the device once and reports how many; a read error fails the call. It is a surface read, not a bad-sector repair, and the wording says so. |
 
-The fmifs-API-shaped exports (`f2fs_uf2fs_fmifs_*`) emit a final `DONE`; the two provider-shaped exports
+The fmifs-API-shaped exports (`f2fs_usit_fmifs_*`) emit a final `DONE`; the two provider-shaped exports
 (`Format`, `Chkdsk`) **do not**, because the caller emits it
 (`format.c:137`, `chkdsk.c:95`) and a second one would be a message the contract never promised. They return
-`BOOLEAN` instead, and `provider_chkdsk` writes `*ExitStatus` with the same triple as `f2fs_uf2fs_check`
+`BOOLEAN` instead, and `provider_chkdsk` writes `*ExitStatus` with the same triple as `f2fs_usit_check`
 (0 clean, 1 problems, 2 uncheckable). The typedef calls that parameter `ExitStatus` (`fmifs.h:228`), so an
 exit-status vocabulary is the reading taken; note that ReactOS then passes it into `DONE`'s `SubAction`, which
 it types as an `NTSTATUS` (`chkdsk.c:95`), so on ReactOS a `1` would print as status `0x1`. That collision is
@@ -163,7 +163,7 @@ cargo build --target i686-pc-windows-gnu --release -j1
 ```
 
 ```
-warning: linker stderr: uf2fs-link: dropped the driver link flags inherited from ../.cargo/config.toml:
+warning: linker stderr: usit-link: dropped the driver link flags inherited from ../.cargo/config.toml:
   -Wl,--as-needed -nostdlib -Wl,--entry,DriverEntry@8 -Wl,--subsystem,native -Wl,--disable-dynamicbase
   -L.cargo/importlibs-i686 -lntoskrnl
          /usr/bin/i686-w64-mingw32-ld.bfd: resolving _Chkdsk by linking to _Chkdsk@44
@@ -175,16 +175,16 @@ warning: linker stderr: uf2fs-link: dropped the driver link flags inherited from
 (The six `resolving … by linking to …@NN` lines are ld's stdcall fixups; two are shown, the other four are the
 prefixed exports. They matter — see the naming paragraph below — so they are quoted rather than elided.)
 
-`i686-w64-mingw32-objdump -p uf2fs.dll`:
+`i686-w64-mingw32-objdump -p usit.dll`:
 
 ```
 	[   0] +base[   1]  0000 Chkdsk
 	[   1] +base[   2]  0001 Format
-	[   2] +base[   3]  0002 f2fs_uf2fs_check
-	[   3] +base[   4]  0003 f2fs_uf2fs_fmifs_chkdsk
-	[   4] +base[   5]  0004 f2fs_uf2fs_fmifs_chkdskex
-	[   5] +base[   6]  0005 f2fs_uf2fs_fmifs_format
-	[   6] +base[   7]  0006 f2fs_uf2fs_fmifs_formatex
+	[   2] +base[   3]  0002 f2fs_usit_check
+	[   3] +base[   4]  0003 f2fs_usit_fmifs_chkdsk
+	[   4] +base[   5]  0004 f2fs_usit_fmifs_chkdskex
+	[   5] +base[   6]  0005 f2fs_usit_fmifs_format
+	[   6] +base[   7]  0006 f2fs_usit_fmifs_formatex
 ```
 
 The names are **undecorated**, which on i386 is not free: an `extern "system"` function's symbol carries its
@@ -194,7 +194,7 @@ names `Chkdsk`, ld finds no such symbol, applies the fixup quoted above, and def
 `_Chkdsk@44` — both at the same address, which `nm` shows:
 
 ```
-$ i686-w64-mingw32-nm uf2fs.dll | grep -E " (T|t) _(Chkdsk|Format)$"
+$ i686-w64-mingw32-nm usit.dll | grep -E " (T|t) _(Chkdsk|Format)$"
 10001470 T _Chkdsk
 10001590 T _Format
 ```
@@ -206,14 +206,14 @@ them by name. (The pre-fixup message is a warning, not an error: it is the mecha
 which is what stdcall means; a cdecl function ends in a bare `ret`. First `ret` in each export's own block:
 
 ```
-$ i686-w64-mingw32-objdump -d --no-show-raw-insn uf2fs.dll | awk '…'   # first ret after each label
+$ i686-w64-mingw32-objdump -d --no-show-raw-insn usit.dll | awk '…'   # first ret after each label
   _Chkdsk@44                     ret $0x2c     # 44 = 11 arguments, PULIB_CHKDSK
   _Format@28                     ret $0x1c     # 28 =  7 arguments, PULIB_FORMAT
-  _f2fs_uf2fs_check              ret (bare)    # cdecl: one const char*
-  _f2fs_uf2fs_fmifs_chkdsk@36    ret $0x24     # 36 =  9 arguments (fmifs API)
-  _f2fs_uf2fs_fmifs_chkdskex@36  ret $0x24     # 36 =  9 arguments
-  _f2fs_uf2fs_fmifs_format@24    ret $0x18     # 24 =  6 arguments (fmifs API)
-  _f2fs_uf2fs_fmifs_formatex@28  ret $0x1c     # 28 =  7 arguments
+  _f2fs_usit_check              ret (bare)    # cdecl: one const char*
+  _f2fs_usit_fmifs_chkdsk@36    ret $0x24     # 36 =  9 arguments (fmifs API)
+  _f2fs_usit_fmifs_chkdskex@36  ret $0x24     # 36 =  9 arguments
+  _f2fs_usit_fmifs_format@24    ret $0x18     # 24 =  6 arguments (fmifs API)
+  _f2fs_usit_fmifs_formatex@28  ret $0x1c     # 28 =  7 arguments
 ```
 
 Each byte count equals the declared argument list.  The two plain names carry the *provider* shapes -- 44 and
@@ -240,16 +240,16 @@ told to pass.
 
 ```sh
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -o run/fmifs-host.exe nt-shim/host/fmifs-host.c
-cp /var/tmp/tgt-fmifs/i686-pc-windows-gnu/release/uf2fs.dll run/
+cp /var/tmp/tgt-fmifs/i686-pc-windows-gnu/release/usit.dll run/
 P="/media/erkinalp/SteamLibrary/steamapps/common/Proton 9.0 (Beta)"
-export WINEPREFIX=/var/tmp/pfx-uf2fs     # must exist and be owned by you
+export WINEPREFIX=/var/tmp/pfx-usit     # must exist and be owned by you
 "$P/files/bin/wine" run/fmifs-host.exe format 'Z:\var\tmp\fmifs-work\img\fmt.img'
 ```
 
 Classification, first, because it is the thing `init.c` does to decide a DLL is a provider at all:
 
 ```
-loaded uf2fs.dll at 7b9d0000
+loaded usit.dll at 7b9d0000
 GetProcAddress("Chkdsk") -> 7b9d1470
 GetProcAddress("ChkdskEx") -> 00000000   NOT FOUND
 GetProcAddress("Extend") -> 00000000   NOT FOUND
@@ -270,10 +270,10 @@ Two elisions, both marked: the host's own explanatory sub-line under each `PROGR
 those addresses — and only those — differ between runs.  Everything else is the text the DLL sent.
 
 ```
-### f2fs_uf2fs_fmifs_format, fresh 64 MiB image   (fmifs's own API shape; it emits DONE)
-loaded uf2fs.dll at 7b9d0000
+### f2fs_usit_fmifs_format, fresh 64 MiB image   (fmifs's own API shape; it emits DONE)
+loaded usit.dll at 7b9d0000
 calling Format("Z:\var\tmp\fmifs-work\img\fmt.img", FMIFS_HARDDISK, "F2FS", "fmifs-host", quick=1, cluster=0)
-GetProcAddress("f2fs_uf2fs_fmifs_format") -> 7b9d36b0
+GetProcAddress("f2fs_usit_fmifs_format") -> 7b9d36b0
 [cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
 [cb]   OUTPUT.Lines=1 OUTPUT.Output="format: cluster size 0 accepted (F2FS allocates in 4096-byte blocks; 0 means default and 4096 is that granularity)"
 [cb] cmd=OUTPUT(14) sub=1 actioninfo=0064fc7c
@@ -415,7 +415,7 @@ Every row of the matrix, one line each. `messages` counts callback invocations; 
 `(status, success)`; `exit` is the host's code, derived from `DONE` — `0` = success and status 0 (clean), `1` =
 success and status 1 (the audit ran and found problems), `3` = `DONE` said failure (which includes "could not
 check": the status is 2 and the call reports failure, because the request was not fulfilled), `72` = no `DONE`
-at all.  The `fmifs API shape` rows call `f2fs_uf2fs_fmifs_*`; the `provider` rows call `Format`/`Chkdsk`:
+at all.  The `fmifs API shape` rows call `f2fs_usit_fmifs_*`; the `provider` rows call `Format`/`Chkdsk`:
 
 | call | messages | `DONE` | exit |
 | --- | --- | --- | --- |
@@ -489,11 +489,11 @@ corruption"; the pass runs unconditionally. So the row above is "fsck accepts th
 report", and both volumes' exit status is 0. What *would* have failed: any `[Fail]`, a repair that changes a
 counter, or a nonzero exit — none of which appears.
 
-### 4. The pre-existing `f2fs_uf2fs_check` evidence still passes
+### 4. The pre-existing `f2fs_usit_check` evidence still passes
 
 Same five images, same host `.exe` from the earlier session, against the DLL built now:
 
-| image | `uf2fs-host.exe` under wine-9.0 | exit |
+| image | `usit-host.exe` under wine-9.0 | exit |
 | --- | --- | --- |
 | `clean.img` | `status=0 (clean) problems=0` | 0 |
 | `corrupt.img` (`corrupt --class=root-inode-links`) | `status=1 (problems found) problems=2` | 1 |
@@ -542,7 +542,7 @@ because the *behaviour* across the boundary is right. **These tests are not evid
   calls a provider — not that `fmifs.dll` would call them that way, or that anything would find and register
   this DLL.
 * **Which shape a real loader would call is still unmeasured.** The plain names carry the provider ABI
-  (`PULIB_*`) and the documented `fmifs.h:109-168` shapes sit beside them under `f2fs_uf2fs_fmifs_*`. That is a
+  (`PULIB_*`) and the documented `fmifs.h:109-168` shapes sit beside them under `f2fs_usit_fmifs_*`. That is a
   reading of `init.c:51-55`, `format.c:120-126`, `chkdsk.c:74-84` and `fslib/*.h`; no ReactOS `fmifs.dll` (and no
   Windows one) ever loaded this DLL, so which name it would resolve, and with which arguments it would call it,
   remains an inference from source rather than an observation.
@@ -669,7 +669,7 @@ the record of what was wrong.
   name; `chkdsk` gives 0/1/2 on clean/corrupt/unreadable; `-f` refuses to repair and says so; `-d` skips a clean
   volume and audits a dirty one; `-s` reads every block; the provider shapes return `BOOLEAN` and write
   `ExitStatus`, with no `DONE`; `-x` and `-x3` stop the stream (and, in the provider shape, the return value).
-  §2's blocks are quoted from this file, and it ends by re-running the old `f2fs_uf2fs_check` host on the five
+  §2's blocks are quoted from this file, and it ends by re-running the old `f2fs_usit_check` host on the five
   images from the earlier session.
 * `evidence/fmifs-wine9-provider-abi.log` — the run that flipped the binding (same behaviour, before the
   late-stop fix, so it has no `-x3` row). Kept because it is the first transcript with the provider ABI on the
@@ -705,11 +705,11 @@ cp clean.img /var/tmp/fmifs-work/img/dirty.img && /var/tmp/tgt-fmifs/debug/mkfix
 
 # 3. the host caller
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -o /var/tmp/fmifs-work/run/fmifs-host.exe nt-shim/host/fmifs-host.c
-cp /var/tmp/tgt-fmifs/i686-pc-windows-gnu/release/uf2fs.dll /var/tmp/fmifs-work/run/
+cp /var/tmp/tgt-fmifs/i686-pc-windows-gnu/release/usit.dll /var/tmp/fmifs-work/run/
 
 # 4. the matrix (each row prints every callback message)
 P="/media/erkinalp/SteamLibrary/steamapps/common/Proton 9.0 (Beta)"
-export WINEPREFIX=/var/tmp/pfx-uf2fs
+export WINEPREFIX=/var/tmp/pfx-usit
 H=/var/tmp/fmifs-work/run/fmifs-host.exe
 "$P/files/bin/wine" $H classify
 "$P/files/bin/wine" $H format   'Z:\var\tmp\fmifs-work\img\fmt.img'

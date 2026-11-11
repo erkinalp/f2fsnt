@@ -8,24 +8,24 @@ exists.  Everything here was measured on the 0.4.16 BootCD tree; the results liv
 | file on the medium | purpose |
 |---|---|
 | `reactos/system32/drivers/f2fs.sys`, `i386/system32/drivers/f2fs.sys` | the driver, so a live session can load it and setup can copy it into an installed system |
-| `reactos/system32/uf2fs.dll`, `i386/system32/uf2fs.dll` | the fmifs provider (`Format`/`Chkdsk` in the `PULIB_*` shapes) that gives the installer an F2FS formatter |
-| `i386/txtsetup.sif` | two added lines tell setup where those files belong: `f2fs.sys = 1,,,,,,x,4,,,,1,4` (boot driver, `system32\drivers`) and `uf2fs.dll = 1,,,,,,,2,,,,1,2` (`system32`) |
+| `reactos/system32/usit.dll`, `i386/system32/usit.dll` | the fmifs provider (`Format`/`Chkdsk` in the `PULIB_*` shapes) that gives the installer an F2FS formatter |
+| `i386/txtsetup.sif` | two added lines tell setup where those files belong: `f2fs.sys = 1,,,,,,x,4,,,,1,4` (boot driver, `system32\drivers`) and `usit.dll = 1,,,,,,,2,,,,1,2` (`system32`) |
 | `i386/reactos.cab` | the setup cabinet; it must contain both files or setup cannot copy them into the target |
 
-`f2fs.sys` is `target/i686-pc-windows-gnu/release/f2fs.sys`.  `uf2fs.dll` is built from `nt-shim/`:
+`f2fs.sys` is `target/i686-pc-windows-gnu/release/f2fs.sys`.  `usit.dll` is built from `nt-shim/`:
 
 ```sh
 cd nt-shim
 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/path/to/writable-target \
     cargo build --target i686-pc-windows-gnu --release -j1
-# -> /path/to/writable-target/i686-pc-windows-gnu/release/uf2fs.dll
+# -> /path/to/writable-target/i686-pc-windows-gnu/release/usit.dll
 ```
 
 The cabinet is rebuilt with `gcab` (7-Zip can read but not create cabinets):
 
 ```sh
 7z x -y -o<extracted> <iso-tree>/i386/reactos.cab
-cp f2fs.sys uf2fs.dll <extracted>/
+cp f2fs.sys usit.dll <extracted>/
 cd <extracted> && gcab -c -z -n -C . /path/to/reactos.cab ./*
 ```
 
@@ -76,7 +76,7 @@ ninja base/setup/libernt/libernt.exe
 F2FS registration lives in `diskpage.c`: `PlanSystemVolumeFormat()` plans the system/install volume with
 `LIBERNT_DEFAULT_SYSTEM_FS` (a build definition) or `LIBERNT_SYSTEM_FS` (an environment variable), and every place
 that used to hardcode `L"FAT32"`/`L"NTFS"` for the system volume now goes through it.  The name reaches fmifs,
-which loads the provider from `system32` -- `uf2fs.dll`.
+which loads the provider from `system32` -- `usit.dll`.
 
 ## 5. How the two blockers closed (measured)
 
@@ -107,7 +107,7 @@ system32\drivers\f2fs.sys` -- the shape `ntfs.sys` uses), so the live session do
 load at all.  `Device present: no` is expected at that point: `\Device\F2fsVolume<N>` is created by
 `IRP_MN_MOUNT_VOLUME`, which only runs when a volume is claimed.
 
-**With both closed, Phase E measured end to end.**  A live medium carrying `f2fs.sys` and `uf2fs.dll`
+**With both closed, Phase E measured end to end.**  A live medium carrying `f2fs.sys` and `usit.dll`
 formats the destination with F2FS through the provider, mounts it (`f2fs.sys: root open: mounted`), copies
 the whole system (1,230-1,232 creates; `system32` 830 entries), gets through the registry phase, and marks
 the volume clean (`f2fs.sys: clean shutdown; volume marked clean`).  The disk that install leaves behind

@@ -589,6 +589,25 @@ impl<'d> F2fs<'d> {
         name: &[u8],
         case_insensitive: bool,
     ) -> Result<Option<u32>> {
+        Ok(self.lookup_name(dir, name, case_insensitive)?.map(|(ino, _)| ino))
+    }
+
+    /// [`Self::lookup`], plus the **on-disk spelling** of the entry it found.
+    ///
+    /// The spelling is not a convenience: F2FS stores the case it was given, while NT may open,
+    /// delete or rename a file by any case.  A handle opened as `FOO` on an entry stored `foo` has
+    /// to remove or rename the *stored* bytes, because the writer's name lookup is exact.  Without
+    /// this, a folded open succeeds and the following delete fails with
+    /// `STATUS_OBJECT_NAME_NOT_FOUND` on a file the caller is holding.
+    ///
+    /// # Errors
+    /// As [`Self::lookup`].
+    pub fn lookup_name(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        case_insensitive: bool,
+    ) -> Result<Option<(u32, Vec<u8>)>> {
         if !dir.is_dir() {
             return Err(Error::NotADirectory);
         }
@@ -597,14 +616,23 @@ impl<'d> F2fs<'d> {
         }
         let hash = crate::hash::dentry_hash(name);
 
+        // The inode and the stored name of one slot.  A closure rather than a copy at each of the
+        // success points: a name read from the wrong offset is the kind of defect this project
+        // refuses to duplicate.
+        let matched = |view: &DentryView<'_>, slot: usize| -> Result<(u32, Vec<u8>)> {
+            let entry = view.entry(slot)?;
+            let stored = view.name(slot, usize::from(entry.name_len))?;
+            Ok((entry.ino, stored.to_vec()))
+        };
+
         // Inline directories have exactly one dentry area.
         if dir.i.has_inline_dentry() {
             let view = self.inline_view(dir)?;
             if let Some(slot) = view.find(hash, name, true)?.0 {
-                return Ok(Some(view.entry(slot)?.ino));
+                return Ok(Some(matched(&view, slot)?));
             }
             if case_insensitive && let Some(slot) = view.find(hash, name, false)?.0 {
-                return Ok(Some(view.entry(slot)?.ino));
+                return Ok(Some(matched(&view, slot)?));
             }
             return Ok(None);
         }
@@ -617,8 +645,8 @@ impl<'d> F2fs<'d> {
         // 1) Hashed lookup, level by level, exactly as the reference does.
         let max_depth = dir.i.i_current_depth.min(MAX_DIR_HASH_DEPTH);
         for level in 0..max_depth {
-            if let Some(ino) = self.find_in_level(dir, level, hash, name)? {
-                return Ok(Some(ino));
+            if let Some(found) = self.find_in_level(dir, level, hash, name)? {
+                return Ok(Some(found));
             }
         }
         if !case_insensitive {
@@ -632,7 +660,7 @@ impl<'d> F2fs<'d> {
             if let Some(block) = self.dir_block(dir, b)? {
                 let view = DentryView::block(&block);
                 if let Some(slot) = find_ci(&view, name)? {
-                    return Ok(Some(view.entry(slot)?.ino));
+                    return Ok(Some(matched(&view, slot)?));
                 }
             }
         }
@@ -664,13 +692,16 @@ impl<'d> F2fs<'d> {
     }
 
     /// One hashed bucket search at `level`, mirroring `find_in_level()`.
+    ///
+    /// Returns the inode **and the stored name**, for the same reason [`Self::lookup_name`] does:
+    /// the caller may have spelled the name in another case, and the writer works in stored bytes.
     fn find_in_level(
         &self,
         dir: &Inode,
         level: u32,
         hash: u32,
         name: &[u8],
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<(u32, Vec<u8>)>> {
         let dir_level = i32::from(dir.i.i_dir_level);
         let nbucket = crate::dir::dir_buckets(level, dir_level);
         if nbucket == 0 {
@@ -683,7 +714,9 @@ impl<'d> F2fs<'d> {
             if let Some(block) = self.dir_block(dir, b)? {
                 let view = DentryView::block(&block);
                 if let Some(slot) = view.find(hash, name, true)?.0 {
-                    return Ok(Some(view.entry(slot)?.ino));
+                    let entry = view.entry(slot)?;
+                    let stored = view.name(slot, usize::from(entry.name_len))?;
+                    return Ok(Some((entry.ino, stored.to_vec())));
                 }
             }
         }

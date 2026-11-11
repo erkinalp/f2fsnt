@@ -13,6 +13,20 @@ name = "f2fs_nt"
 # A kernel driver is loaded as a PE image, which is the `cdylib` shape.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# **Cache maps, off by default.**  Enabling this joins every file to the cache manager
+# (`CcInitializeCacheMap`) and takes the purge/flush paths in `dispatch.rs`.  It is off because the
+# control-area lifetime bug documented in `dispatch.rs` (and in
+# `.scratch/f2fs-medium-nt10/issues/03`) makes it crash an install at the first registry write; the raw
+# path below is correct without it.  This is a build-time switch rather than commented-out code so that
+# re-enabling it is one flag, and so a release build contains none of the code that is not trusted.
+cache-maps = []
+# Per-request tracing to the kernel debugger.  **Off** for anything that ships: measured on the
+# LiberNT install, printing every request put 4.8 MB on COM1 by t=725 s (~53k lines), and at
+# 115200 baud that is ~420 s of that run's wall clock -- more than half of it spent in the debugger
+# path rather than in the filesystem.  Turn it on for a diagnostic run.
+request-trace = []
+
 [dependencies]
 # The whole point of `f2fs-core` being `no_std` + `alloc` with zero dependencies
 # is that a kernel driver can link it.  This crate is where that claim is tested.

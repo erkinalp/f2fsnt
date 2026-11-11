@@ -291,6 +291,12 @@ data = open(path, "rb").read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
 open(path, "wb").write(data)
 CRLF
     inject "$RUN/torture.cmd" "::/DOCUME~1/Administrator/Start Menu/Programs/Startup/TORTURE.CMD"
+    # **Verify the startup item landed.**  The driver and the probe are checked right after their
+    # copy; the startup script was not, and a copy that silently went nowhere leaves a run that
+    # boots, copies nothing and waits out the phase timeout -- which reads as an FSD failure.
+    "$MDIR" -i "$SYS_SPEC" "::/DOCUME~1/Administrator/Start Menu/Programs/Startup/TORTURE.CMD" \
+        > "$RUN/startup-injected.txt" 2>&1 \
+        || die "the startup script did not land on the system disk; see $RUN/startup-injected.txt"
 }
 
 extract_partition() { # extract_partition <disk> <out>
@@ -468,6 +474,27 @@ i686-w64-mingw32-gcc -O2 -static -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra \
     || { cat "$RUN/build-guest.log" >&2; die "the guest probe did not compile"; }
 fact guest_sha256 "$(sha256sum "$RUN/TORTURE.EXE" | cut -d' ' -f1)"
 fact guest_size "$(stat -c %s "$RUN/TORTURE.EXE")"
+
+# ------------------------------------------------------------------ image sanity
+
+# **The base image is checked before it is used.**  A damaged FAT on the system disk makes
+# `smss.exe`'s standard-information query reach `fastfat!FatPopUpFileCorrupt`, which raises
+# `STATUS_FILE_CORRUPT_ERROR`; ReactOS's error logger asserts on that status (`iomgr/error.c:716`)
+# and the guest dies before the FSD copy starts, which reads as an FSD failure.  Measured on
+# 2026-11-04: the harness's own base image failed `fsck.vfat` with a truncated PAGEFILE.SYS chain
+# and a SYSTEM hive chain longer than its size.
+log "checking the base system image"
+SYS_OFF_PRE=$(python3 -c "import struct;d=open('$BASE_SYS','rb').read(512);print(struct.unpack_from('<I',d,446+8)[0]*512)")
+SYS_SECT_PRE=$(python3 -c "import struct;d=open('$BASE_SYS','rb').read(512);print(struct.unpack_from('<I',d,446+12)[0])")
+dd if="$BASE_SYS" of="$RUN/base-fat.img" bs=512 skip=$((SYS_OFF_PRE / 512)) count="$SYS_SECT_PRE" status=none
+fsck.vfat -n "$RUN/base-fat.img" > "$RUN/base-fsck.txt" 2>&1 || true
+if grep -qE 'Contains a free cluster|Truncating file|cluster chain length' "$RUN/base-fsck.txt"; then
+    first=$(grep -m1 -E 'Contains a free cluster|Truncating file|cluster chain length' "$RUN/base-fsck.txt")
+    rm -f "$RUN/base-fat.img"
+    die "the base system image's FAT is corrupt ($first); rebuild $BASE_SYS before a round (the full fsck is in $RUN/base-fsck.txt)"
+fi
+rm -f "$RUN/base-fat.img"
+fact base_image_fat clean
 
 # ------------------------------------------------------------------ 5: the system disk
 

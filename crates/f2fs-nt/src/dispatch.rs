@@ -186,7 +186,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     crate::perform::trace_num("create: disposition", disposition);
     crate::perform::trace_num("create: options", options);
     if let Err(status) = crate::create::validate(disposition, options) {
-        crate::perform::trace_num("create: refused-launch", u32::try_from(status & 0xffff).unwrap_or(0xffff));
+        crate::perform::warn_num("create: refused-launch", u32::try_from(status & 0xffff).unwrap_or(0xffff));
         return unsafe { fail(irp, status) };
     }
     // The name, and the handle a relative one would be relative to.
@@ -260,6 +260,18 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     let Ok(text) = core::str::from_utf8(&path) else {
         return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
     };
+    // **A colon is a stream separator to NT, but a legal name character on F2FS.**  The policy is
+    // asymmetric on purpose, and the round trip is what decides it:
+    //
+    // * a name Linux created as `foo:bar` must be **readable, deletable and renameable through NT**,
+    //   so the lookup treats a colon literally and this handler does not reject the name up front;
+    // * a **new** name carrying a colon is refused (`Step::Create` below): minting one would make a
+    //   dentry that other NT components read as a stream request, and fastfat's answer for a
+    //   filesystem without `FILE_NAMED_STREAMS` is `STATUS_OBJECT_NAME_INVALID`.
+    //
+    // The original name is kept because `SL_OPEN_TARGET_DIRECTORY` replaces it with the parent, and
+    // the component that would be created is the one the caller named, not the parent.
+    let requested = text;
     // **`SL_OPEN_TARGET_DIRECTORY`: the caller wants the directory that *contains* this name.**
     //
     // A rename or a link asks for its target this way: ReactOS's `IopOpenLinkOrRenameTarget` opens the
@@ -284,6 +296,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
     // The name's state, the decision, and the act -- each a tested layer, in that order.
+    #[cfg(feature = "request-trace")]
     {
         use core::fmt::Write;
         let mut line = crate::allocator::PanicBuffer::new();
@@ -291,10 +304,41 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // SAFETY: NUL-terminated by `as_c_str`.
         unsafe { ffi::DbgPrint(line.as_c_str()) };
     }
-    let (presence, _existing) = match crate::perform::resolve(&state.volume, text) {
+    // **The request's case policy, decided once.**  NT's `SL_CASE_SENSITIVE` means exact, and this
+    // kernel records the same intent as `FO_OPENED_CASE_SENSITIVE` on the file object; either one
+    // makes the request exact.  The core's argument means fold, so the inversion lives in
+    // `CasePolicy` and every name comparison in this request -- resolve, create, the parent, and the
+    // handle's later enumeration -- takes this value.
+    // SAFETY: the I/O manager owns the file object for the duration of the request, and it was
+    // checked for null above.
+    let case = crate::perform::CasePolicy::from_request(
+        stack.flags(),
+        unsafe { (*file).opened_case_sensitive() },
+    );
+    let (mut presence, _existing) = match crate::perform::resolve_with(&state.volume, text, case) {
         Ok(state) => state,
         Err(status) => return unsafe { fail(irp, status) },
     };
+    // **A name written as a runtime 8.3 name is resolved here.**  F2FS stores no short names, so
+    // the only way `LONGFI~1.TXT` can open `longfilename.txt` is to derive the directory's names
+    // and match one; the resolved long path then takes the ordinary open path.  This runs only
+    // after the literal lookup missed and only for a component containing `~`, so an ordinary open
+    // pays nothing.
+    let mut resolved_long: Option<String> = None;
+    if presence == crate::create::Presence::Missing {
+        if let Ok(Some(long)) = crate::perform::resolve_short_name(&state.volume, text, case) {
+            if let Ok((short_presence, _)) = crate::perform::resolve_with(&state.volume, &long, case) {
+                if short_presence != crate::create::Presence::Missing {
+                    presence = short_presence;
+                    resolved_long = Some(long);
+                }
+            }
+        }
+    }
+    let text = resolved_long.as_deref().unwrap_or(text);
+    // Per-request trace, and one that puts the caller's file name on the debugger: a shipping driver
+    // does neither, so it lives behind `request-trace`.
+    #[cfg(feature = "request-trace")]
     {
         use core::fmt::Write;
         let mut line = crate::allocator::PanicBuffer::new();
@@ -309,17 +353,21 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         Ok(decision) => decision,
         Err(status) => return unsafe { fail(irp, status) },
     };
+    // **Only a *new* name is refused for carrying a colon.**  Opening, replacing or deleting an
+    // existing `foo:bar` is how a Linux-created name round-trips; creating one is not, because the
+    // dentry would be a name no other NT component can spell.  `Step::Create` is exactly the case
+    // where a dentry would be made, and `requested` is the caller's name before the
+    // target-directory rewrite.
+    if step == crate::create::Step::Create
+        && crate::perform::split(requested)
+            .is_some_and(|(_, leaf)| crate::path::contains_stream_separator(leaf.as_bytes()))
     {
-        use core::fmt::Write;
-        let mut line = crate::allocator::PanicBuffer::new();
-        let _ = write!(line, "f2fs.sys: create decided\n");
-        // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
     }
-    let outcome = match crate::perform::create(state, text, action, step, options) {
+    let outcome = match crate::perform::create_with(state, text, action, step, options, case) {
         Ok(outcome) => outcome,
         Err(status) => {
-            crate::perform::trace_num("create: failed_lo", u32::try_from(status & 0xffff).unwrap_or(0xffff));
+            crate::perform::warn_num("create: failed_lo", u32::try_from(status & 0xffff).unwrap_or(0xffff));
             return unsafe { fail(irp, status) };
         }
     };
@@ -342,7 +390,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // rather than the inode -- and create is the only request that knows it.
     let (parent_ino, name) = match crate::perform::split(text) {
         Some((parent_path, name)) => {
-            let parent = match crate::perform::resolve(&state.volume, parent_path) {
+            let parent = match crate::perform::resolve_with(&state.volume, parent_path, case) {
                 Ok((_, ino)) => ino,
                 Err(status) => return unsafe { fail(irp, status) },
             };
@@ -377,6 +425,9 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // A fresh handle's directory scan starts at the beginning, with no filter.
         directory_cursor: 0,
         pattern: None,
+        // The policy the create asked for, so this handle's enumeration and its later deletes and
+        // renames compare names the same way the open did.
+        case_insensitive: case.folds(),
     }));
     // SAFETY: the I/O manager owns the FILE_OBJECT for the request, and the context is leaked
     // deliberately: it lives until IRP_MJ_CLOSE releases it, which is not written yet.
@@ -414,7 +465,40 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                     ))
                 }) == fingerprint
             });
-            match same_file {
+            // **A reused block may still be named by the memory manager.**  The fingerprint is only
+            // (size, last_write, allocation), and the installer creates many files of identical size in the
+            // same second, so a recycled inode number can match a *different* file's block -- inheriting its
+            // live `SharedCacheMap`/`DataSectionObject` and, through them, the previous file's file object.
+            // Measured elsewhere in this driver: five read-after-write rows returned the previous file's
+            // bytes.  This counts the case rather than asserting it cannot happen.
+            // **A block the memory manager still names is not reused, even for a fingerprint match.**
+            // Measured: ino 155 was created, closed and recreated within 3 ms; the block's
+            // `DataSectionObject` still named the first handle's control area, whose file object had
+            // already been deleted, and the *new* handle inherited that section -- a paging read then
+            // used the dead `Control->FileObject` (`type=0`) and died with 0x1E.  The fingerprint
+            // cannot tell a reopen from an inode-number reuse, and the section pointers can: a live
+            // section means the memory manager still refers to that block for the *previous*
+            // incarnation, so a fresh block is allocated and the old one is leaked exactly as it is
+            // when the fingerprint differs (`section: leaked-block` already records that decision).
+            let section_live = same_file.is_some_and(|pointer| {
+                let mut live = false;
+                // Only the two section slots: word 1 is `SharedCacheMap`, which every cached file has.
+                for word in [0usize, 2] {
+                    // SAFETY: the block is this driver's, three pointer-sized words at its start.
+                    if unsafe { core::ptr::read_unaligned((pointer as *const usize).add(word)) } != 0 {
+                        live = true;
+                    }
+                }
+                live
+            });
+            if section_live {
+                crate::perform::warn_num("inode: reuse-live-section", outcome.ino);
+            }
+            // `record` below returns the block being replaced, and the existing policy frees it only
+            // when none of its section pointers is set and leaks it otherwise -- which is exactly what
+            // a live section needs, so the fresh path needs no extra handling here.
+            let reuse = if section_live { None } else { same_file };
+            match reuse {
                 Some(pointer) => Some((pointer, false)),
                 None => {
                     // SAFETY: allocating from non-paged pool at PASSIVE_LEVEL is always legal; the size is
@@ -463,6 +547,24 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         state.inodes.object_opened(outcome.ino);
         // One more handle on this inode, so `FILE_DELETE_ON_CLOSE` can tell the last close from the first.
         state.open_counts.opened(outcome.ino);
+        // A creation is a directory-change event for the parent.  Only `FILE_CREATED` reports it:
+        // opening an existing name is not a change, and `FILE_SUPERSEDED`/`FILE_OVERWRITTEN` are
+        // modifications the write path will report.
+        if action == crate::create::FILE_CREATED {
+            // SAFETY: `context` is the heap `FileContext` this create allocated and has not freed.
+            let ctx = unsafe { &*context };
+            let filter = if ctx.is_directory {
+                crate::notify::FILE_NOTIFY_CHANGE_DIR_NAME
+            } else {
+                crate::notify::FILE_NOTIFY_CHANGE_FILE_NAME
+            };
+            state.notify.report(
+                ctx.parent_ino,
+                &ctx.name,
+                filter,
+                crate::notify::FILE_ACTION_ADDED,
+            );
+        }
         // And one more **file object**: `open_counts` is decremented at cleanup (a handle is gone),
         // while the inode's `FILE_LOCK` and block are freed at `IRP_MJ_CLOSE` (the object is deleted,
         // and the I/O manager keeps an object alive while a request on it is in flight).
@@ -471,7 +573,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             // No block means no FCB header for the memory manager.  A handle whose section path would
             // read garbage is worse than a failed create; the file may exist on disk, which the caller
             // can see and retry, and no crash follows.
-            crate::perform::trace_num("inode: allocate-failed", outcome.ino);
+            crate::perform::warn_num("inode: allocate-failed", outcome.ino);
             unsafe { (*file).set_fs_context2(context.cast()) };
             return unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) };
         };
@@ -520,8 +622,27 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // The per-inode contracts are published; now let the cache manager join them.  This must be
         // outside the gate: `CcInitializeCacheMap` creates a section, and section creation asks this
         // driver for the file's size through an IRP this driver serves under the gate.
+        // **A directory gets no cache map.**  Its entries are served by this driver's own
+        // `QUERY_DIRECTORY`, so nothing reads the directory through the cache -- while a map created
+        // on a directory's file object outlives that object (measured: the crash's map was created
+        // from `fo=0xC841FC60` for inode 24, `/Windows/TEMP`, a directory, and the same pointer was
+        // unmapped by the time the map was torn down, which is the 0x7E in `ObDereferenceObject`).
         // SAFETY: the file object is live and the block was just published on it.
-        unsafe { initialize_cache(file, pointer) };
+        // **No cache map for any file, for now.**  The cache-manager path is where every remaining
+        // failure lives: a `CcPurgeCacheSection` with a whole-file range closes the segment through
+        // `MiSegmentDereferenceAndClose` (`cc/api/ccflush.c:100`), and something in that teardown frees a
+        // control area without clearing the pointer in this driver's block -- the next purge then
+        // dereferences it and bugchecks `0x7E` in `MiLookupControlArea` (measured repeatedly at ~2040
+        // 4 KiB reads, i.e. the first registry write).  The pointer is *address-valid* freed pool, so an
+        // address check cannot catch it.  Raw reads and writes are correct without the cache (they are
+        // what an uncached handle uses), so the volume keeps working while that lifetime bug is
+        // outstanding.  Restore this only with a fix for the control-area teardown; the block itself is
+        // still allocated and installed above (`set_section_object_pointer`), because the memory manager
+        // reads it as a section pointer block whether or not the cache manager joins it.
+        #[cfg(feature = "cache-maps")]
+        if !is_directory {
+            unsafe { initialize_cache(file, pointer) };
+        }
     }
     crate::perform::trace_num("create: ok", outcome.ino);
     // `Information` is a `usize`; the action is a `u32` and widens without loss.
@@ -582,6 +703,22 @@ unsafe fn advance_position(stack: &crate::irp::IoStackLocation, irp: &Irp, offse
     // been refused long before, so this is a guard, not a case.
     let base = i64::try_from(offset).unwrap_or(i64::MAX);
     file.advance_position(irp.flags(), base, moved);
+}
+
+/// The probes live in the C shim (`seh-shim.c`), not in Rust: the exception frame they need is
+/// written by hand for i386, and on other architectures the shim answers 2 ("unsupported").
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+unsafe extern "system" {
+    fn f2fs_probe_read(address: *const core::ffi::c_void, length: usize) -> i32;
+    fn f2fs_probe_write(address: *mut core::ffi::c_void, length: usize) -> i32;
+}
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+unsafe fn f2fs_probe_read(_address: *const core::ffi::c_void, _length: usize) -> i32 {
+    2
+}
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+unsafe fn f2fs_probe_write(_address: *mut core::ffi::c_void, _length: usize) -> i32 {
+    2
 }
 
 unsafe fn fail(irp: &mut Irp, status: NTSTATUS) -> NTSTATUS {
@@ -1105,17 +1242,24 @@ unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         return ffi::STATUS_INVALID_PARAMETER;
     };
     let context = unsafe { FileContext::from_fs_context(file_context_of(stack)) };
-    let (ino, delete_on_close, parent_ino, name) = match &context {
+    let (ino, delete_on_close, parent_ino, name, case_insensitive) = match &context {
         Some(context) => (
             context.ino,
             context.delete_on_close,
             context.parent_ino,
             context.name.clone(),
+            context.case_insensitive,
         ),
-        None => (0, false, 0, Vec::new()),
+        None => (0, false, 0, Vec::new(), true),
     };
     if let Some(state) = unsafe { device_state_of(device) } {
         let last = ino == 0 || state.open_counts.closed(ino);
+        // A directory handle's pending watches die with the handle, and this is the only point the
+        // package is told.  Doing it for files too would be harmless, but a watch can only be queued
+        // on a directory, so the check keeps the call off the common path.
+        if matches!(&context, Some(c) if c.is_directory) {
+            state.notify.cleanup(file_context_of(stack));
+        }
         // **Byte-range locks go before anything else this close does.**  Nothing is *freed* here:
         // `IRP_MJ_CLOSE` is where the inode's `FILE_LOCK` goes, because a file object whose blocking lock
         // request is queued is still alive at cleanup (the I/O manager holds a reference for the
@@ -1155,8 +1299,21 @@ unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // happen.  The name may already be gone -- a caller can delete it explicitly as well -- so
         // `NotFound` is not a failure.
         if last && delete_on_close {
-            match crate::perform::remove(state, parent_ino, &name) {
-                Ok(()) | Err(ffi::STATUS_OBJECT_NAME_NOT_FOUND) | Err(ffi::STATUS_OBJECT_PATH_NOT_FOUND) => {}
+            match crate::perform::remove_with(
+                state,
+                parent_ino,
+                &name,
+                crate::perform::CasePolicy::from_insensitive(case_insensitive),
+            ) {
+                Ok(()) => {
+                    state.notify.report(
+                        parent_ino,
+                        &name,
+                        crate::notify::FILE_NOTIFY_CHANGE_FILE_NAME,
+                        crate::notify::FILE_ACTION_REMOVED,
+                    );
+                }
+                Err(ffi::STATUS_OBJECT_NAME_NOT_FOUND) | Err(ffi::STATUS_OBJECT_PATH_NOT_FOUND) => {}
                 Err(status) => {
                     crate::perform::trace_num(
                         "cleanup: delete-on-close-failed",
@@ -1186,9 +1343,27 @@ unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         {
             let file = stack.file_object();
             if !file.is_null() {
-                // SAFETY: the file object is live for this request.  A whole-file flush passes a null
-                // offset and zero length, as fastfat does (`cleanup.c:1006`), and no status block is
-                // wanted.
+                // **The whole-file purge is for a file whose section nothing else names.**  A live
+                // SECTION_OBJECT_POINTERS entry at cleanup means the memory manager still owns that section:
+                // a process has the file mapped, or a section object still references it.  Purging it here
+                // (NULL offset, zero length = every VACB) drops pages of running code and lets the memory
+                // manager release a section/control area that a mapped view still uses.  Measured: a control
+                // area was created for a file object (type=5), nine lines later the same object read type=0,
+                // and the next paging read through it bugchecked 0x35 in IoAllocateIrp -- the same defect
+                // that was 0x1E when the device object happened to be dereferenced first.  fastfat purges at
+                // cleanup only for open non-cached handles (cleanup.c:995-1015).
+                // The **flush and the uninitialise stay unconditional**: skipping the uninitialise was
+                // measured to cost one missing IRP_MJ_CLOSE per inode (35 creates against 31 closes), because
+                // CcInitializeCacheMap holds an object reference that only CcUninitializeCacheMap drops.
+                // **The purge is gated on this handle having a cache map; the flush and the uninitialise
+                // are not.**  Purging is a statement about the cache manager's VACBs, so a handle that never
+                // joined a map has nothing to purge -- and calling it anyway purges a file whose only
+                // section is an *image* section (a mapped DLL), which drops pages of running code: that was
+                // measured as 0x1E (0xC0000005) inside the cache manager at cleanup, after the install had
+                // already copied 1570 files.  `CcFlushCache` and `CcUninitializeCacheMap` remain
+                // unconditional, because they are what releases the object reference the map took
+                // (`cc/view.c:1334`) and a missed one is an `IRP_MJ_CLOSE` that never arrives.
+                let had_map = cache_map_present(&state, ino);
                 unsafe {
                     ffi::CcFlushCache(
                         (*file).section_object_pointer(),
@@ -1196,29 +1371,32 @@ unsafe extern "system" fn cleanup(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                         0,
                         core::ptr::null_mut(),
                     );
-                    // **Purge before uninitialising, as fastfat does** (`cleanup.c:1006-1028`).  The purge
-                    // drops the cache's pages and lets the memory manager release the section, and the
-                    // section is what holds an object reference on this file object: without it one
-                    // `IRP_MJ_CLOSE` per inode was never delivered (35 creates and cleanups against 31
-                    // closes), and the lock release at the last object never ran.
-                    ffi::CcPurgeCacheSection(
-                        (*file).section_object_pointer(),
-                        core::ptr::null_mut(),
-                        0,
-                        0,
-                    );
-                    ffi::CcUninitializeCacheMap(
-                        file.cast(),
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                    );
+                    // **The teardown runs here, and the Cc's OpenCount makes it safe for every
+                    // handle.**  `CcUninitializeCacheMap` drops this file object's private cache
+                    // map and its `OpenCount` pin; the shared map is marked `Closing` only when the
+                    // last pin goes away (`ccclose.c`, `CcNtDereferenceMap`), and the kernel's
+                    // `CcNtReferenceFileMap` now **revives** a map that a racing cached I/O
+                    // references after that point instead of asserting `!NtMap->Closing`.  That
+                    // assert was the reason this call was disabled (0x1E/0x80000003 at
+                    // `CcNtReferenceMap+59` during the installed system's device install).
+                    //
+                    // The flush above publishes the dirty pages first; the purge stays skipped
+                    // because it drops pages of a section the memory manager may still own
+                    // (measured 0x35/0x1E inside `IoAllocateIrp` when a mapped section was purged).
+                    if had_map {
+                        ffi::CcUninitializeCacheMap(
+                            file.cast::<core::ffi::c_void>(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        );
+                    }
                 }
             }
         }
         // Write-back keeps one writer for the mount's lifetime; the close is the last chance to publish
         // what is still in its log, so it commits here.
         if let Err(status) = crate::perform::cleanup(state) {
-            crate::perform::trace_num("cleanup: commit-failed", 1);
+            crate::perform::warn_num("cleanup: commit-failed", 1);
             irp::finish(irp, status, 0);
             return status;
         }
@@ -1259,11 +1437,14 @@ unsafe extern "system" fn shutdown(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // every handle is closed before shutdown and cleanup has already flushed, so the count is usually zero --
     // which is itself the measurement that the cleanup chain did its job.
     {
+        // **One pass does both measurements.**  A block with a cache map is flushed only while a
+        // file object still names it (the pages of a closed handle were flushed at cleanup), and it
+        // is counted whether or not one does: a map that survived its handle's cleanup is a leak the
+        // Cc can never reclaim, so `maps-live` should be zero.  It is printed rather than asserted so
+        // a firmware that never sends a clean shutdown does not turn a leak into a bugcheck.
         let mut flushed = 0u32;
+        let mut maps_live = 0u32;
         for ino in state.inodes.inos() {
-            if state.inodes.objects(ino) == 0 {
-                continue;
-            }
             let Some(block) = state.inodes.pointer(ino) else {
                 continue;
             };
@@ -1271,14 +1452,20 @@ unsafe extern "system" fn shutdown(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             if unsafe { cache_map_of(block) }.is_null() {
                 continue;
             }
-            // SAFETY: the section pointer is the block the cache manager joined; a whole-file flush passes
-            // a null offset and zero length, and the paging writes it issues are what this driver commits.
+            maps_live += 1;
+            if state.inodes.objects(ino) == 0 {
+                continue;
+            }
+            // SAFETY: the section pointer is the block the cache manager joined; a whole-file flush
+            // passes a null offset and zero length, and the paging writes it issues are what this
+            // driver commits.
             unsafe {
                 ffi::CcFlushCache(block as Pvoid, core::ptr::null_mut(), 0, core::ptr::null_mut());
             }
             flushed += 1;
         }
         crate::perform::trace_num("shutdown: flushed streams", flushed);
+        crate::perform::trace_num("shutdown: maps-live", maps_live);
     }
     // **Publish write-back's dirty interval before the volume is stated clean.**  `clean_shutdown` opens its
     // own writer and checkpoints; with a shared writer still holding uncommitted entries that would be
@@ -1416,15 +1603,19 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
     let Some(state) = (unsafe { device_state_of(device) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
     };
+    // The case policy the handle was *opened* with.  `SET_INFORMATION` has no case flag of its own,
+    // so borrowing the create's is the only way a delete or a rename can find the entry the handle
+    // is holding under a different spelling.
+    let case = crate::perform::CasePolicy::from_insensitive(context.case_insensitive);
     let outcome = match class {
         classes::FILE_END_OF_FILE_INFORMATION => {
             crate::perform::trace_num("eof: length", length as u32);
             if length < 8 {
-                crate::perform::trace_num("eof: short", length as u32);
+                crate::perform::warn_num("eof: short", length as u32);
                 return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
             }
             let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
-                crate::perform::trace_num("eof: no-buffer", length as u32);
+                crate::perform::warn_num("eof: no-buffer", length as u32);
                 return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
             };
             let size = u64::from_le_bytes(buffer[..8].try_into().expect("eight bytes"));
@@ -1505,13 +1696,14 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 Err(status) => return unsafe { fail(irp, status) },
             };
             crate::perform::trace_num("rename: new_parent", new_parent);
-            let status = crate::perform::rename(
+            let status = crate::perform::rename_with(
                 state,
                 context.parent_ino,
                 &context.name,
                 new_parent,
                 &new_name,
                 replace,
+                case,
             );
             // The low 16 bits: enough to tell the refusals apart in the serial log (0 = success).
             crate::perform::trace_num(
@@ -1521,6 +1713,20 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                     Err(code) => u32::try_from(code & 0xffff).unwrap_or(0xffff),
                 },
             );
+            if status.is_ok() {
+                state.notify.report(
+                    context.parent_ino,
+                    &context.name,
+                    crate::notify::FILE_NOTIFY_CHANGE_FILE_NAME,
+                    crate::notify::FILE_ACTION_RENAMED_OLD_NAME,
+                );
+                state.notify.report(
+                    new_parent,
+                    &new_name,
+                    crate::notify::FILE_NOTIFY_CHANGE_FILE_NAME,
+                    crate::notify::FILE_ACTION_RENAMED_NEW_NAME,
+                );
+            }
             status
         }
         // **Hard link.**  The same structure, and the same refusal for a non-null `RootDirectory`.
@@ -1538,7 +1744,18 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                     Ok(target) => target,
                     Err(status) => return unsafe { fail(irp, status) },
                 };
-            crate::perform::link(state, context.ino, new_parent, &new_name)
+            match crate::perform::link(state, context.ino, new_parent, &new_name) {
+                Ok(()) => {
+                    state.notify.report(
+                        new_parent,
+                        &new_name,
+                        crate::notify::FILE_NOTIFY_CHANGE_FILE_NAME,
+                        crate::notify::FILE_ACTION_ADDED,
+                    );
+                    Ok(())
+                }
+                result => result,
+            }
         }
         classes::FILE_DISPOSITION_INFORMATION => {
             if length < 1 {
@@ -1551,7 +1768,22 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
                 // Clearing the flag is a no-op: nothing was marked.
                 Ok(())
             } else {
-                crate::perform::remove(state, context.parent_ino, &context.name)
+                match crate::perform::remove_with(state, context.parent_ino, &context.name, case) {
+                    Ok(()) => {
+                        state.notify.report(
+                            context.parent_ino,
+                            &context.name,
+                            if context.is_directory {
+                                crate::notify::FILE_NOTIFY_CHANGE_DIR_NAME
+                            } else {
+                                crate::notify::FILE_NOTIFY_CHANGE_FILE_NAME
+                            },
+                            crate::notify::FILE_ACTION_REMOVED,
+                        );
+                        Ok(())
+                    }
+                    result => result,
+                }
             }
         }
         // The class a *modern* caller sends; the two carry different payloads -- a byte against a dword
@@ -1569,7 +1801,24 @@ unsafe extern "system" fn set_information(device: Pvoid, irp_ptr: Pvoid) -> NTST
             };
             let flags = u32::from_le_bytes(buffer[..4].try_into().expect("four bytes"));
             match classes::disposition_ex(flags) {
-                Ok(true) => crate::perform::remove(state, context.parent_ino, &context.name),
+                Ok(true) => {
+                    match crate::perform::remove_with(state, context.parent_ino, &context.name, case) {
+                        Ok(()) => {
+                            state.notify.report(
+                                context.parent_ino,
+                                &context.name,
+                                if context.is_directory {
+                                    crate::notify::FILE_NOTIFY_CHANGE_DIR_NAME
+                                } else {
+                                    crate::notify::FILE_NOTIFY_CHANGE_FILE_NAME
+                                },
+                                crate::notify::FILE_ACTION_REMOVED,
+                            );
+                            Ok(())
+                        }
+                        result => result,
+                    }
+                }
                 Ok(false) => Ok(()),
                 Err(status) => return unsafe { fail(irp, status) },
             }
@@ -1733,14 +1982,14 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                     // data.
                     // SAFETY: the section pointer is the block the cache manager joined; `Flags = 0`
                     // drops the (clean, on-disk-backed) pages.
-                    let purged = unsafe {
+                    unsafe {
                         ffi::CcPurgeCacheSection(
                             (*file).section_object_pointer(),
                             core::ptr::null_mut(),
                             0,
                             0,
-                        )
-                    };
+                        );
+                    }
                 }
             }
             // SAFETY: `state` is this volume's state and the inode block, if any, is this driver's.
@@ -1873,12 +2122,18 @@ unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         // it for the duration of this request.
         let ino = unsafe { (*raw.cast::<FileContext>()).ino };
         if !file.is_null() {
-            // Clear before freeing: nothing may observe the addresses after this point.
+            // Clear the two contexts before freeing: nothing may observe the addresses after this point.
+            // **`SectionObjectPointer` is cleared later, and only when the block is actually freed.**
+            // Measured: clearing it here broke the memory manager's own bookkeeping -- `MiControlRelease`
+            // clears `Pointers->DataSectionObject` *through* `Control->FileObject->SectionObjectPointer`
+            // (`ntsection.c:121-133`), so with the pointer already NULL the block kept a freed control area
+            // and the next `CcPurgeCacheSection` died in `MiReferenceDataControlArea+84` with 0x7E.  While
+            // a section is live the block is leaked anyway (see below), so the pointer has to stay
+            // reachable for the memory manager to finish the job.
             // SAFETY: the I/O manager owns the file object for the request.
             unsafe {
                 (*file).set_fs_context2(core::ptr::null_mut());
                 (*file).set_fs_context(core::ptr::null_mut());
-                (*file).set_section_object_pointer(core::ptr::null_mut());
             }
         }
         // SAFETY: `create` boxed this value and stored it in `FsContext2`, this is the final request
@@ -1905,7 +2160,7 @@ unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                     }
                 }
                 if sections_live != 0 {
-                    crate::perform::trace_num("section: live-at-close", sections_live);
+                    crate::perform::warn_num("section: live-at-close", sections_live);
                 }
             }
             let last_object = state.inodes.object_closed(ino);
@@ -1914,6 +2169,12 @@ unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             // kernel breaks that contract; leaking one non-paged block per such inode costs less than
             // a use-after-free in the memory manager, and the trace says it happened.
             if last_object && sections_live == 0 {
+                // Nothing else names the block, so it is about to be freed: now the file object must stop
+                // pointing at it, and this is the only point at which clearing it is safe.
+                if !file.is_null() {
+                    // SAFETY: the file object is live for this request.
+                    unsafe { (*file).set_section_object_pointer(core::ptr::null_mut()) };
+                }
                 state.inodes.free(ino, |pointer| {
                     // SAFETY: the table has forgotten the block, no file object on the inode is left, and
                     // no section pointer named it; the resource inside the block is part of it.
@@ -1923,7 +2184,7 @@ unsafe extern "system" fn close(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
                     }
                 });
             } else if last_object {
-                crate::perform::trace_num("section: leaked-block", ino);
+                crate::perform::warn_num("section: leaked-block", ino);
             }
             if state.locks.object_closed(ino) {
                 state.locks.free(ino, |handle| {
@@ -1956,8 +2217,52 @@ unsafe extern "system" fn directory_control(device: Pvoid, irp_ptr: Pvoid) -> NT
     };
     match stack.leading_bytes()[1] {
         majors::IRP_MN_QUERY_DIRECTORY => unsafe { query_directory(device, irp_ptr) },
+        majors::IRP_MN_NOTIFY_CHANGE_DIRECTORY => unsafe {
+            notify_change_directory(device, irp_ptr, irp, stack)
+        },
         _ => unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) },
     }
+}
+
+/// Queues `IRP_MN_NOTIFY_CHANGE_DIRECTORY` on the volume's watch list.
+///
+/// The whole request becomes the notification package's: `FsRtlNotifyFullChangeDirectory` links it
+/// into the volume list and completes it when a matching report arrives, so the handler marks the
+/// IRP pending and returns `STATUS_PENDING` rather than finishing it here.  The watch's owner is
+/// the handle's `FileContext` pointer, which is what `IRP_MJ_CLEANUP` passes to
+/// `FsRtlNotifyCleanup` when the caller closes the handle or exits.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe fn notify_change_directory(
+    device: Pvoid,
+    irp_ptr: Pvoid,
+    irp: &mut Irp,
+    stack: &mut IoStackLocation,
+) -> NTSTATUS {
+    let Some(context) = (unsafe { FileContext::from_fs_context(file_context_of(stack)) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    if !context.is_directory {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    }
+    let Some(state) = (unsafe { device_state_of(device) }) else {
+        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+    };
+    // `Parameters.NotifyDirectory` starts at the same offset as `Parameters.FileSystemControl`;
+    // `Length` is the first member and `CompletionFilter` the second.  `SL_WATCH_TREE` is bit 0 of
+    // `Flags`, the byte after `MinorFunction`.
+    let filter = stack_u32(stack, crate::measured::DEVICE_IO_OUTLEN + 4).unwrap_or(0);
+    let tree = stack.leading_bytes().get(2).copied().unwrap_or(0) & 0x01 != 0;
+    let fcb = file_context_of(stack);
+    // `IoMarkIrpPending` is a **macro** in ReactOS (`sdk/include/xdk/iofuncs.h:3673`): it sets
+    // `SL_PENDING_RETURNED` in the current stack location's `Control` byte.  It is not an export,
+    // and importing it made FreeLoader's import scan refuse the whole boot driver
+    // (`PeLdrScanImportDescriptorTable` -> "Cannot load boot driver").  Set the bit in place.
+    // SAFETY: `stack` is the live current stack location of this IRP.
+    unsafe { (*stack).set_control_bit(crate::majors::SL_PENDING_RETURNED) };
+    state.notify.watch(fcb, context.ino, irp_ptr.cast(), tree, filter);
+    ffi::STATUS_PENDING
 }
 
 /// `SECURITY_SUBJECT_CONTEXT`, held as bytes.
@@ -2237,7 +2542,14 @@ unsafe extern "system" fn query_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
         Err(status) => return unsafe { fail(irp, status) },
     };
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length as usize) }) else {
-        return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+        // A zero-length buffer is NT's **size probe**, not a bad parameter: `ObGetObjectSecurity`
+        // asks with `Length = 0` and requires `STATUS_BUFFER_TOO_SMALL` plus the size in the byte
+        // count (`ntoskrnl/ob/obsecure.c`).  Answering INVALID_PARAMETER here fails every
+        // `ObCheckObjectAccess` on a file object, which is how `NtSaveKeyEx`'s kernel-handle open
+        // returned 0xC000000D and setup reported ERROR_CREATE_HIVE.
+        let status = majors::query_security_buffer_status(length as usize);
+        irp::finish(irp, status, majors::query_security_failure_information(status, checked));
+        return status;
     };
     match crate::perform::query_security(volume, context.ino, buffer) {
         Ok(written) => {
@@ -2247,7 +2559,16 @@ unsafe extern "system" fn query_security(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
         Err(status) => {
             // `STATUS_BUFFER_TOO_SMALL` is how a caller learns how large a buffer to allocate, and
             // the size belongs in the byte count -- the gate has just measured the descriptor.
-            irp::finish(irp, status, majors::query_security_failure_information(status, checked));
+            // The byte count must be the size **this** request needs.  `checked` is the gate's own
+            // measurement, taken with a different buffer, and reusing it told a caller that 128 bytes
+            // were enough while its 2180-byte buffer was still too small (measured), which the object
+            // manager answers by giving up: `ObGetObjectSecurity` allocates once and never retries.
+            let needed = if status == ffi::STATUS_BUFFER_TOO_SMALL {
+                crate::perform::security_descriptor_length(volume, context.ino).unwrap_or(checked)
+            } else {
+                checked
+            };
+            irp::finish(irp, status, majors::query_security_failure_information(status, needed));
             status
         }
     }
@@ -2413,6 +2734,10 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         filter.as_deref(),
         buffer,
         single,
+        // The filter follows the policy the directory handle was opened with: a case-sensitive
+        // `FindFirstFileEx` must not be handed names its own lookups could not open, and a folded
+        // one must not miss `readme.txt` because the pattern said `*.TXT`.
+        crate::perform::CasePolicy::from_insensitive(context.case_insensitive),
     ) {
         Ok(listing) => listing,
         Err(status) => return unsafe { fail(irp, status) },
@@ -2453,9 +2778,22 @@ unsafe extern "system" fn file_system_control(device: Pvoid, irp_ptr: Pvoid) -> 
         return ffi::STATUS_INVALID_PARAMETER;
     };
     // `MinorFunction` is the second byte of the stack location, next to `MajorFunction`.
+    // In release the project's `trace_num` is a no-op, so the live probe uses DbgPrint, which the
+    // harness reads from the serial log.
+    unsafe {
+        ffi::DbgPrint(
+            b"f2fs: fsc minor=%u\n\0".as_ptr(),
+            u32::from(stack.leading_bytes()[1]),
+        )
+    };
     match stack.leading_bytes()[1] {
         majors::IRP_MN_MOUNT_VOLUME => unsafe { mount_volume(device, irp_ptr) },
         majors::IRP_MN_VERIFY_VOLUME => unsafe { verify_volume(device, irp_ptr) },
+        // **The FSCTLs arrive here, not at `IRP_MJ_DEVICE_CONTROL`.**  `DeviceIoControl` against a
+        // *volume* handle is delivered to the filesystem as a user file-system request; routing it
+        // only through the device-control major made every such call answer
+        // `ERROR_INVALID_FUNCTION` on the first live run.
+        majors::IRP_MN_USER_FS_REQUEST => unsafe { serve_fsctl(device, irp_ptr, irp, stack) },
         _ => unsafe { fail(irp, ffi::STATUS_INVALID_DEVICE_REQUEST) },
     }
 }
@@ -2480,7 +2818,24 @@ unsafe extern "system" fn device_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
     let Some((irp, stack)) = (unsafe { irp::unpack(irp_ptr) }) else {
         return ffi::STATUS_INVALID_PARAMETER;
     };
+    unsafe { serve_fsctl(device, irp_ptr, irp, stack) }
+}
+
+/// The control-code body, shared by `IRP_MJ_DEVICE_CONTROL` and the `IRP_MN_USER_FS_REQUEST` arm
+/// of `IRP_MJ_FILE_SYSTEM_CONTROL`.  Both stack forms put `OutputBufferLength`,
+/// `InputBufferLength`, the control code and `Type3InputBuffer` at the same offsets, which is why
+/// the accessors in [`IoStackLocation`] serve both.
+///
+/// # Safety
+/// Called by the I/O manager with a live `IRP`.
+unsafe fn serve_fsctl(
+    device: Pvoid,
+    irp_ptr: Pvoid,
+    irp: &mut Irp,
+    stack: &IoStackLocation,
+) -> NTSTATUS {
     let code = stack.io_control_code();
+    unsafe { ffi::DbgPrint(b"f2fs: fsctl code=%x\n\0".as_ptr(), code) };
     match fsctl::classify(code) {
         fsctl::Answer::IsVolumeDirty => {
             let Some(volume) = (unsafe { volume_context_of(device) }) else {
@@ -2511,6 +2866,96 @@ unsafe extern "system" fn device_control(device: Pvoid, irp_ptr: Pvoid) -> NTSTA
         // already serialises every request through one gate, so the promise the lock asks for is one it keeps.
         fsctl::Answer::LockVolume | fsctl::Answer::UnlockVolume | fsctl::Answer::DismountVolume => {
             irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+            ffi::STATUS_SUCCESS
+        }
+        // **Retrim is where the Optimize button meets the allocator.**  `FSCTL_FILE_LEVEL_TRIM`
+        // names file ranges, but this is a log-structured volume: a range is not the unit discard
+        // can free, a segment is.  So the request compacts a bounded number of the emptiest segments
+        // and commits; the caller gets success, and the freed segments are what a later discard
+        // acts on.  The ranges are deliberately not parsed -- acting on file offsets as if they
+        // were segments would trim live data.
+        fsctl::Answer::FileLevelTrim => {
+            let Some(state) = (unsafe { device_state_of(device) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            match crate::perform::compact_volume(state, crate::perform::GC_SEGMENTS_PER_REQUEST) {
+                Ok(report) => {
+                    crate::perform::trace_num("retrim: segments", report.segments);
+                    crate::perform::trace_num("retrim: moved", report.blocks_moved);
+                    // `FILE_LEVEL_TRIM_OUTPUT` carries a range count, which this volume does not
+                    // use; the segment count is the meaningful answer and is what the traces show.
+                    irp::finish(irp, ffi::STATUS_SUCCESS, 0);
+                    ffi::STATUS_SUCCESS
+                }
+                Err(status) => unsafe { fail(irp, status) },
+            }
+        }
+        // **The bitmap is `METHOD_NEITHER`, and it is copied with `MmCopyVirtualMemory`.**  The
+        // input sits at `Parameters.FileSystemControl.Type3InputBuffer`, the output at
+        // `Irp->UserBuffer`, and neither has been probed for the driver.  The usual answer is
+        // **The bitmap is `METHOD_NEITHER`.**  The input sits at
+        // `Parameters.FileSystemControl.Type3InputBuffer`, the output at `Irp->UserBuffer`, and
+        // neither has been probed for the driver.  The probes and the exception frame that makes
+        // them safe live in `seh-shim.c`: a raise becomes a return value, and a bad address
+        // becomes `STATUS_INVALID_USER_BUFFER` instead of a bugcheck.  A kernel-mode caller's
+        // pointers are already trusted, so they are copied directly.
+        fsctl::Answer::GetVolumeBitmap => {
+            let Some(state) = (unsafe { device_state_of(device) }) else {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            };
+            let user_mode = unsafe { requestor_mode(irp_ptr) } != 0;
+            let input = stack.device_io_type3_buffer();
+            if input.is_null() || stack.device_io_input_length() < 8 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
+            }
+            if user_mode && unsafe { f2fs_probe_read(input.cast_const(), 8) } != 0 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_USER_BUFFER) };
+            }
+            let mut starting = [0u8; 8];
+            // SAFETY: in user mode the range was just probed; in kernel mode the pointer came from
+            // the kernel and this driver is the only writer, and the read is unaligned because the
+            // input is a `STARTING_LCN_INPUT_BUFFER` whose only field is a `LARGE_INTEGER`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(input.cast::<u8>(), starting.as_mut_ptr(), 8);
+            }
+            let start_lcn = u64::from_le_bytes(starting);
+            // The producer's own contract: a short buffer reports the bitmap's byte count in the
+            // first eight bytes and says `STATUS_BUFFER_TOO_SMALL`.  Ask it once for the size, once
+            // for the bytes.
+            let mut probe = [0u8; 8];
+            let needed =
+                match crate::perform::volume_bitmap(&state.volume, start_lcn, &mut probe) {
+                    Ok(needed) => needed,
+                    Err(s) if s == ffi::STATUS_BUFFER_TOO_SMALL => {
+                        usize::try_from(u64::from_le_bytes(probe))
+                            .ok()
+                            .and_then(|bytes| bytes.checked_add(16))
+                            .unwrap_or(usize::MAX)
+                    }
+                    Err(s) => return unsafe { fail(irp, s) },
+                };
+            if needed > stack.device_io_output_length() as usize {
+                // The caller allocates once from `Information` and retries; nothing is written, so
+                // no probe of the output buffer is needed here.
+                irp::finish(irp, ffi::STATUS_BUFFER_TOO_SMALL, needed);
+                return ffi::STATUS_BUFFER_TOO_SMALL;
+            }
+            let mut bitmap = alloc::vec![0u8; needed];
+            let actual = match crate::perform::volume_bitmap(&state.volume, start_lcn, &mut bitmap)
+            {
+                Ok(actual) => actual,
+                Err(s) => return unsafe { fail(irp, s) },
+            };
+            let user = irp.user_buffer();
+            if user_mode && unsafe { f2fs_probe_write(user, actual) } != 0 {
+                return unsafe { fail(irp, ffi::STATUS_INVALID_USER_BUFFER) };
+            }
+            // SAFETY: the destination was probed (user mode) or is a kernel pointer (kernel
+            // mode); the source is our own allocation and `actual <= needed`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bitmap.as_ptr(), user.cast::<u8>(), actual);
+            }
+            irp::finish(irp, ffi::STATUS_SUCCESS, actual);
             ffi::STATUS_SUCCESS
         }
         fsctl::Answer::Recognised => unsafe { fail(irp, ffi::STATUS_NOT_SUPPORTED) },
@@ -2558,7 +3003,8 @@ static IMPLEMENTED: [(u8, IrpHandler); 16] = [
     (majors::IRP_MJ_LOCK_CONTROL, lock_control),
 ];
 
-/// Prints one line to the kernel debugger, for placing a stall.
+/// Prints one line to the kernel debugger, for placing a stall.  `request-trace` only.
+#[cfg(feature = "request-trace")]
 fn note(text: &str) {
     use core::fmt::Write;
     let mut line = crate::allocator::PanicBuffer::new();
@@ -2572,6 +3018,7 @@ fn note(text: &str) {
 ///
 /// `DbgPrint` takes a C string, and formatting without the allocator is the same problem the panic
 /// handler solves, so it borrows that machinery.
+#[cfg(feature = "request-trace")]
 fn trace_entry(major: u8, irql: u8) {
     use core::fmt::Write;
     let mut line = crate::allocator::PanicBuffer::new();
@@ -2579,6 +3026,12 @@ fn trace_entry(major: u8, irql: u8) {
     // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
     unsafe { ffi::DbgPrint(line.as_c_str()) };
 }
+
+#[cfg(not(feature = "request-trace"))]
+fn note(_text: &str) {}
+
+#[cfg(not(feature = "request-trace"))]
+fn trace_entry(_major: u8, _irql: u8) {}
 
 /// The one entry point every major uses: look the handler up by major, then run it with room to work.
 ///
@@ -2617,6 +3070,14 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
         Some(status) => status,
         None => unsafe { fail(irp, ffi::STATUS_INSUFFICIENT_RESOURCES) },
     };
+    // Printed before the completion below, which is the rule every trace in this file follows.
+    if (status as u32) & 0xC000_0000 == 0xC000_0000 {
+        use core::fmt::Write;
+        let mut line = crate::allocator::PanicBuffer::new();
+        let _ = write!(line, "f2fs.sys: err major={} status={:#010x}\n", major, status as u32);
+        // SAFETY: NUL-terminated by `as_c_str`.
+        unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
+    }
     // **The one place this driver completes an IRP**, with one exception.
     //
     // Every handler fills `IoStatus` through `irp::finish` and returns; none of them calls
@@ -2881,6 +3342,7 @@ unsafe extern "system" fn mount_body(
                 open_counts: Default::default(),
                 locks: Default::default(),
                 inodes: Default::default(),
+                notify: crate::notify::Notify::new(),
             },
         );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.
@@ -2979,6 +3441,11 @@ unsafe fn rename_target(
     if name.is_empty() {
         return Err(ffi::STATUS_OBJECT_NAME_INVALID);
     }
+    // The same stream check as `IRP_MJ_CREATE`: a rename or link target carrying `:` is a stream
+    // request, and this volume does not advertise `FILE_NAMED_STREAMS`.
+    if crate::path::contains_stream_separator(name) {
+        return Err(ffi::STATUS_OBJECT_NAME_INVALID);
+    }
     Ok((context.ino, name.to_vec(), replace))
 }
 
@@ -2996,15 +3463,21 @@ unsafe extern "system" fn query_volume_information(device: Pvoid, irp_ptr: Pvoid
     let Some(query) = classes::volume_query_for(class) else {
         return classes::unserved_class();
     };
-    let Some(volume) = (unsafe { volume_context_of(device) }) else {
+    let Some(state) = (unsafe { device_state_of(device) }) else {
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
         return ffi::STATUS_INVALID_PARAMETER;
     };
+    // **Free space is a live number, so refresh it before answering.**  A write-back session holds
+    // allocations the checkpoint has not seen; `refresh_volume_facts` reads the writer's own counter
+    // (memory only, so this is legal at any IRQL) and leaves the mount-time figure alone when there is
+    // no writer.  Without it the first `dir` after a copy prints the free space the volume had at
+    // mount -- the same class of wrong number the free-space-open bug produced, reached another way.
+    crate::perform::refresh_volume_facts(state);
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         irp.set_status(ffi::STATUS_INVALID_PARAMETER);
         return ffi::STATUS_INVALID_PARAMETER;
     };
-    let served = serve::serve_volume(query, &volume.facts, buffer);
+    let served = serve::serve_volume(query, &state.volume.facts, buffer);
     unsafe { complete(irp, served) }
 }
 

@@ -13,7 +13,7 @@
 //! * **`fmifs.dll`'s own exports** — `Chkdsk`, `ChkdskEx`, `Format`, `FormatEx`, taking `PWCHAR`
 //!   strings (`sdk/include/reactos/libs/fmifs/fmifs.h:109-168`).  This is what `chkdsk.exe` and
 //!   `format.com` call.
-//! * **the functions a provider DLL (`u*.dll`, the font of `uf2fs.dll`) provides** — reached through
+//! * **the functions a provider DLL (`u*.dll`, the font of `usit.dll`) provides** — reached through
 //!   `GetProcAddress` and called with `PUNICODE_STRING`s and an extra `ExitStatus`/`ClusterSize`
 //!   (`fmifs.h:216-240`, "Functions provided by u*.dll"), and *used* by `fmifs.dll` itself at
 //!   `dll/win32/fmifs/chkdsk.c:74-84` and `dll/win32/fmifs/format.c:120-126`.  The names looked up
