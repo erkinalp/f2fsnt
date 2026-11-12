@@ -212,7 +212,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(line, "f2fs.sys: create file={file:p} name={name:p}");
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     // **Validated before it is sliced.**  `as_units` builds a slice from `Length` and hands it to
     // `String::from_utf16_lossy`, which walks it; a `Length` that is odd, larger than
@@ -224,7 +224,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(line, "f2fs.sys: create length={length} maximum={maximum}\n");
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     if !crate::create::name_length_is_plausible(length, maximum) {
         return unsafe { fail(irp, ffi::STATUS_OBJECT_NAME_INVALID) };
@@ -246,7 +246,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             units.first().copied().unwrap_or(0)
         );
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     let path = match crate::path::to_f2fs_path(units) {
         Ok(path) => path,
@@ -302,7 +302,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(line, "f2fs.sys: create resolving\n");
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     // **The request's case policy, decided once.**  NT's `SL_CASE_SENSITIVE` means exact, and this
     // kernel records the same intent as `FO_OPENED_CASE_SENSITIVE` on the file object; either one
@@ -347,7 +347,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             "f2fs.sys: create resolved text='{text}' disposition={disposition}\n"
         );
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     let (action, step) = match crate::create::decide(disposition, options, presence) {
         Ok(decision) => decision,
@@ -652,7 +652,7 @@ unsafe extern "system" fn create(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(line, "f2fs.sys: create completing ino={} action={}\n", outcome.ino, outcome.action);
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     // SAFETY: completing is the last thing a handler does with its IRP.
     // DIAGNOSTIC: not completing, to see whether the I/O manager completes it and issues the read.
@@ -1088,7 +1088,7 @@ unsafe extern "system" fn read(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
             stack.read_offset()
         );
         // SAFETY: NUL-terminated by `as_c_str`.  Before the completion, as this project learned.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     let length = stack.read_length() as usize;
     let offset = stack.read_offset();
@@ -2605,7 +2605,7 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(line, "f2fs.sys: dirctl length={}\n", stack.query_directory_length());
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     let length = stack.query_directory_length() as usize;
     // The handle's context: which inode, whether it is a directory, and where the scan is.
@@ -2615,7 +2615,7 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(line, "f2fs.sys: ctx read file={:p} context={raw_context:p}\n", stack.file_object());
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     let Some(context) = (unsafe { FileContext::from_fs_context_mut(raw_context) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
@@ -2638,7 +2638,7 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
             irp.system_buffer()
         );
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     let Some(buffer) = (unsafe { irp::buffer_of(irp, length) }) else {
         return unsafe { fail(irp, ffi::STATUS_INVALID_PARAMETER) };
@@ -2661,7 +2661,7 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
             stack.query_directory_pattern() as usize
         );
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     // The caller's pattern, if this is the first query rather than a continuation.
     let pattern_pointer = stack.query_directory_pattern();
@@ -2755,7 +2755,7 @@ unsafe extern "system" fn query_directory(device: Pvoid, irp_ptr: Pvoid) -> NTST
         );
         // SAFETY: NUL-terminated by `as_c_str`.  Printed before the completion, which is the rule this
         // project learned the hard way.
-        unsafe { ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     context.directory_cursor = listing.next_cursor;
     // `STATUS_BUFFER_OVERFLOW` is a *warning*, and completing with it is how a caller learns the
@@ -2835,7 +2835,7 @@ unsafe fn serve_fsctl(
     stack: &IoStackLocation,
 ) -> NTSTATUS {
     let code = stack.io_control_code();
-    unsafe { ffi::DbgPrint(b"f2fs: fsctl code=%x\n\0".as_ptr(), code) };
+    trace_fsctl(code);
     match fsctl::classify(code) {
         fsctl::Answer::IsVolumeDirty => {
             let Some(volume) = (unsafe { volume_context_of(device) }) else {
@@ -3027,7 +3027,7 @@ fn note(text: &str) {
     let mut line = crate::allocator::PanicBuffer::new();
     let _ = write!(line, "f2fs.sys: {text}\n");
     // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
-    unsafe { ffi::DbgPrint(line.as_c_str()) };
+    trace_print(line.as_c_str());
 }
 
 
@@ -3041,11 +3041,34 @@ fn trace_entry(major: u8, irql: u8) {
     let mut line = crate::allocator::PanicBuffer::new();
     let _ = write!(line, "f2fs.sys: entry major={major} irql={irql}\n");
     // SAFETY: the buffer is NUL-terminated by `as_c_str`, and `DbgPrint` takes a C string.
-    unsafe { ffi::DbgPrint(line.as_c_str()) };
+    trace_print(line.as_c_str());
 }
 
 #[cfg(not(feature = "request-trace"))]
 fn note(_text: &str) {}
+
+/// Prints one already-formatted diagnostic line, **only in a `request-trace` build**.
+///
+/// The per-request lines in this file used to call `DbgPrint` unconditionally, which is the very cost
+/// `request-trace` exists to remove: on the LiberNT install a shipping driver put megabytes on COM1 and
+/// spent more than half its wall clock in the debugger path.  A shipping driver must format nothing into
+/// the debugger; a diagnostic build still gets every line.
+#[cfg(feature = "request-trace")]
+fn trace_print(line: *const u8) {
+    // SAFETY: the buffer is NUL-terminated by `as_c_str`.
+    unsafe { ffi::DbgPrint(line) };
+}
+#[cfg(not(feature = "request-trace"))]
+fn trace_print(_line: *const u8) {}
+
+/// The control code each `FSCTL` carries: one line per control request, diagnostic builds only.
+#[cfg(feature = "request-trace")]
+fn trace_fsctl(code: u32) {
+    // SAFETY: a NUL-terminated byte string with one integer argument.
+    unsafe { ffi::DbgPrint(b"f2fs: fsctl code=%x\n\0".as_ptr(), code) };
+}
+#[cfg(not(feature = "request-trace"))]
+fn trace_fsctl(_code: u32) {}
 
 #[cfg(not(feature = "request-trace"))]
 fn trace_entry(_major: u8, _irql: u8) {}
@@ -3065,6 +3088,9 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
     };
     // The major is the first byte of the stack location, which `leading_bytes` exposes.
     let major = stack.leading_bytes()[0];
+    // The gate cannot ask the kernel who owns a binary event, so it records the request's major when it
+    // acquires; a waiter that is stuck for a second prints that major instead of leaving silence.
+    crate::gate::set_current_major(major);
     // **What IRQL is this driver actually entered at?**  ReactOS asserted
     // `KeGetCurrentIrql() <= APC_LEVEL` inside the memory manager during a mount, which means some
     // path here runs above APC -- and this driver's own `current_irql()` reads the KPCR directly
@@ -3093,7 +3119,7 @@ unsafe extern "system" fn through_big_stack(device: Pvoid, irp_ptr: Pvoid) -> NT
         let mut line = crate::allocator::PanicBuffer::new();
         let _ = write!(line, "f2fs.sys: err major={} status={:#010x}\n", major, status as u32);
         // SAFETY: NUL-terminated by `as_c_str`.
-        unsafe { crate::ffi::DbgPrint(line.as_c_str()) };
+        trace_print(line.as_c_str());
     }
     // **The one place this driver completes an IRP**, with one exception.
     //

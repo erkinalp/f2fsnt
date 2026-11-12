@@ -53,6 +53,11 @@ pub const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005u32 as NTSTATUS;
 /// `STATUS_PENDING`.
 pub const STATUS_PENDING: NTSTATUS = 0x0000_0103;
 
+/// `STATUS_TIMEOUT`: what a wait with a relative timeout returns when it expires.
+///
+/// The gate's wait uses it to turn a stuck holder into a diagnostic line instead of silence.
+pub const STATUS_TIMEOUT: NTSTATUS = 0x0000_0102;
+
 /// `STATUS_SUCCESS`.
 pub const STATUS_SUCCESS: NTSTATUS = 0;
 /// `STATUS_NOT_IMPLEMENTED`.
