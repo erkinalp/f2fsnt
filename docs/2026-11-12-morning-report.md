@@ -58,6 +58,15 @@ Gate: **TOTAL=505** (HOST=46 WINVOL=6 CLI=41 NT=186), clippy 0, DRIVER IMAGE OK.
 
 ## 3. What is still open
 
+**Correction, 2026-11-12 evening:** the device install was not stuck.  With the host idle -- no competing
+KVM guests, no 93-99 % full root filesystem -- the same untouched installer volume completed it and reached
+a desktop with its taskbar (`o4.png`).  A gate watchdog showed no sustained gate hold during the phase (four
+sub-second waits at t = 16-18 s, none later), so the deadlock the symptom suggested did not exist.  What the
+investigation did find is that the shipping driver printed a line per request to COM1 while
+`request-trace` exists to keep those out of a release build; that is now behind the feature, and a blocked
+gate names its holder after one second (commit `21248b5`).  The text below is the earlier, wrong reading,
+kept because it is what the measurements of the time showed.
+
 The first boot now reaches the device-install page and stops: 0 %, then 2 %, ~108 % CPU, thirty minutes,
 and it repeats identically on a second boot (`q2.png`). A trace-instrumented boot (driver rebuilt with
 `request-trace`, volume rebuilt with `sload.f2fs`) shows winlogon loading `user32.dll` (ino 1463) and
