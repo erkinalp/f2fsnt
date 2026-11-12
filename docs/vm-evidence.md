@@ -7885,3 +7885,14 @@ before it is a **completed** read (the trace's last line is `read: done`), so th
 next step, not a request this driver left pending.  The trace also shows the kernel's boot log and crash-dump
 paths sending `FSCTL_GET_RETRIEVAL_POINTERS` (`0x90073`), which this driver answers
 `STATUS_INVALID_DEVICE_REQUEST`; that is the dump writer reacting, not a cause.
+
+**2026-11-12 correction: it was not a stall.**  With the host idle, the same untouched installer volume --
+the one whose first boot had sat at 2 % for thirty minutes -- completed the device install and reached a
+desktop with its taskbar (`o4.png`).  The thirty-minute run had several competing KVM guests and a 93-99 %
+full root filesystem.  A gate watchdog (a one-second-slice wait that prints the holder's request major)
+showed no sustained gate hold anywhere in the device install -- four sub-second waits at t = 16-18 s and
+none later -- so the deadlock the symptom suggested did not exist.  What the investigation did find is that
+the shipping driver printed a line per request to COM1 (create/read/fsctl/error) while `request-trace`
+exists to keep exactly those out of a release build; they are now behind it, and the gate's wait now names a
+holder that blocks it for more than a second (commit `21248b5`).  The `0xC000021A` seen on the
+trace-instrumented volume was not reproduced without the trace build.
