@@ -151,6 +151,15 @@ pub struct DeviceState {
     /// One `NOTIFY_SYNC` and one watch list per volume, exactly as fastfat keeps them on the VCB,
     /// because the notification package completes a watch by walking that list.
     pub notify: crate::notify::Notify,
+    /// A mounted view kept between requests, so a read does not re-mount the volume.
+    ///
+    /// `F2fs::mount` reads the superblock, the checkpoint and the NAT journal: measured at 336 block
+    /// reads for 32 four-kilobyte reads, i.e. **10.5 block reads per request** when nothing is cached.
+    /// The mount is kept here and **dropped on every commit**, because a commit rewrites the checkpoint
+    /// and a cached one would then describe a volume that no longer exists.  Loans of this field must
+    /// stay inside one request: the driver's gate serialises requests, which is what makes a single
+    /// shared cache safe here.
+    pub view: core::cell::RefCell<Option<f2fs_core::fs::F2fs<'static>>>,
 }
 
 impl Default for DeviceState {
@@ -162,6 +171,7 @@ impl Default for DeviceState {
             locks: crate::locks::LockTable::new(),
             inodes: crate::inode::InodeTable::new(),
             notify: crate::notify::Notify::new(),
+            view: core::cell::RefCell::new(None),
         }
     }
 }

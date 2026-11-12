@@ -120,6 +120,15 @@ impl Mount {
     fn open(&self) -> core::result::Result<F2fs<'_>, i32> {
         F2fs::mount(self.device()).map_err(map_error)
     }
+
+    /// Mounts the volume with the device's `'static` lifetime, so the mount can be cached.
+    ///
+    /// # Safety
+    /// As [`Mount::device_static`]: the device outlives the mount, and the mount outlives everything
+    /// that borrows this view.
+    unsafe fn open_static(&self) -> core::result::Result<F2fs<'static>, i32> {
+        F2fs::mount(unsafe { self.device_static() }).map_err(map_error)
+    }
 }
 
 /// The `NTSTATUS` a core error becomes, through the tested mapping.
@@ -1015,14 +1024,30 @@ fn with_view<T>(
     let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
     match state.writer.as_ref() {
         Some(writer) => {
+            // A live writer is the authority: it sees entries the checkpoint does not have yet.
             let view = writer.view().map_err(map_error)?;
             body(&view)
         }
         None => {
-            let fresh = mount.open()?;
-            body(&fresh)
+            // **A mount is ten block reads, so keep the one we have until something invalidates it.**
+            // The cache is cleared on every commit (see `invalidate_view`), so what a request sees after
+            // a write is a mount of the checkpoint that write published, not the one before it.
+            let mut cached = state.view.borrow_mut();
+            if cached.is_none() {
+                // SAFETY: the device lives as long as the volume; `open_static` restates that.
+                *cached = Some(unsafe { mount.open_static() }?);
+            }
+            body(cached.as_ref().expect("filled above"))
         }
     }
+}
+
+/// Drops the cached mount, so the next read mounts what the latest commit published.
+fn invalidate_view(state: &crate::context::DeviceState) {
+    // A `RefCell` borrow here would panic if it were taken while the same thread held it; every caller
+    // is a commit path, which never holds the view (commits happen with the writer, and `with_view` uses
+    // the writer's view while one exists).
+    *state.view.borrow_mut() = None;
 }
 
 /// Reads from a file, at the byte offset a request carries.
@@ -1551,6 +1576,7 @@ pub fn flush(state: &mut crate::context::DeviceState) -> core::result::Result<()
     if let Some(writer) = state.writer.as_mut() {
         writer.commit().map_err(map_error)?;
     }
+    invalidate_view(state);
     // `BlockDevice::flush` reports `IoError`, and the crate's error type wraps it -- so it goes
     // through the same tested NTSTATUS mapping as every other device failure rather than getting a
     // status invented for this one call.
@@ -2123,6 +2149,7 @@ pub(crate) fn commit_pending(state: &mut crate::context::DeviceState) -> core::r
         let free_segments = writer.free_segments();
         writer.commit().map_err(map_error)?;
         set_available_units(state, free_segments);
+        invalidate_view(state);
     }
     Ok(())
 }
@@ -2155,6 +2182,7 @@ pub(crate) fn dismount(state: &mut crate::context::DeviceState) -> core::result:
         Mount::device_of(mount)
     };
     clean_shutdown(dev)?;
+    invalidate_view(state);
     Ok(())
 }
 
@@ -2184,22 +2212,11 @@ fn with_writer<T>(
     durability: Durability,
     body: impl FnOnce(&mut Writer<'static>) -> core::result::Result<T, i32>,
 ) -> core::result::Result<T, i32> {
-    if state.volume.write_mode == crate::context::WriteMode::WriteThrough {
-        let device = {
-            let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
-            // SAFETY: the writer is dropped before this function returns, and the mount owns the device.
-            unsafe { Mount::device_static(mount) }
-        };
-        let mut writer = open_writer(device).map_err(map_error)?;
-        let out = body(&mut writer)?;
-        writer.commit().map_err(map_error)?;
-        // The writer is about to be dropped, and it is the only thing that knows how many segments this
-        // request retired.  Publish that into the volume's facts before it goes, or the answer a caller
-        // reads is the mount's.
-        let free_segments = writer.free_segments();
-        set_available_units(state, free_segments);
-        return Ok(out);
-    }
+    // **One writer, whether the mode commits per request or defers.**  Opening a writer reads the
+    // checkpoint, the NAT journal and the SIT: measured at `53` block reads for the first write and
+    // `~2` for each additional one, so a per-request open is where the installer's registry phase went.
+    // Write-through keeps its promise -- the commit below still happens before this function returns --
+    // but it no longer pays for a mount it throws away.
     if state.writer.is_none() {
         let device = {
             let mount = state.volume.mount.as_ref().ok_or(status::STATUS_NOT_IMPLEMENTED)?;
@@ -2240,12 +2257,16 @@ fn with_writer<T>(
     // The budget itself lives on the writer, because it is the smaller of a fixed allowance and **half of the
     // main area**: the session must flip before it has affected half of all segments, or the allocator is left
     // without a free pool.  See `Writer::session_budget`.
-    let due = durability == Durability::Now
+    // A write-through mount commits every request, exactly as before; a write-back mount commits when
+    // the operation says so or when the session budget says the log is getting large.
+    let due = state.volume.write_mode == crate::context::WriteMode::WriteThrough
+        || durability == Durability::Now
         || state.writer.as_ref().is_some_and(f2fs_core::Writer::session_should_publish);
     if due {
         // The same writer, published immediately: one writer at a time, which is the invariant.
         let writer = state.writer.as_mut().expect("installed above");
         writer.commit().map_err(map_error)?;
+        invalidate_view(state);
     }
     refresh_volume_facts(state);
     Ok(out)
@@ -2378,6 +2399,7 @@ mod tests {
             locks: Default::default(),
             inodes: Default::default(),
             notify: Default::default(),
+            view: Default::default(),
         };
         state.volume.read_only = true;
 
@@ -2840,6 +2862,7 @@ mod tests {
             locks: Default::default(),
             inodes: Default::default(),
             notify: Default::default(),
+            view: Default::default(),
         }
     }
 
@@ -2878,6 +2901,7 @@ mod tests {
             locks: Default::default(),
             inodes: Default::default(),
             notify: Default::default(),
+            view: Default::default(),
         }
     }
 
@@ -2905,6 +2929,7 @@ mod tests {
                 locks: Default::default(),
                 inodes: Default::default(),
                 notify: Default::default(),
+            view: Default::default(),
             },
             ino,
         )
@@ -3605,6 +3630,147 @@ mod tests {
         assert!(after.is_umount(), "the dismount wrote the clean claim the next boot reads");
     }
 
+    /// **What one small read costs.**  The same counting device as the write benchmark, over 32 reads of
+    /// 4 KiB.  A request that re-mounts the volume reads the superblock and the checkpoint every time, so
+    /// the count shows how much of a read is the read itself.
+    #[test]
+    fn a_small_read_costs_a_mount_per_mode() {
+        use core::cell::Cell;
+        use f2fs_core::blockdev::VecDevice;
+        use f2fs_core::error::IoError;
+        use std::rc::Rc;
+
+        struct Counting {
+            inner: VecDevice,
+            reads: Rc<Cell<u64>>,
+            writes: Rc<Cell<u64>>,
+        }
+        impl f2fs_core::blockdev::BlockDevice for Counting {
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn read_block(&self, block: u64, buf: &mut [u8]) -> core::result::Result<(), IoError> {
+                self.reads.set(self.reads.get() + 1);
+                self.inner.read_block(block, buf)
+            }
+            fn write_block(&self, block: u64, buf: &[u8]) -> core::result::Result<(), IoError> {
+                self.writes.set(self.writes.get() + 1);
+                self.inner.write_block(block, buf)
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+        }
+
+        let device = VecDevice::zeroed(16384);
+        format(&device, &FormatOptions::default()).expect("format");
+        let reads = Rc::new(Cell::new(0));
+        let writes = Rc::new(Cell::new(0));
+        let counting = Counting { inner: device, reads: Rc::clone(&reads), writes: Rc::clone(&writes) };
+        let mount = leak(Box::new(counting), 3).expect("mount");
+        let mut state = crate::context::DeviceState {
+            volume: with_mount(crate::serve::VolumeFacts::default(), mount),
+            writer: None,
+            open_counts: Default::default(),
+            locks: Default::default(),
+            inodes: Default::default(),
+            notify: Default::default(),
+            view: Default::default(),
+        };
+        let created = create(&mut state, "/bench.bin", create::FILE_CREATED, Step::Create, 0)
+            .expect("create");
+        write(&mut state, created.ino, 0, &vec![0x5au8; 64 * 1024], true).expect("write");
+        reads.set(0);
+        writes.set(0);
+        for i in 0..32u64 {
+            let mut buffer = alloc::vec![0u8; 4096];
+            read(&state, created.ino, i * 4096, &mut buffer).expect("read");
+        }
+        std::println!(
+            "32 x 4 KiB reads: {} block reads / {} block writes",
+            reads.get(),
+            writes.get()
+        );
+    }
+
+    /// **What one small write costs.**  Counts the block I/O a workload of 32 half-kilobyte writes
+    /// issues in each write mode, so the device amplification of the commit policy is visible as a number
+    /// instead of a feeling.  The counts are the metric a real disk pays: a write-through request opens a
+    /// writer (a checkpoint read) and publishes a checkpoint, so the per-write cost is what the guest was
+    /// spending its time on during the installer's registry phase.
+    #[test]
+    fn a_small_write_costs_a_checkpoint_per_mode() {
+        use core::cell::Cell;
+        use f2fs_core::blockdev::VecDevice;
+        use f2fs_core::error::IoError;
+        use std::rc::Rc;
+
+        struct Counting {
+            inner: VecDevice,
+            reads: Rc<Cell<u64>>,
+            writes: Rc<Cell<u64>>,
+        }
+        impl f2fs_core::blockdev::BlockDevice for Counting {
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn read_block(&self, block: u64, buf: &mut [u8]) -> core::result::Result<(), IoError> {
+                self.reads.set(self.reads.get() + 1);
+                self.inner.read_block(block, buf)
+            }
+            fn write_block(&self, block: u64, buf: &[u8]) -> core::result::Result<(), IoError> {
+                self.writes.set(self.writes.get() + 1);
+                self.inner.write_block(block, buf)
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+        }
+
+        fn run(mode: crate::context::WriteMode, count: u64) -> (u64, u64) {
+            let device = VecDevice::zeroed(16384);
+            format(&device, &FormatOptions::default()).expect("format");
+            let reads = Rc::new(Cell::new(0));
+            let writes = Rc::new(Cell::new(0));
+            let counting = Counting { inner: device, reads: Rc::clone(&reads), writes: Rc::clone(&writes) };
+            let mount = leak(Box::new(counting), 3).expect("mount");
+            let mut state = crate::context::DeviceState {
+                volume: with_mount(crate::serve::VolumeFacts::default(), mount),
+                writer: None,
+                open_counts: Default::default(),
+                locks: Default::default(),
+                inodes: Default::default(),
+                notify: Default::default(),
+            view: Default::default(),
+            };
+            state.volume.write_mode = mode;
+            let created = create(&mut state, "/bench.bin", create::FILE_CREATED, Step::Create, 0)
+                .expect("create");
+            reads.set(0);
+            writes.set(0);
+            for i in 0..count {
+                write(&mut state, created.ino, i * 512, &[0xabu8; 512], false).expect("write");
+            }
+            if mode == crate::context::WriteMode::WriteBack {
+                flush(&mut state).expect("flush");
+            }
+            (reads.get(), writes.get())
+        }
+
+        let (open_reads, open_writes) = run(crate::context::WriteMode::WriteThrough, 1);
+        let (read_through, write_through) = run(crate::context::WriteMode::WriteThrough, 32);
+        let (read_back, write_back) = run(crate::context::WriteMode::WriteBack, 32);
+        std::println!(
+            "512-byte writes: 1 write-through write {open_reads} reads / {open_writes} writes; \
+             32 write-through {read_through} / {write_through}; 32 write-back {read_back} / {write_back}"
+        );
+        assert!(
+            write_through > write_back * 2,
+            "a checkpoint per write must cost more device writes than one deferred commit \
+             (through {write_through}, back {write_back})"
+        );
+    }
+
     /// The arithmetic a volume query answers with, isolated: whole segments, and the **live** count is
     /// what a write must move.
     #[test]
@@ -4004,11 +4170,18 @@ mod tests {
             "a handle opened before the delete still reads"
         );
         // The next writer open replays the list: the inode is freed and the commit publishes it.
+        //
+        // **The session is dropped first because this writer is opened behind the driver's back.**  A live
+        // driver holds one writer for the mount (that is what makes writes cheap: opening one costs 53
+        // block reads), so a second writer is a test-only shape; dropping the session is what a dismount
+        // would do, and it is what makes the driver mount the published checkpoint again.
+        state.writer = None;
         {
             let mount = state.volume.mount.as_ref().expect("mounted");
             let mut w = f2fs_core::Writer::open(Mount::device_of(mount)).expect("writer");
             w.commit().expect("replay and publish");
         }
+        invalidate_view(&state);
         assert_eq!(
             read(&state, outcome.ino, 0, &mut buf),
             Err(status::STATUS_OBJECT_NAME_NOT_FOUND),

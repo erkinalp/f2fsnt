@@ -3386,6 +3386,7 @@ unsafe extern "system" fn mount_body(
                 locks: Default::default(),
                 inodes: Default::default(),
                 notify: crate::notify::Notify::new(),
+                view: Default::default(),
             },
         );
         // The VPB is the I/O manager's, and this is how it learns which device serves the volume.

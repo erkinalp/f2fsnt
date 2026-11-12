@@ -289,8 +289,6 @@ impl<'d> F2fs<'d> {
     /// the next mount (measured, see `f2fs-nt`'s `an_uncommitted_write_is_NOT_replayed_by_the_next_mount`).
     /// Handing the live table in is the whole difference between the two views.
     ///
-    /// # Errors
-    /// As [`mount`](Self::mount): unsupported features, or a bad superblock or checkpoint.
     pub fn mount_with_nat(dev: &'d dyn BlockDevice, nat: Nat) -> Result<Self> {
         let sb = Superblock::read(dev)?;
         let unsupported = sb.unsupported_features();
@@ -299,6 +297,15 @@ impl<'d> F2fs<'d> {
         }
         let ck = Checkpoint::read(dev, &sb)?;
         Ok(Self { dev, sb, ck, nat })
+    }
+
+    /// Builds a view from parts the caller already validated.
+    ///
+    /// A [`Writer`](crate::mutate::Writer) holds the superblock and checkpoint it opened with, so a view of
+    /// its live node table needs **no device reads** -- the difference between a read that re-mounts the
+    /// volume (nine block reads measured) and one that reads the file.
+    pub(crate) fn from_parts(dev: &'d dyn BlockDevice, sb: Superblock, ck: Checkpoint, nat: Nat) -> Self {
+        Self { dev, sb, ck, nat }
     }
 
     /// The validated superblock.

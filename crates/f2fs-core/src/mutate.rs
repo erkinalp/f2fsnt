@@ -179,6 +179,8 @@ pub const SESSION_TIME_BUDGET_MS: u64 = 5_000;
 /// therefore has no derived representation to print.
 pub struct Writer<'d> {
     dev: &'d dyn BlockDevice,
+    /// The superblock this session opened with.  Kept, not re-read, so [`Writer::view`] costs no I/O.
+    sb: crate::superblock::Superblock,
     geo: Geometry,
     ck: Checkpoint,
     sit: Sit,
@@ -506,6 +508,7 @@ impl<'d> Writer<'d> {
         }
         let mut writer = Self {
             dev,
+            sb,
             geo,
             cp_payload: sb.raw.cp_payload,
             orphans: alloc::vec::Vec::new(),
@@ -1933,7 +1936,14 @@ impl<'d> Writer<'d> {
         // **Both journals.**  `self.nat` holds what was replayed at mount; the entries set since then live in
         // `pending_nat` until a commit publishes them, and handing only the first to a reader is what makes a
         // just-created inode invisible to it.
-        crate::F2fs::mount_with_nat(self.dev, self.nat.extended(&self.pending_nat))
+        // **No device reads.**  The superblock and checkpoint are this writer's own; a view built from them
+        // is what a read inside the session needs, and re-reading them per call cost nine block reads.
+        Ok(crate::F2fs::from_parts(
+            self.dev,
+            self.sb,
+            self.ck.clone(),
+            self.nat.extended(&self.pending_nat),
+        ))
     }
 
     /// addresses (the direct-node path, likewise); plus I/O and corruption errors.
