@@ -7896,3 +7896,8 @@ the shipping driver printed a line per request to COM1 (create/read/fsctl/error)
 exists to keep exactly those out of a release build; they are now behind it, and the gate's wait now names a
 holder that blocks it for more than a second (commit `21248b5`).  The `0xC000021A` seen on the
 trace-instrumented volume was not reproduced without the trace build.
+
+It is still **slow**: on this host the device install took hours of wall time (8 % after sixteen minutes,
+the desktop present when the guest was checked again after ~2.8 h), not minutes.  The next suspect for that
+is the write-through policy -- every registry write is a checkpoint commit -- and it is a measurement to
+make (a write-back run of the same phase), not a claim.
