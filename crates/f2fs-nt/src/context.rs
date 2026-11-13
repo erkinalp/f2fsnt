@@ -156,10 +156,17 @@ pub struct DeviceState {
     /// `F2fs::mount` reads the superblock, the checkpoint and the NAT journal: measured at 336 block
     /// reads for 32 four-kilobyte reads, i.e. **10.5 block reads per request** when nothing is cached.
     /// The mount is kept here and **dropped on every commit**, because a commit rewrites the checkpoint
-    /// and a cached one would then describe a volume that no longer exists.  Loans of this field must
-    /// stay inside one request: the driver's gate serialises requests, which is what makes a single
-    /// shared cache safe here.
-    pub view: core::cell::RefCell<Option<f2fs_core::fs::F2fs<'static>>>,
+    /// and a cached one would then describe a volume that no longer exists.
+    ///
+    /// It is a `Cell`, not a `RefCell`, on purpose: a read path can call back into a read path (a
+    /// write reads the inode, then the write itself looks the inode up again), and a `RefCell` turned
+    /// that nesting into `RefCell already borrowed` -- a **driver panic while the gate was held**, which
+    /// on the installed volume hung the boot for fourteen hours (measured: `PANIC ... perform.rs:1035`
+    /// at t=10.7 s with the paging file's first write, then a gate-wait flood).  A `Cell` moves the
+    /// view out for the duration of the callback and puts it back, so nesting is harmless: the inner
+    /// call sees no cache, mounts its own, and the outer one stores its own again.  The driver's gate
+    /// still serialises requests, which is what makes one shared cache safe here.
+    pub view: core::cell::Cell<Option<f2fs_core::fs::F2fs<'static>>>,
 }
 
 impl Default for DeviceState {
@@ -171,7 +178,7 @@ impl Default for DeviceState {
             locks: crate::locks::LockTable::new(),
             inodes: crate::inode::InodeTable::new(),
             notify: crate::notify::Notify::new(),
-            view: core::cell::RefCell::new(None),
+            view: core::cell::Cell::new(None),
         }
     }
 }

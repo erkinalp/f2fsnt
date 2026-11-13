@@ -1032,22 +1032,28 @@ fn with_view<T>(
             // **A mount is ten block reads, so keep the one we have until something invalidates it.**
             // The cache is cleared on every commit (see `invalidate_view`), so what a request sees after
             // a write is a mount of the checkpoint that write published, not the one before it.
-            let mut cached = state.view.borrow_mut();
-            if cached.is_none() {
+            //
+            // The view is **moved out** for the duration of the callback rather than borrowed: a read
+            // path can nest (a write looks the inode up, and the write's own work looks it up again),
+            // and a `RefCell` made that nesting a panic while the gate was held.  A nested call sees
+            // an empty cache, mounts its own, and this one puts its own back afterwards.
+            let view = match state.view.take() {
+                Some(view) => view,
                 // SAFETY: the device lives as long as the volume; `open_static` restates that.
-                *cached = Some(unsafe { mount.open_static() }?);
-            }
-            body(cached.as_ref().expect("filled above"))
+                None => unsafe { mount.open_static() }?,
+            };
+            let out = body(&view);
+            state.view.set(Some(view));
+            out
         }
     }
 }
 
 /// Drops the cached mount, so the next read mounts what the latest commit published.
 fn invalidate_view(state: &crate::context::DeviceState) {
-    // A `RefCell` borrow here would panic if it were taken while the same thread held it; every caller
-    // is a commit path, which never holds the view (commits happen with the writer, and `with_view` uses
-    // the writer's view while one exists).
-    *state.view.borrow_mut() = None;
+    // A `Cell`, so this cannot panic even if a commit is reached from inside a read callback; it can only
+    // drop a view that is about to describe a replaced checkpoint.
+    state.view.set(None);
 }
 
 /// Reads from a file, at the byte offset a request carries.
@@ -3628,6 +3634,28 @@ mod tests {
         let sb = Superblock::read(dev).expect("superblock");
         let after = Checkpoint::read(dev, &sb).expect("checkpoint");
         assert!(after.is_umount(), "the dismount wrote the clean claim the next boot reads");
+    }
+
+    /// **A read inside a read must not panic on the cached mount.**
+    ///
+    /// The cache was a `RefCell` first, and a write that looked its inode up and then looked it up again
+    /// inside the write's own work hit `RefCell already borrowed` -- a driver panic with the gate held,
+    /// which on the installed volume hung the boot (measured: `PANIC ... RefCell already borrowed` at
+    /// the paging file's first write, then a gate-wait flood).  The cache is a `Cell` now; this is the
+    /// nesting that found it.
+    #[test]
+    fn a_nested_read_uses_the_cached_mount_without_panicking() {
+        let mut state = state();
+        let created = create(&mut state, "/nested.bin", create::FILE_CREATED, Step::Create, 0)
+            .expect("create");
+        // Warm the cache, then read from inside a read's callback.
+        let outer = with_view(&state, |fs| fs.inode(created.ino).map(|_| ()).map_err(map_error));
+        assert!(outer.is_ok());
+        let nested = with_view(&state, |outer_fs| {
+            let inner = with_view(&state, |inner_fs| Ok(inner_fs.inode(created.ino).is_ok()));
+            Ok((outer_fs.inode(created.ino).is_ok(), inner.unwrap_or(false)))
+        });
+        assert_eq!(nested, Ok((true, true)));
     }
 
     /// **What one small read costs.**  The same counting device as the write benchmark, over 32 reads of
