@@ -7901,3 +7901,20 @@ It is still **slow**: on this host the device install took hours of wall time (8
 the desktop present when the guest was checked again after ~2.8 h), not minutes.  The next suspect for that
 is the write-through policy -- every registry write is a checkpoint commit -- and it is a measurement to
 make (a write-back run of the same phase), not a claim.
+
+**2026-11-15 verification: fresh install, first boot, and one honest gap.**  Medium rebuilt from the
+`doorsos-release` build tree with `boot/f2fs-medium/assemble.sh` and a dist from `scripts/release.sh`
+(driver sha256 `b050c41de79d0da2…`, the `Cell` build).  Install from the Install click to "LiberNT is
+installed": **1,066 s**.  First boot: loader check (slow, as F2FS checks are), "Installing devices 2 %" at
+7 min, desktop at 12 min, **no `PANIC` line**, one 0-second gate-wait notice (major 9).  The installed
+volume's driver hash equals the dist's.  `dir c:\` from the live medium with the disk attached: "Volume in
+drive C is System", "7 Dir(s) **713,031,680 bytes free**" -- the free-space fix holds on a fresh install
+(the host checkpoint says 344 free segments, the guest's live accounting 340; the 4-segment lag is open).
+
+**The taskbar does not come up.**  `explorer.exe` crashes with `ExceptionCode c0000094`
+(`STATUS_INTEGER_DIVIDE_BY_ZERO`) at `comctl32!0x4ba0d`, called from `shell32` (taskbar/toolbar creation),
+four times 60-100 s apart, each restart at a new ASLR base.  The five binaries involved (system32 and
+winsxs `comctl32`, `shell32`, `user32`, `explorer`) hash **identical** to the medium's copies, the volume
+checks clean (1,884 inodes, no problems), and the live medium -- same binaries -- shows a working taskbar.
+So this is in the installed hive/tree, not the filesystem.  Next: A/B with the released 1.0.0 driver
+(pre-view-cache) to rule our driver out completely, then comctl32's toolbar path.
