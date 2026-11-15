@@ -7911,10 +7911,22 @@ volume's driver hash equals the dist's.  `dir c:\` from the live medium with the
 drive C is System", "7 Dir(s) **713,031,680 bytes free**" -- the free-space fix holds on a fresh install
 (the host checkpoint says 344 free segments, the guest's live accounting 340; the 4-segment lag is open).
 
-**The taskbar does not come up.**  `explorer.exe` crashes with `ExceptionCode c0000094`
-(`STATUS_INTEGER_DIVIDE_BY_ZERO`) at `comctl32!0x4ba0d`, called from `shell32` (taskbar/toolbar creation),
-four times 60-100 s apart, each restart at a new ASLR base.  The five binaries involved (system32 and
-winsxs `comctl32`, `shell32`, `user32`, `explorer`) hash **identical** to the medium's copies, the volume
-checks clean (1,884 inodes, no problems), and the live medium -- same binaries -- shows a working taskbar.
-So this is in the installed hive/tree, not the filesystem.  Next: A/B with the released 1.0.0 driver
-(pre-view-cache) to rule our driver out completely, then comctl32's toolbar path.
+**The taskbar comes up late, after `explorer.exe` crash-restarts a few times.**  `explorer.exe` crashes
+with `ExceptionCode c0000094` (`STATUS_INTEGER_DIVIDE_BY_ZERO`) at `comctl32!0x4ba0d`, called from
+`shell32` (taskbar/toolbar creation), every 60-100 s, each restart at a new ASLR base; after three or four
+restarts it survives and the taskbar appears.  Measured on a volume rebuilt with the **pre-cache** driver
+(commit `21248b5`): desktop at 11 min, four crashes at 1004/1052 s ..., taskbar at ~17 min.  An earlier
+reading of "no taskbar" was taken while it was still crash-looping, and is corrected here.
+**The crash is not ours:** the five binaries involved (system32 and winsxs `comctl32`, `shell32`,
+`user32`, `explorer`) hash **identical** to the medium's copies, the volume checks clean, the live medium
+-- same binaries -- shows the taskbar at once, and the pre-cache build crashes exactly as the `Cell`
+build does.  Next: the comctl32 toolbar path itself (a tree bug we can report, or a manifest that picks
+the 5.82 comctl32 for `explorer.exe`).
+
+**A crash-dirtied volume is currently unrepairable.**  Killing QEMU in the middle of a write left the
+volume with `orphans present` and a checkpoint that claims 1885 inodes while the tree reaches 1884;
+`f2fsnt repair` refuses ("1 structural problem(s); refusing to repair a volume whose structure is in
+doubt"), and FreeLoader then cannot boot it (the kernel never starts).  Reconciling `valid_inode_count`
+from a tree walk is the missing piece -- the same "counters are derived" rule `open_repairing` already
+applies to `valid_block_count` and `free_segment_count`.
+
