@@ -7924,10 +7924,23 @@ live medium -- same binaries -- shows a stable taskbar at once, and the pre-cach
 `21248b5`) crashes exactly as the `Cell` build does.  Next: the comctl32 toolbar path itself (a tree bug
 to report upstream), or a manifest that selects the 5.82 comctl32 for `explorer.exe`.
 
-**A crash-dirtied volume is currently unrepairable.**  Killing QEMU in the middle of a write left the
-volume with `orphans present` and a checkpoint that claims 1885 inodes while the tree reaches 1884;
-`f2fsnt repair` refuses ("1 structural problem(s); refusing to repair a volume whose structure is in
-doubt"), and FreeLoader then cannot boot it (the kernel never starts).  Reconciling `valid_inode_count`
-from a tree walk is the missing piece -- the same "counters are derived" rule `open_repairing` already
-applies to `valid_block_count` and `free_segment_count`.
+**A crash-dirtied volume used to be unrepairable; repair now derives the inode counter (commit
+`aee40d8`).**  Killing QEMU in the middle of a write left the volume with `orphans present` and a
+checkpoint claiming 1885 inodes while the tree reaches 1884; `f2fsnt repair` refused ("1 structural
+problem(s); refusing to repair a volume whose structure is in doubt"), and FreeLoader then could not boot
+it (the kernel never started).  The rule `open_repairing` already applies to `valid_block_count` and
+`free_segment_count` -- the areas are observed, the counters are derived -- was missing for the inode
+count.  `F2fs::count_reachable_inodes` walks the tree; `Writer::open_with` runs that walk **after the
+orphan replay** (the replay also decrements the counter) and publishes the walk; `check` now separates
+structural findings from the counter one, and `repair` refuses only the former.  Measured on the real
+crash-dirty partition: before `the tree reaches 1884 inodes, the checkpoint claims 1885`; `repair` ->
+`only the derived inode counter disagrees ... reconciling it from the tree` ... `repaired`; `check` ->
+`no problems found`.
+
+**The shell crash is fixed (LiberNT commit `e4faf1e95b`).**  `LISTVIEW_SaveTextMetrics` leaves
+`ntmHeight` at 0 when `GetTextMetricsW` fails, and `LISTVIEW_GetItemMetrics` divided by it; the guard
+skips the round-up when the metric is unknown.  Measured on the installed volume with the rebuilt
+`comctl32_v6` copied in: **zero `ExceptionCode` lines** in a 20-minute boot (the unfixed module produced
+8-9 `c0000094` in the same window), and the desktop came up with its icons and a **stable taskbar** at
+~13 min and still there minutes later.
 
