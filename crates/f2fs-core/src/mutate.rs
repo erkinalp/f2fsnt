@@ -292,6 +292,15 @@ pub struct RepairReport {
     pub free_segments_before: u32,
     /// Recomputed from the SIT and the six current segments.
     pub free_segments_after: u32,
+    /// `valid_inode_count` read from the checkpoint.
+    pub inodes_before: u32,
+    /// Counted by walking the tree from the root -- what the counter is set to.
+    ///
+    /// A crash can leave a checkpoint counting an inode whose node block never reached the disk.  The
+    /// counter is derived state, so the walk wins; before this field existed a dirty volume with that
+    /// mismatch was refused by `f2fsnt repair` and could not be booted (measured: 1885 claimed, 1884
+    /// reachable, after a hard reset of the guest).
+    pub inodes_after: u32,
 }
 
 impl RepairReport {
@@ -300,6 +309,7 @@ impl RepairReport {
     pub const fn changed(&self) -> bool {
         self.valid_blocks_before != self.valid_blocks_after
             || self.free_segments_before != self.free_segments_after
+            || self.inodes_before != self.inodes_after
     }
 }
 
@@ -485,6 +495,8 @@ impl<'d> Writer<'d> {
             valid_blocks_after: counters.valid_blocks,
             free_segments_before: counters.free_segments,
             free_segments_after: counters.free_segments,
+            inodes_before: counters.valid_inodes,
+            inodes_after: counters.valid_inodes,
         };
         if let Some(obs) = observation {
             // **Reconcile derived state to observed state.**  The SIT is what is on the volume; the
@@ -547,6 +559,27 @@ impl<'d> Writer<'d> {
         writer.replay_orphans()?;
         report.valid_blocks_after = writer.counters.valid_blocks;
         report.free_segments_after = writer.counters.free_segments;
+        if repair && was_dirty {
+            // **The inode counter is derived state too, and the walk comes after the orphan replay.**
+            // A crash can leave the checkpoint counting an inode whose node block never reached the
+            // disk: the tree is then one inode short of the claim, `check` reports a problem, and a
+            // repair that refuses it leaves the volume unbootable -- which is what a hard reset of the
+            // guest produced.  Replaying the orphan list *also* decrements the counter, so taking the
+            // walk first would count the tree and then be decremented once more (measured: 1883 against
+            // a tree of 1884).  The walk is the derivation, so the counter follows it; a walk that
+            // cannot finish leaves the claim alone, because a dangling dentry is a structural problem.
+            let reachable = writer
+                .view()
+                .ok()
+                .and_then(|view| view.count_reachable_inodes().ok());
+            if let Some(reachable) = reachable {
+                if reachable != writer.counters.valid_inodes {
+                    report.inodes_before = writer.counters.valid_inodes;
+                    writer.counters.valid_inodes = reachable;
+                    report.inodes_after = reachable;
+                }
+            }
+        }
         Ok((writer, report))
     }
 
@@ -4227,6 +4260,58 @@ mod tests {
     /// **Dirty on mount, clean on shutdown.**  A volume in use must not claim to be cleanly
     /// unmounted, or a crash leaves nothing for the repair path to notice; and a clean shutdown must
     /// leave it claiming clean, or every boot pays for a repair that has nothing to do.
+    /// **A checkpoint that counts more inodes than the tree reaches is derived state, and repair
+    /// derives it.**  A hard reset of the guest left exactly this (1885 claimed, 1884 reachable); the
+    /// old repair refused the volume, so it could not be booted.  The test writes the claim the way a
+    /// crash leaves it -- a checkpoint block whose counter is one too high, with its checksum repaired
+    /// so the pack still validates -- and asserts the repairing open counts the tree and publishes that.
+    #[test]
+    fn a_dirty_volume_with_a_high_inode_counter_is_reconciled() {
+        let dev = VecDevice::zeroed(16384);
+        format(&dev, &FormatOptions::default()).unwrap();
+        {
+            let mut w = Writer::open(&dev).unwrap();
+            w.create_file(3, b"one.txt", b"one").unwrap();
+            w.mkdir(3, b"sub").unwrap();
+            w.checkpoint(false).unwrap();
+        }
+        let sb = crate::superblock::Superblock::read(&dev).unwrap();
+        let ck = crate::checkpoint::Checkpoint::read(&dev, &sb).unwrap();
+        let truthful = ck.raw.valid_inode_count;
+        // **Both copies of the checkpoint block.**  A pack is a head block, its summaries and a tail
+        // block that repeats the checkpoint at the same version; `validate_pack` reads and CRCs both.
+        let total = u64::from(ck.raw.cp_pack_total_block_count);
+        // **The serialised offset, not the Rust layout one.**  `F2fsCheckpoint` is a Rust struct whose
+        // `read` walks explicit offsets (`FIELD_OFFSETS`); `offset_of!` would give the padded in-memory
+        // offset (172) rather than the on-disk one (92) and the write would land in padding.
+        let off = crate::layout::F2fsCheckpoint::FIELD_OFFSETS
+            .iter()
+            .find(|(name, _)| *name == "valid_inode_count")
+            .expect("the field is declared")
+            .1;
+        for addr in [u64::from(ck.pack_addr), u64::from(ck.pack_addr) + total - 1] {
+            let mut block = [0u8; crate::layout::BLK_SIZE];
+            dev.read_block(addr, &mut block).unwrap();
+            block[off..off + 4].copy_from_slice(&(truthful + 1).to_le_bytes());
+            let cofs = crate::layout::F2fsCheckpoint::read(&block).checksum_offset as usize;
+            let checksum = crate::layout::F2fsCheckpoint::checksum(&block).unwrap();
+            block[cofs..cofs + 4].copy_from_slice(&checksum.to_le_bytes());
+            dev.write_block(addr, &block).unwrap();
+        }
+
+        let (mut w, report) = Writer::open_repairing(&dev).unwrap();
+        assert!(report.was_dirty);
+        assert_eq!(report.inodes_before, truthful + 1, "the claim is read as written");
+        assert_eq!(report.inodes_after, truthful, "the walk wins over the claim");
+        assert!(report.changed());
+        w.checkpoint(true).unwrap();
+        drop(w);
+
+        let fs = crate::F2fs::mount(&dev).expect("the repaired volume mounts strictly");
+        assert_eq!(fs.count_reachable_inodes().unwrap(), truthful);
+        assert_eq!(fs.checkpoint().raw.valid_inode_count, truthful);
+    }
+
     #[test]
     fn mounting_marks_dirty_and_shutdown_clears_it() {
         let dev = VecDevice::zeroed(16384);

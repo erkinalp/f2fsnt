@@ -7,6 +7,7 @@
 //! plumbing and the security mapping, and the `FreeLoader` reader adds only the
 //! BIOS I/O.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::checkpoint::Checkpoint;
@@ -732,6 +733,40 @@ impl<'d> F2fs<'d> {
 
     /// Enumerates the entries of a directory.
     ///
+    /// Counts the inodes reachable from the root, following the directory tree.
+    ///
+    /// This is the **derivation** a repair uses for `valid_inode_count`: the checkpoint's number is a
+    /// claim, and this walk is what a reader can actually reach.  Distinct inode numbers are counted
+    /// once, so a hard link adds nothing; `.` and `..` name inodes already in the set.
+    ///
+    /// # Errors
+    /// A dentry pointing at an inode that cannot be read, plus the usual corruption and I/O errors.
+    /// A repair that gets an error here leaves the checkpoint's claim alone -- a walk that cannot
+    /// finish is not a derivation.
+    pub fn count_reachable_inodes(&self) -> Result<u32> {
+        let mut seen = BTreeSet::new();
+        let mut stack = Vec::new();
+        let root_ino = self.root_ino();
+        seen.insert(root_ino);
+        stack.push(self.inode(root_ino)?);
+        while let Some(dir) = stack.pop() {
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut children = Vec::new();
+            self.readdir(&dir, |entry| {
+                children.push(entry.ino);
+                Ok(())
+            })?;
+            for ino in children {
+                if seen.insert(ino) {
+                    stack.push(self.inode(ino)?);
+                }
+            }
+        }
+        Ok(u32::try_from(seen.len()).unwrap_or(u32::MAX))
+    }
+
     /// Blocks are visited in index order.  Directory enumeration order is
     /// unspecified by POSIX, so this is not a deviation from the reference —
     /// only a different (and stable) order.

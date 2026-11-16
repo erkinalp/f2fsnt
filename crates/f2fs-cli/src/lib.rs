@@ -379,18 +379,27 @@ pub fn repair(path: &std::path::Path, out: &mut dyn Write) -> CliResult<usize> {
     // the evidence it was asked to preserve, so the structural check gates it.
     {
         let probe = f2fs_host::FileDevice::open(path, false)?;
-        let problems = match check(&probe, &mut std::io::sink()) {
-            Ok(n) => n,
+        let report = match check_report(&probe, &mut std::io::sink()) {
+            Ok(report) => report,
             Err(e) => {
                 return Err(format!("repair: the volume cannot be checked, so it will not be repaired: {e}").into());
             }
         };
-        if problems != 0 {
+        if report.structural != 0 {
             return Err(format!(
-                "repair: {problems} structural problem(s); refusing to repair a volume whose structure is in \
-                 doubt (run `fsck` to see them)"
+                "repair: {} structural problem(s) of {} found; refusing to repair a volume whose structure \
+                 is in doubt (run `check` to see them)",
+                report.structural, report.problems
             )
             .into());
+        }
+        if report.problems != 0 {
+            // Only the derived inode counter disagreed; `open_repairing` walks the tree and rewrites it.
+            let _ = writeln!(
+                out,
+                "only the derived inode counter disagrees ({} problem(s)); reconciling it from the tree",
+                report.problems
+            );
         }
     }
     let dev = f2fs_host::FileDevice::open(path, true)?;
@@ -711,10 +720,30 @@ pub fn corrupt(path: &std::path::Path, class: &str) -> CliResult<()> {
 /// defect rather than changed here, because no fixture produces a counters disagreement yet and a
 /// behaviour change without one would be unverifiable.
 pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
+    Ok(check_report(dev, out)?.problems)
+}
+
+/// What [`check_report`] found, split by what a repair may act on.
+///
+/// `problems` is every finding, printed as before.  `structural` counts the ones a repair must refuse:
+/// a dangling dentry, a bad link count, an unreadable inode.  The **inode counter** mismatch is not
+/// structural -- the counter is derived state, and `Writer::open_repairing` now derives it from a tree
+/// walk -- so a volume whose only finding is that counter can be repaired instead of refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckReport {
+    /// Every problem found.
+    pub problems: usize,
+    /// The subset a repair must refuse.
+    pub structural: usize,
+}
+
+pub fn check_report(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<CheckReport> {
     let fs = F2fs::mount(dev)?;
     let g = *fs.geometry();
     let sit = Sit::load(dev, &g, fs.checkpoint())?;
     let mut problems = 0usize;
+    // Findings the repair may act on (the inode counter); everything else is structural.
+    let mut counter_problems = 0usize;
     let mut report = |problems: &mut usize, msg: String| {
         *problems += 1;
         let _ = writeln!(out, "problem: {msg}");
@@ -938,9 +967,13 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
     // at -- which is what a corrupted dentry hash looks like from here: the file is present and unfindable.
     let claimed = fs.checkpoint().raw.valid_inode_count;
     if nodes as u64 != u64::from(claimed) {
-        report(
-            &mut problems,
-            format!("the tree reaches {nodes} inodes, the checkpoint claims {claimed}"),
+        // **Derived state, not damage.**  `Writer::open_repairing` counts the tree and rewrites the
+        // counter, so this finding is reported but is not a reason to refuse a repair.
+        problems += 1;
+        counter_problems += 1;
+        let _ = writeln!(
+            out,
+            "problem: the tree reaches {nodes} inodes, the checkpoint claims {claimed}"
         );
     }
 
@@ -954,7 +987,7 @@ pub fn check(dev: &dyn BlockDevice, out: &mut dyn Write) -> CliResult<usize> {
     } else {
         writeln!(out, "{problems} problem(s) found")?;
     }
-    Ok(problems)
+    Ok(CheckReport { problems, structural: problems - counter_problems })
 }
 
 /// Extracts a file, or a whole tree, under `dest`.
