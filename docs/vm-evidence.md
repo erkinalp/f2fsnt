@@ -7944,3 +7944,19 @@ skips the round-up when the metric is unknown.  Measured on the installed volume
 8-9 `c0000094` in the same window), and the desktop came up with its icons and a **stable taskbar** at
 ~13 min and still there minutes later.
 
+
+**2026-11-16 install-tree audit (`scripts/verify-installed-tree.py`).**  Comparing the installed volume
+against the medium's `Windows/` tree (case-insensitive path, sha256 per file): **1,399 of 1,414 source
+files byte-identical**; 7 intentionally absent (`iexplore.exe`, `unattend.inf`, `welcome.ini`,
+`applaunch.exe`, `BCD-Template`, two per-profile Quick Launch links); 8 differing, all explained -- the
+five registry hives (built by setup, not copied), `hal.dll` (the setup picks the HAL by machine type),
+`drivers/f2fs.sys` (the grafted driver), and the patched winsxs `comctl32.dll` under test.
+
+**The audit also found a rare data corruption, which is the important part.**  Some installed files differ
+from the medium in **a few 16-byte runs inside one 4 KB block**, everything else identical:
+this install `system32/crtdll.dll` (16 bytes at 84,144); the previous install
+`fonts/notosansjp-regular.otf` (16 bytes), `system32/netcfgx.dll` (2 runs of 16 in block 54) and
+`system32/wsdapi.dll` (4 runs of 16 in block 27).  The volume's bytes look like unrelated memory content,
+not shifted file data, and the sizes match exactly.  That is a write-path defect (a page reaching the
+volume with 16-byte holes), not the installer losing files; it needs the write path instrumented (count
+block writes whose source page differs from a re-read) before it can be named.
