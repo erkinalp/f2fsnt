@@ -72,3 +72,26 @@ The run was stopped after ~40 minutes, before the remaining general tests and an
 2. A FAT32 baseline in the same guest, for a same-machine comparison.  `mkfs.vfat` on a whole image is
    not mounted by ReactOS (no partition table); the image needs an MBR partition first.
 3. Publish the table next to the article's numbers, with the workload differences stated.
+
+## Second run: dedicated 4 GB volume, four vCPUs attempted
+
+A 4 GB F2FS volume was built with an MBR partition (`mkfs.f2fs -l BENCH` inside a single 0x83
+partition, as the installer does -- a whole-disk F2FS image gets no drive letter because ReactOS only
+mounts partitions).  The guest mounted it as `C:`, label `BENCH`, and `mmccbench -dir c:\bench` reported
+`fs=F2FS`.
+
+Two things stopped the run:
+
+* **The guest still sees one CPU.**  `MMCC_BEGIN cpus=1` even with `-smp 4` on the same MP kernel that
+  boots the installed system, so the four-thread rows cannot be produced yet.  The SMP bring-up on this
+  VM is the next thing to check (the article's four-thread columns depend on it).
+* **`cc_write_cached` did not finish in ~13 minutes.**  The 16 MB test file was written (the volume holds
+  16,789,528 bytes in 4,111 live blocks), but the first row never printed: the cached-write test is
+  dominated by our write path, which commits every write and (for a raw write) purges the whole file's
+  cache -- so a "cached" write loop degenerates into commit+purge per chunk.  That is a driver defect,
+  not a benchmark artefact; it also explains why the install takes ~20 minutes.
+
+The general-suite numbers above (0.8 MB/s sequential write, 3.2 MB/s read) therefore stand as the current
+F2FS baseline, and the way to the article's table is: fix the write path (batch commits, do not purge on
+cached writes), then run `-only cc`, `-suite general`, `-suite storage` and `-suite smp` with `-t 1` and
+`-t 4` on the 4 GB volume.
