@@ -1,0 +1,74 @@
+# mmccbench on F2FS: method and first numbers
+
+The LiberNT performance article (<https://libernt.com/news/libernt-in-house-kernel/>) publishes 132
+rows from **`mmccbench`**, which lives in the LiberNT tree at
+`base/applications/cmdutils/mmccbench/mmccbench.c`.  This note records how to run the same tool against
+F2FS and the first numbers measured on the installed F2FS volume.
+
+## Method
+
+1. Build the benchmark for the i386 guest:
+
+   ```
+   curl -sS -o mmccbench.c https://raw.githubusercontent.com/LiberNT/LiberNT/master/base/applications/cmdutils/mmccbench/mmccbench.c
+   i686-w64-mingw32-gcc -O2 -o mmccbench.exe mmccbench.c && i686-w64-mingw32-strip mmccbench.exe
+   ```
+
+2. Put `mmccbench.exe` on a small disk the guest can read (a QEMU `fat:rw:` drive is enough) and boot the
+   live medium with the installed F2FS volume as the first IDE disk, so the F2FS volume is `C:`:
+
+   ```
+   qemu-system-x86_64 -M pc -enable-kvm -cpu host -m 1024 -usb -device usb-tablet \
+     -drive if=pflash,...,file=OVMF32_CODE_4M.fd -drive if=pflash,...,file=vars.fd \
+     -drive file=installed.img,format=raw,if=ide,index=0 \
+     -drive file=fat:rw:/path/to/tool,if=ide,index=2 \
+     -drive file=usit-medium.iso,media=cdrom,if=ide,index=3 -boot order=d
+   ```
+
+3. Run it against the F2FS volume.  The tool prints `MMCC_DIR ... fs=<name>`, and our driver answers
+   `fs=F2FS`, so the run self-identifies:
+
+   ```
+   d:\mmccbench.exe -dir c:\bench -suite general -t 1 > c:\g1.log
+   d:\mmccbench.exe -dir c:\bench -suite storage -t 1 > c:\s1.log
+   d:\mmccbench.exe -dir c:\bench -t 1              > c:\c1.log
+   ```
+
+   (`-t 4` for the four-thread rows, `-ms` for the per-test target time, `-suite smp` for the SMP suite.)
+
+## First numbers (2026-11-19, 1 vCPU, installed F2FS volume)
+
+`gen_*` = the article's "Write a file / Read a file / Random reads" rows; `cc_*` = its "File cache" rows.
+
+```
+MMCC_DIR c:\bench\ fs=F2FS
+gen_alloc_fill_free    threads=1    4064.5 MB/s
+gen_file_seq_write     threads=1       0.8 MB/s
+gen_file_seq_read      threads=1       3.2 MB/s
+gen_file_rand_read     threads=1     475.3 ops/s
+gen_map_seq_read       threads=1  1,398,350.3 pages/s
+```
+
+The run was stopped after ~40 minutes, before the remaining general tests and any `cc_*`/storage tests.
+
+## Caveats (why these are not yet the article's table)
+
+* **The volume was nearly full.**  The installed volume is 1.4 GB with ~700 MB free; the general suite
+  writes 128 MB per worker at setup and 64 MB per iteration, and by the end the volume had 32 free
+  segments (64 MB), where F2FS has to reclaim before it can allocate.  A dedicated 4 GB volume is the
+  right target.
+* **One vCPU.**  The guest ran with QEMU's default single CPU, so the four-thread rows cannot exist yet.
+* **The article's Windows 11 rows are cache-speed numbers on another machine** (`Write a file` 1.7K MB/s,
+  `Read a file` 12.2K MB/s).  Comparing them to our durable write-through path is apples-to-oranges until
+  the same-volume FAT32 baseline is run in this guest.
+* The write number is nevertheless the useful one: **0.8 MB/s sequential write** matches the install-time
+  finding that every write pays a checkpoint commit, and it is the bottleneck this project already knows
+  how to attack (batching, write-back, cheaper commits).
+
+## Next
+
+1. A dedicated 4 GB F2FS volume (`mkfs.f2fs` on a sparse image, attached as a second disk) and a 4-vCPU
+   guest, then the full `general`, `storage`, `smp` and classic suites with `-t 1` and `-t 4`.
+2. A FAT32 baseline in the same guest, for a same-machine comparison.  `mkfs.vfat` on a whole image is
+   not mounted by ReactOS (no partition table); the image needs an MBR partition first.
+3. Publish the table next to the article's numbers, with the workload differences stated.
