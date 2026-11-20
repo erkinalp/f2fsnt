@@ -250,6 +250,13 @@ pub struct Writer<'d> {
     /// `CP_TRIMMED`.  It is cleared when a new segment is opened (a fresh, untrimmed segment exists)
     /// and set after [`Self::compact`] hands a freed segment to the device.
     trimmed: bool,
+    /// **The summary block this session is filling, held in memory.**  F2FS keeps one segment summary
+    /// (SSA) block per segment, and every appended block patches one entry of it: a 16 KiB write touches
+    /// four entries of the same block, which the old code read and rewrote four times.  The guest measured
+    /// that as most of a write's 34 block operations (a device write costs milliseconds there), so the
+    /// block is read once, patched in place, and written back when the cursor moves to another segment or
+    /// the session commits.  It is dropped with the session, exactly like the other uncommitted state.
+    summary_cache: Option<(u64, alloc::vec::Vec<u8>)>,
 }
 
 /// The largest content this implementation will store inline.
@@ -548,6 +555,7 @@ impl<'d> Writer<'d> {
             initial_node_blkoff: cur_node_blkoff,
             dirty_sit_segs: journal_sit_segs,
             trimmed: false,
+            summary_cache: None,
             now: CREATE_TIMESTAMP,
             now_nsec: 0,
         };
@@ -2788,6 +2796,9 @@ impl<'d> Writer<'d> {
     /// # Errors
     /// I/O errors, or corruption if the in-memory state is inconsistent.
     pub fn commit(&mut self) -> Result<()> {
+        // The summary block the session has been patching has to reach the device before the checkpoint
+        // that references its entries.
+        self.flush_summary_cache()?;
         // The session's work is about to be published, so the two bounds on its granularity start again.
         self.session_blocks = 0;
         self.session_started = None;
@@ -3754,11 +3765,29 @@ impl<'d> Writer<'d> {
     ) -> Result<()> {
         let addr = crate::ssa::summary_addr(&self.geo, segno)
             .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
-        let mut block = self.read_block(addr)?;
+        // One block per segment, and the cursor appends to the same segment for hundreds of blocks: the
+        // cached copy is the common case, and reading it per entry was most of a write's block count.
+        let mut block = match self.summary_cache.take() {
+            Some((cached, bytes)) if cached == u64::from(addr) => bytes,
+            Some((previous, bytes)) => {
+                self.dev.write_block(previous, &bytes).map_err(Error::Io)?;
+                self.read_block(addr)?
+            }
+            None => self.read_block(addr)?,
+        };
         F2fsSummary { nid, version: 0, ofs_in_node }
             .write(&mut block[blkoff * F2fsSummary::SIZE..]);
         SummaryFooter { entry_type: kind, check_sum: 0 }.write(&mut block[SUM_FOOTER_OFF..]);
-        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
+        self.summary_cache = Some((u64::from(addr), block));
+        Ok(())
+    }
+
+    /// Writes the cached summary block out, so the checkpoint that follows names entries the device has.
+    fn flush_summary_cache(&mut self) -> Result<()> {
+        if let Some((addr, bytes)) = self.summary_cache.take() {
+            self.dev.write_block(addr, &bytes).map_err(Error::Io)?;
+        }
+        Ok(())
     }
 }
 
