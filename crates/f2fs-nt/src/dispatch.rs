@@ -1886,8 +1886,12 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
     // SAFETY: the guard keeps the mapping (or the system buffer) valid for the whole request, and nothing
     // else takes a second `&mut` to these bytes.
     let buffer: &mut [u8] = unsafe { holding.slice() };
-    // A paging write is the memory manager flushing a mapped page: it is already the durable layer of the
-    // stack, so it commits like a write-through handle even when the volume defers.
+    // **Durability is the caller's promise, not the request's origin.**  A paging write is the cache manager
+    // flushing a dirty page: in write-back (the default) that is exactly the work that must be batched, so it
+    // defers like any other data write -- the cache manager's lazy writer and our own flush path decide when it
+    // lands.  A handle opened with `FILE_WRITE_THROUGH`, and a write-through volume, still commit before this
+    // request returns, which is what dispatching on `context.write_through` below gives.
+    //
     // The cache manager's own writeback, as opposed to a request that merely wants durability: a
     // write-through handle takes the commit path but is still a caller's write, so its range must be
     // purged from the cache like any other raw write.
@@ -1963,8 +1967,8 @@ unsafe extern "system" fn write(device: Pvoid, irp_ptr: Pvoid) -> NTSTATUS {
         irp::finish(irp, ffi::STATUS_SUCCESS, length);
         return ffi::STATUS_SUCCESS;
     }
-    let paging = from_cache || context.write_through;
-    match crate::perform::write(state, context.ino, offset, buffer, paging) {
+    // The volume's own mode is consulted inside `perform::with_writer`; this flag is the request's promise.
+    match crate::perform::write(state, context.ino, offset, buffer, context.write_through) {
         Ok(written) => {
             // **A raw write invalidates the cache for its range.**  The write went to the volume, so any
             // page the cache still holds for those bytes is stale; dropping it makes the next cached

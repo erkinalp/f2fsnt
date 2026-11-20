@@ -22,11 +22,13 @@ use crate::serve::VolumeFacts;
 ///
 /// The difference is *when a write can be read back*, not speed in the abstract:
 ///
-/// * [`WriteThrough`](WriteMode::WriteThrough) commits on every write, so a read sees it at once.  The
-///   default, and the safe one.
-/// * [`WriteBack`](WriteMode::WriteBack) leaves the write in the log and commits on flush and shutdown -- what
-///   NT's `FlushFileBuffers` contract asks for.  Reads go through `Writer::view()`, which replays the writer's
-///   uncommitted NAT entries, so they see it too.
+/// * [`WriteBack`](WriteMode::WriteBack) leaves the write in the log and commits on flush, on the last close,
+///   on shutdown, and whenever the session budget fills -- what NT's `FlushFileBuffers` contract asks for.
+///   Reads go through `Writer::view()`, which replays the writer's uncommitted NAT entries, so they see it too.
+///   **The default**: NT file systems are lazy writers, and a commit per write measured 0.8 MB/s on the
+///   benchmark, which makes the volume unusable rather than safe.
+/// * [`WriteThrough`](WriteMode::WriteThrough) commits on every write, so a read sees it at once.  Selected
+///   with `WriteBack=0` for a volume whose crash window must be zero wide.
 ///
 /// **`WriteBack` is selectable, and it is measured.**  It needs one writer for the mount's lifetime, and that is
 /// only safe when *every* mutating path shares it: a writer reads the checkpoint when it opens, so two live
@@ -39,13 +41,16 @@ use crate::serve::VolumeFacts;
 /// Two defects had to be fixed for that, and both were a write-back session reading state its own deferred writes
 /// had not published: `SetEndOfFile` deciding a file's current length from a fresh mount (which zero-filled every
 /// file), and the session's view resolving an inode to its *first* buffered NAT entry instead of its latest.
-/// Write-through remains the default because it is the safe one, not because write-back does not work.
+/// **Write-back is the default now**, because write-through's per-write checkpoint is a performance defect that
+/// the benchmark turned into a number (0.8 MB/s sequential write, and a 16 MB cached write that did not finish
+/// in thirteen minutes); `session_should_publish` bounds what a crash can lose, and a dropped volume still
+/// mounts and repairs itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WriteMode {
     /// Commit per write.
-    #[default]
     WriteThrough,
-    /// Leave writes in the log; commit on flush and shutdown.
+    /// Leave writes in the log; commit on flush, last close, shutdown, and when the session budget fills.
+    #[default]
     WriteBack,
 }
 

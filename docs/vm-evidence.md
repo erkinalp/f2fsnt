@@ -7960,3 +7960,16 @@ this install `system32/crtdll.dll` (16 bytes at 84,144); the previous install
 not shifted file data, and the sizes match exactly.  That is a write-path defect (a page reaching the
 volume with 16-byte holes), not the installer losing files; it needs the write path instrumented (count
 block writes whose source page differs from a re-read) before it can be named.
+
+**2026-11-20: write-back is the default, and the write path was measured.**  The benchmark's file-cache test
+could not finish because every write committed a checkpoint, so the policy is now write-back by default
+(`WriteBack=0` keeps the old behaviour), paging writes defer in write-back, and an extending write no longer
+commits (`SetEndOfFile` and the cached-write extension both deferred).  Gate: **TOTAL=510** (HOST=46 WINVOL=6
+CLI=41 NT=189), clippy clean, DRIVER IMAGE OK.  A/B on the 4 GB bench volume, same 1.5 MB `copy /y`, timed in
+the guest: **write-through 42.75 s (36 KB/s) vs write-back 19.26 s (79 KB/s)**.  A temporary duration probe
+(removed before the commit) showed **250-320 ms per 16 KB cached write with zero commit cost lines** -- the
+commits are batched -- and block I/O under 20 ms each.  The remaining bottleneck is amplification: a new unit
+test counts **20 block reads + 14 block writes for one 16 KB write**, and at the guest's millisecond-per-I/O
+that is the whole 250-300 ms.  Two earlier flaky-looking gate results were toolchain flakes, not regressions:
+one CLI test failed under the parallel gate and passes alone, and `rustc` segfaults below
+`RUST_MIN_STACK=134217728` when building test targets.

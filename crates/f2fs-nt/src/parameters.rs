@@ -1,20 +1,20 @@
 //! The registry parameters a mount reads once.
 //!
 //! There is exactly one today: **`WriteBack`**, under the service's `Parameters` key, which selects how writes
-//! become durable.  It defaults to write-through (0), so a driver that was never configured, or whose key
-//! could not be read, behaves exactly as it always has -- a missing parameter must not be a behaviour change,
-//! or a typo in the registry would look like one.
+//! become durable.  It defaults to write-back, which is what NT file systems do and what the benchmark needs:
+//! a commit per write measured 0.8 MB/s sequential and made a 16 MB cached write take longer than thirteen
+//! minutes.  `WriteBack=0` selects write-through for a volume whose crash window must be zero wide.
 //!
 //! # What is tested and what is not
 //!
-//! [`write_mode_from`] is pure and unit-tested: absent or unrecognised means write-through, 1 means write-back,
-//! and every other value means write-through rather than "maybe".
+//! [`write_mode_from`] is pure and unit-tested: absent or unrecognised means write-back, 0 means write-through,
+//! and 1 means write-back.
 //!
 //! [`read_dword`] is **not** exercised by any test in this tree: it calls `ZwOpenKey` and `ZwQueryValueKey`,
 //! which only exist inside a Windows kernel.  It is written to the documented shapes and compiled for every
-//! supported target, and it is on the list to be measured on a guest before anyone claims a volume honours the
-//! parameter.  If it is wrong, the mount takes the `Option::None` path and stays write-through, which is the
-//! safe direction for a defect to point.
+//! supported target, and it has been measured on a guest (`WriteBack REG_DWORD 0x1`, read back before the
+//! service started).  If it is wrong, the mount takes the `Option::None` path and writes back, which is the
+//! direction a missing parameter should point.
 
 #[cfg(any(windows, test))]
 use alloc::vec::Vec;
@@ -60,24 +60,22 @@ const WRITE_BACK_VALUE: &[u16] = &[
 
 /// The write mode a parameter value selects.
 ///
-/// **Absent means write-through.**  The alternative -- treating "no value" as write-back because write-back is
-/// what a configured driver picks -- would make the absence of configuration a durability change, and the
-/// failure would be silent: the volume would look configured and lose data between flush points.
-///
-/// Unrecognised values also mean write-through, for the same reason: only an explicit 1 selects write-back, so
-/// a typo cannot quietly enable the lossy mode.
+/// **Absent means write-back**, which is the default of every NT file system and the mode the driver is
+/// measured in.  `0` selects write-through, for a caller who wants the old commit-per-write behaviour; `1` and
+/// any unrecognised value select write-back, so a typo cannot silently cost the volume its performance while
+/// the safe, durable mode is one explicit value away.
 #[must_use]
 pub fn write_mode_from(value: Option<u32>) -> WriteMode {
     match value {
-        Some(1) => WriteMode::WriteBack,
-        _ => WriteMode::WriteThrough,
+        Some(0) => WriteMode::WriteThrough,
+        _ => WriteMode::WriteBack,
     }
 }
 
 /// The write mode this mount should use, read from the service's parameters.
 ///
 /// # Errors
-/// None: an unreadable key is `None`, which [`write_mode_from`] turns into write-through.
+/// None: an unreadable key is `None`, which [`write_mode_from`] turns into write-back.
 #[cfg(windows)]
 #[must_use]
 pub fn write_mode() -> WriteMode {
@@ -90,20 +88,21 @@ pub fn write_mode() -> WriteMode {
     // timing -- while the driver's own log is already captured on the guest's serial line.  A line per mount
     // is cheaper than an experiment per question.
     let line: &[u8] = match value {
+        Some(0) => &b"f2fs.sys: write mode=write-through (parameter=0)\0"[..],
         Some(1) => &b"f2fs.sys: write mode=write-back (parameter=1)\0"[..],
-        Some(_) => &b"f2fs.sys: write mode=write-through (parameter present, not 1)\0"[..],
-        None => &b"f2fs.sys: write mode=write-through (parameter absent or unreadable)\0"[..],
+        Some(_) => &b"f2fs.sys: write mode=write-back (parameter has an unrecognised value)\0"[..],
+        None => &b"f2fs.sys: write mode=write-back (parameter absent or unreadable)\0"[..],
     };
     // SAFETY: a NUL-terminated byte string with no format arguments.
     unsafe { ffi::DbgPrint(line.as_ptr().cast()) };
     mode
 }
 
-/// The write mode on a host without a registry: write-through, which is what an unconfigured driver does.
+/// The write mode on a host without a registry: write-back, which is what an unconfigured driver does.
 #[cfg(not(windows))]
 #[must_use]
 pub fn write_mode() -> WriteMode {
-    WriteMode::WriteThrough
+    WriteMode::WriteBack
 }
 
 /// Reads a `REG_DWORD` from a key, or `None` if anything about it is not exactly that.
@@ -179,17 +178,17 @@ fn utf16(name: &str) -> Vec<u16> {
 mod tests {
     use super::*;
 
-    /// Absent, zero and every unrecognised value mean write-through; only an explicit 1 opts in.
+    /// Absent and every unrecognised value mean write-back; only an explicit 0 selects write-through.
     #[test]
-    fn only_an_explicit_one_selects_write_back() {
-        assert_eq!(write_mode_from(None), WriteMode::WriteThrough);
+    fn only_an_explicit_zero_selects_write_through() {
+        assert_eq!(write_mode_from(None), WriteMode::WriteBack);
         assert_eq!(write_mode_from(Some(0)), WriteMode::WriteThrough);
         assert_eq!(write_mode_from(Some(1)), WriteMode::WriteBack);
         for other in [2, 7, 0xFFFF_FFFF] {
             assert_eq!(
                 write_mode_from(Some(other)),
-                WriteMode::WriteThrough,
-                "only 1 opts in, and {other} must not"
+                WriteMode::WriteBack,
+                "only 0 opts out, and {other} must not"
             );
         }
     }

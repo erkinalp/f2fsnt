@@ -95,3 +95,34 @@ The general-suite numbers above (0.8 MB/s sequential write, 3.2 MB/s read) there
 F2FS baseline, and the way to the article's table is: fix the write path (batch commits, do not purge on
 cached writes), then run `-only cc`, `-suite general`, `-suite storage` and `-suite smp` with `-t 1` and
 `-t 4` on the 4 GB volume.
+
+## The write path: write-back is now the default (2026-11-20)
+
+The benchmark's numbers were dominated by the commit-per-write policy, so the policy changed rather than the
+measurement:
+
+* **`WriteBack` defaults to on.**  `parameters.rs` selects write-back for an absent, unreadable or unrecognised
+  parameter and only an explicit `WriteBack=0` selects the old write-through.  The mount line says which mode
+  it took (`f2fs.sys: write mode=write-back (parameter absent or unreadable)`), which is how the guest run
+  below was verified.
+* **Paging writes defer in write-back.**  A paging write is the cache manager flushing a dirty page; forcing it
+  to commit made every cached write a checkpoint (the 16 MB file-cache test never finished).  A handle opened
+  `FILE_WRITE_THROUGH`, and a write-through volume, still commit before the request returns.
+* **Extensions defer.**  `SetEndOfFile` and the extending half of a cached write used to commit unconditionally
+  ("a shrink frees blocks and an extension allocates them"), which made every growing chunk a checkpoint.  The
+  session's size budget (1,024 blocks or 5 s) still bounds what a crash can lose, and flush, the last close and
+  shutdown publish the rest.
+
+Measured on the 4 GB `BENCH` volume, the same 1.5 MB file copied with `copy /y` and timed with `%TIME%`:
+
+| driver | elapsed | throughput |
+| --- | --- | --- |
+| write-through (previous default) | 42.75 s | 36 KB/s |
+| write-back (this change) | 19.26 s | 79 KB/s |
+
+A duration probe (temporary, removed before the commit) put the cost at **250-320 ms per 16 KB cached write**
+with **no commit lines at all** -- the commits are batched now -- and block I/O mostly below 20 ms each.  The
+remaining cost is the number of block operations per write: a new unit test
+(`one_16k_write_issues_a_bounded_number_of_block_operations`) counts **20 block reads and 14 block writes for
+one 16 KB write** (four data blocks), and on the guest each operation costs milliseconds.  That amplification,
+not the commit, is what the next change has to attack.

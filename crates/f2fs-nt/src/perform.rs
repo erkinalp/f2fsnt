@@ -1106,10 +1106,12 @@ pub fn read(
 /// and `tools/nt-offsets` measures both, so the accessors the read path uses read this one too; that
 /// is a measurement rather than an assumption about the DDK.
 ///
-/// The commit is part of the write.  A write that is not committed lives in the writer's buffers and
-/// would be invisible to the next mount -- and the driver mounts afresh per operation, deliberately,
-/// so an uncommitted write would simply vanish.  Every write therefore ends in `Writer::commit`, and
-/// the price is a checkpoint per write until there is a caching layer above this one.
+/// **The commit is the durability point, not a part of every write.**  A deferred write lives in the
+/// session's buffers and in the log, visible to this session's reads through [`with_view`] (it replays the
+/// writer's buffered NAT entries) and published by `Writer::commit` on flush, on the last close, on shutdown,
+/// or when the session budget fills -- the cache manager's own lazy-writer model.  `write_through` is the
+/// caller's promise (`FILE_WRITE_THROUGH`, or a write-through volume) that the write must be on the device
+/// before the request returns, and only that promise or a full session budget commits on this path.
 ///
 /// # Errors
 /// [`status::STATUS_NOT_IMPLEMENTED`] without a mount, and the mapped status of whatever the write
@@ -1230,12 +1232,16 @@ pub fn set_end_of_file(
         trace_num("eof: resized", ino);
         Ok(true)
     })?;
-    if changed {
-        // A shrink frees blocks and an extension allocates them; either has to be published before the
-        // request returns.  A request that changed nothing deliberately publishes nothing, so it cannot
-        // turn a caller's no-op into a flush of the session's deferred data.
-        commit_pending(state)?;
-    }
+    // **A resize is deferred with the data that caused it.**  In write-back, an extension's blocks and the
+    // inode's new size live in the session, the cache's section is already grown (`CcSetFileSizes`), and the
+    // next write -- the reason a file is extended -- is itself deferred; committing here made every extending
+    // chunk a checkpoint, which is the stall the benchmark measured (a 16 MB cached write that never
+    // finished).  What a crash before the next commit loses is the extension and the data in it, and the
+    // volume stays consistent: the old checkpoint still describes the old length and blocks.
+    //
+    // A write-through volume still commits here, because `with_writer` sees the mode; and a no-op resize
+    // deliberately publishes nothing, so a caller cannot turn it into a flush of the session's deferred data.
+    let _ = changed;
     Ok(())
 }
 
@@ -4298,12 +4304,13 @@ mod tests {
     }
 
     /// **`FILE_WRITE_THROUGH`'s promise**: a write that returns has been committed, so it survives a remount
-    /// with no flush in between.  This is the mode NT uses for metadata it cannot afford to lose, and it is
-    /// the default here.
+    /// with no flush in between.  This is the mode NT uses for metadata it cannot afford to lose.  It is no
+    /// longer the default -- write-back is, because commit-per-write measured 0.8 MB/s -- so the mode is set
+    /// explicitly here: the test is about the promise, not about what an unconfigured mount picks.
     #[test]
     fn a_write_through_write_survives_without_a_flush() {
         let (mut state, ino) = rw_volume_with_file();
-        assert_eq!(state.volume.write_mode, crate::context::WriteMode::WriteThrough, "the default");
+        state.volume.write_mode = crate::context::WriteMode::WriteThrough;
         write(&mut state, ino, 0, b"through", false).expect("write");
         // Deliberately no flush.
         let mount = state.volume.mount.as_ref().expect("mounted");
@@ -4320,7 +4327,11 @@ mod tests {
     #[test]
     fn a_write_back_write_is_visible_before_it_is_durable() {
         let (mut state, ino) = rw_volume_with_file();
-        state.volume.write_mode = crate::context::WriteMode::WriteBack;
+        assert_eq!(
+            state.volume.write_mode,
+            crate::context::WriteMode::WriteBack,
+            "write-back is the default an unconfigured mount gets"
+        );
         write(&mut state, ino, 0, b"pending", false).expect("write");
 
         // Visible before any commit: this read goes through `Writer::view()`, because a fresh mount cannot
@@ -4774,3 +4785,4 @@ mod tests {
         );
     }
 }
+

@@ -3818,6 +3818,61 @@ pub fn read_node(dev: &dyn BlockDevice, blkaddr: u32, nid: u32) -> Result<Node> 
 mod tests {
     use super::*;
 
+    /// **How many block operations one 16 KB write issues.**  The guest measured ~260 ms per cached write
+    /// with block I/O latency under 20 ms, so the count is the suspect; on the host it is pure CPU and the
+    /// same write is tens of microseconds, which leaves `operations x device latency` as the whole story.
+    #[test]
+    fn one_16k_write_issues_a_bounded_number_of_block_operations() {
+        use crate::IoError;
+        use core::cell::RefCell;
+
+        struct Counting {
+            inner: VecDevice,
+            reads: RefCell<u64>,
+            writes: RefCell<u64>,
+        }
+        impl BlockDevice for Counting {
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn read_block(&self, block: u64, buf: &mut [u8]) -> core::result::Result<(), IoError> {
+                *self.reads.borrow_mut() += 1;
+                self.inner.read_block(block, buf)
+            }
+            fn write_block(&self, block: u64, buf: &[u8]) -> core::result::Result<(), IoError> {
+                *self.writes.borrow_mut() += 1;
+                self.inner.write_block(block, buf)
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+            fn flush(&self) -> core::result::Result<(), IoError> {
+                Ok(())
+            }
+        }
+
+        let dev = alloc::rc::Rc::new(Counting {
+            inner: VecDevice::zeroed(1_048_576),
+            reads: RefCell::new(0),
+            writes: RefCell::new(0),
+        });
+        format(&*dev, &FormatOptions::default()).expect("format");
+        let mut writer = Writer::open(&*dev).expect("open");
+        let ino = writer.create_file(3, b"counted", b"").expect("create");
+        writer.commit().expect("commit");
+        let (r0, w0) = (*dev.reads.borrow(), *dev.writes.borrow());
+        let buf = alloc::vec![7u8; 16 * 1024];
+        writer.write_at(ino, 0, &buf).expect("write");
+        let (reads, writes) = (*dev.reads.borrow() - r0, *dev.writes.borrow() - w0);
+        // Four data blocks and their holders: a handful of metadata operations around them.  The assertion is
+        // a ceiling, not a target -- it is the number that multiplies a device's per-block latency.
+        assert!(
+            reads + writes <= 64,
+            "one 16 KiB write issued {reads} reads and {writes} writes"
+        );
+        std::println!("one 16 KiB write: {reads} block reads, {writes} block writes");
+    }
+
     /// The setter changes only what it was asked to, and never the file type.
     ///
     /// `i_mode` carries the type as well as the permissions, so a setter that replaced the whole field
