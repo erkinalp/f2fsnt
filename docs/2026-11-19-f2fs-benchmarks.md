@@ -126,3 +126,26 @@ remaining cost is the number of block operations per write: a new unit test
 (`one_16k_write_issues_a_bounded_number_of_block_operations`) counts **20 block reads and 14 block writes for
 one 16 KB write** (four data blocks), and on the guest each operation costs milliseconds.  That amplification,
 not the commit, is what the next change has to attack.
+
+## What the change did and did not buy (honest numbers)
+
+The commit batching is real: the temporary cost probe saw **no commit at all** inside a stream of cached writes
+(the session publishes on its 1,024-block / 5 s budget instead of per write).
+
+The end-to-end copy time, however, is dominated by something else and **varies with the volume's state**:
+
+| run | driver | volume state | 1.5 MB `copy /y` |
+| --- | --- | --- | --- |
+| 1 | write-through | after an interrupted benchmark | 42.75 s |
+| 2 | write-back | same volume, repaired | **19.26 s** |
+| 3 | write-back + summary cache | freshly assembled medium, same volume | 42.3 s |
+| 4 | write-back + summary cache | same, repeated | 42.8 s |
+
+Run 2 stands out and did not reproduce, so **the 2.2x is not a claim**: the honest statement is that batching
+removed the per-write checkpoint (measured as absent from the cost probe) while the copy time stayed in the
+19-43 s range depending on how many dirty segments the allocator found.  The block-operation count is what the
+numbers track: **34 operations per 16 KiB write** before the summary cache, **27** after (host-counted), and the
+guest charges milliseconds per operation.
+
+The next lever is therefore the operation count itself, not the commit policy: the remaining dump shows the
+session re-reading the checkpoint/NAT area and the inode's node block on the path of every write.
