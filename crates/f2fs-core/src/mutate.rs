@@ -3076,8 +3076,23 @@ impl<'d> Writer<'d> {
                 return Ok(crate::fs::Inode { ino, node, i, layout });
             }
         }
-        let fs = crate::fs::F2fs::mount(self.dev)?;
-        fs.inode(ino)
+        // **No mount.**  `F2fs::mount` reads the superblock, both checkpoint packs, the SIT and the NAT --
+        // ten block reads measured -- and this fallback sits on the path of *every* write, so a 16 KiB write
+        // paid them again each time.  The session already holds those four structures; the NAT read is the
+        // only I/O this needs, and the NAT caches the block it came from.
+        let entry = self.nat.entry(self.dev, &self.geo, &self.ck, ino)?;
+        if entry.block_addr == NULL_ADDR || entry.block_addr == 0 {
+            return Err(Error::NotFound);
+        }
+        let mut bytes = alloc::vec![0u8; BLK_SIZE];
+        self.dev
+            .read_block(u64::from(entry.block_addr), &mut bytes)
+            .map_err(Error::Io)?;
+        let node = crate::node::Node::from_bytes(ino, entry.block_addr, bytes);
+        node.check(crate::node::NodeType::Inode)?;
+        let i = node.inode()?;
+        let layout = InodeLayout::new(&i, self.geo.feature)?;
+        Ok(crate::fs::Inode { ino, node, i, layout })
     }
 
     /// The level-0 data block address of `inode`'s block `n`.
@@ -3326,17 +3341,31 @@ impl<'d> Writer<'d> {
     /// compares the two, so a node move has to carry its data blocks' summaries
     /// with it.  Only the version byte changes, so the rest of the entry -- and of
     /// the block -- is left alone.
-    fn set_ssa_version(&self, blkaddr: u32, version: u8) -> Result<()> {
+    fn set_ssa_version(&mut self, blkaddr: u32, version: u8) -> Result<()> {
         let segno = self.geo.segno_of(blkaddr);
         let blkoff = (blkaddr % self.geo.blocks_per_seg) as usize;
         let addr = crate::ssa::summary_addr(&self.geo, segno)
             .ok_or(Error::Corrupt(FsError::InconsistentSummary))?;
-        let mut block = self.read_block(addr)?;
+        // **The same cache `write_ssa_entry` uses, and for a bigger reason.**  Rewriting an inode bumps the
+        // inode's NAT version, and every one of its data blocks carries that version in its summary entry --
+        // so this runs once per block the file holds.  Reading and rewriting the block per entry made an
+        // inode rewrite cost O(file size) in *I/O*, which made every write to a growing file quadratic: the
+        // guest's 16 MB writes never finished.  Patching the cached copy is the same bytes with one read per
+        // segment.
+        let mut block = match self.summary_cache.take() {
+            Some((cached, bytes)) if cached == u64::from(addr) => bytes,
+            Some((previous, bytes)) => {
+                self.dev.write_block(previous, &bytes).map_err(Error::Io)?;
+                self.read_block(addr)?
+            }
+            None => self.read_block(addr)?,
+        };
         let off = blkoff * F2fsSummary::SIZE + 4;
         if off < block.len() {
             block[off] = version;
         }
-        self.dev.write_block(u64::from(addr), &block).map_err(Error::Io)
+        self.summary_cache = Some((u64::from(addr), block));
+        Ok(())
     }
 
     /// Writes one SSA entry, leaving the rest of the summary block alone.
