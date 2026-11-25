@@ -176,3 +176,19 @@ Host-measured block operations for one 16 KiB write (four data blocks):
 `write 3` in the last row is the first *re-write* of existing blocks (it has to read the old blocks), which is
 why it differs.  The benchmark's numbers still have to be taken on the guest with this build; what is settled
 is that the write path no longer does per-write mounting or per-block summary rewriting.
+
+## After the fix, on the guest
+
+Same measurement as before (1.5 MB `copy /y` from the tool disk to the F2FS bench volume, `%TIME%`):
+
+| driver | elapsed | per 16 KiB write |
+| --- | --- | --- |
+| write-through, no caches (86a1c04's predecessor) | 42.75 s | ~445 ms |
+| write-back + batched commits | 19.26 s / 42.3 s (state-dependent) | -- |
+| write-back + summary cache + de-mounted read_inode + batched SSA versions | **32.95 s** | ~343 ms |
+
+The operation count fell 34 -> 11 per write (host-counted), but the guest's time only fell to 33 s: at that point
+the **per-block I/O latency** is the wall.  The temporary probe measured block reads and writes at 20-45 ms each
+in this VM (ReactOS's IDE stack), so 11 operations cost about what 34 cheaper ones used to.  The next lever is
+therefore the device stack's per-request cost, not the filesystem's operation count -- and the benchmark table
+should be taken once that is understood, because a filesystem cannot be measured faster than the disk under it.
