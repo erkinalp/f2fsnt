@@ -149,3 +149,30 @@ guest charges milliseconds per operation.
 
 The next lever is therefore the operation count itself, not the commit policy: the remaining dump shows the
 session re-reading the checkpoint/NAT area and the inode's node block on the path of every write.
+
+## The quadratic write cost, found and removed (e19f3e9)
+
+The per-write operation count is not constant: it grew with the file.  Two causes, both in `f2fs-core`:
+
+1. **`Writer::read_inode` mounted the volume when the inode was not in the session's NAT buffer.**  A full
+   `F2fs::mount` reads the superblock, both checkpoint packs, the SIT and the NAT -- **ten block reads
+   measured** -- and every `write_at` starts with `read_inode`, so every write paid them.  It now resolves the
+   inode through the session's own NAT (which caches its block) and reads only the node: **2 ops**.
+2. **`rewrite_inode` patched the SSA version of every data block the file holds, one `set_ssa_version` per
+   block**, and each of those read and rewrote the summary block.  An inode rewrite was therefore
+   O(file size) in I/O, which made writing a growing file quadratic -- the reason a 16 MB copied file never
+   finished.  The patch now goes through the same cached summary block (one read per segment), so the walk
+   costs no block I/O.
+
+Host-measured block operations for one 16 KiB write (four data blocks):
+
+| change | read_inode | write 1 | write 2 | write 3 |
+| --- | --- | --- | --- | --- |
+| before (34 ops / write) | 10 | 27 | 26 | 34 |
+| summary block cached | 10 | 27 | 26 | 34 |
+| read_inode de-mounted | 2 | 17 | 26 | 34 |
+| SSA versions batched | 2 | **11** | **10** | 10 |
+
+`write 3` in the last row is the first *re-write* of existing blocks (it has to read the old blocks), which is
+why it differs.  The benchmark's numbers still have to be taken on the guest with this build; what is settled
+is that the write path no longer does per-write mounting or per-block summary rewriting.
