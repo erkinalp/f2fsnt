@@ -211,3 +211,40 @@ For comparison, the article's Windows 11 column for these rows is 7.2K MB/s, 11.
 cache -- is where F2FS is ahead (909K vs 701K pages/s); every row that goes through the device is where the
 per-block I/O latency shows.  That is the shape the writer was after: the filesystem's own work is no longer
 the bottleneck, and the table can now be produced.
+
+## The general suite, measured (2026-11-25)
+
+`mmccbench -dir c:\bench -suite general -t 1` now completes too (before the write-path fix this suite was the
+one that was stopped after forty minutes at `gen_map_seq_read`).  Same F2FS bench volume, 1 vCPU, 1 GiB:
+
+```
+MMCC_SUITE general
+MMCC_DIR c:ench\ fs=F2FS
+gen_alloc_fill_free  threads=1    3983.5 MB/s
+gen_file_seq_write   threads=1       7.0 MB/s   (n=3 min=6.9 max=7.0)
+gen_file_seq_read    threads=1       3.2 MB/s   (n=3 min=3.1 max=3.2)
+gen_file_rand_read   threads=1     450.8 ops/s  (n=3 min=445.8 max=454.1)
+gen_map_seq_read     threads=1 1436493.8 pages/s
+gen_map_rand_write   threads=1      29.2 pages/s
+gen_small_files      threads=1       6.5 ops/s
+gen_file_copy        threads=1       2.1 MB/s
+gen_process_spawn    threads=1  ERROR 31
+MMCC_VERIFY ok
+```
+
+The row that matters for the change is **`gen_file_seq_write`: 7.0 MB/s, against 0.8 MB/s in the first
+(write-through) run of the same suite -- 8.75x.**  That is the write path going from commit-per-write and a
+per-write mount to a batched session, with the operation count per 16 KiB write cut from 34 to 11.
+
+`gen_process_spawn` failed with `ERROR 31`; the tool spawns *its own* executable (which lives on the tool disk,
+`D:`), with the working directory on the F2FS volume.  That is a Win32 process-creation row, not a filesystem
+row, and it is recorded as observed rather than explained.
+
+### The crash path, exercised by accident
+
+The guest was stopped with a host-side `quit` after the runs, which is a crash from the guest's point of view.
+`f2fsnt check` then reported `the tree reaches 14 inodes, the checkpoint claims 351`, and `repair` reconciled
+both counters (`valid_blocks 183356 -> 2250`, 482 segments freed); the volume then checked clean.  The 351 is
+the session's orphan list -- the benchmark deletes its files, and a write-back session that dies before its
+commit leaves the checkpoint counting them.  The repair path handles it, which is what it exists for; a clean
+shutdown does not produce it (the gate's fsck-differential covers that).
