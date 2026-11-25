@@ -7973,3 +7973,20 @@ test counts **20 block reads + 14 block writes for one 16 KB write**, and at the
 that is the whole 250-300 ms.  Two earlier flaky-looking gate results were toolchain flakes, not regressions:
 one CLI test failed under the parallel gate and passes alone, and `rustc` segfaults below
 `RUST_MIN_STACK=134217728` when building test targets.
+
+**2026-11-25: the write path (write-back by default, no per-write mount, no per-block summary rewrite).**  The
+benchmark's file-cache and general suites could not finish because every write committed a checkpoint and every
+write re-read the volume; both are gone.  `WriteBack` is the default (`WriteBack=0` opts out), paging and
+extending writes defer, `Writer::read_inode` reads the inode through the session's NAT instead of mounting the
+volume (10 block reads -> 2), and the SSA entry patches for an inode rewrite go through the cached summary
+block instead of one read-rewrite per data block.  Block operations per 16 KiB write, host-counted: 34 -> 11.
+Gate: **TOTAL=510** (HOST=46 WINVOL=6 CLI=41 NT=189), clippy clean, DRIVER IMAGE OK.  Guest, 1 vCPU / 1 GiB,
+4 GiB F2FS bench volume: `mmccbench -only cc -t 1` completes (it never did before) with `cc_write_cached 2.0
+MB/s`, `cc_read_hot 4.1 MB/s`, `cc_read_random_hot 538.5 ops/s`, `cc_mapped_read 909,684.7 pages/s`;
+`-suite general -t 1` completes with **`gen_file_seq_write 7.0 MB/s` against 0.8 MB/s before the fix** (8.75x),
+`gen_file_seq_read 3.2 MB/s`, `gen_map_seq_read 1,436,493.8 pages/s`; `gen_process_spawn` returns `ERROR 31`
+(a Win32 process-creation row, recorded as observed).  The 1.5 MB copy fell 42.75 s -> 32.95 s; what is left is
+the per-block I/O latency of this VM's IDE stack (20-45 ms measured), not the filesystem's operation count.
+Flake seen once: the C boot-stage reader failed one byte of `oracle/img/f2fs-base.img` inside the gate, passed
+three times standalone and in two other gate runs; the fixture image is fixed and the probe is deterministic, so
+that is a probe-side flake to chase separately.
