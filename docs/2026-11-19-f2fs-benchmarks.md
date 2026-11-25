@@ -192,3 +192,22 @@ the **per-block I/O latency** is the wall.  The temporary probe measured block r
 in this VM (ReactOS's IDE stack), so 11 operations cost about what 34 cheaper ones used to.  The next lever is
 therefore the device stack's per-request cost, not the filesystem's operation count -- and the benchmark table
 should be taken once that is understood, because a filesystem cannot be measured faster than the disk under it.
+
+## The file-cache suite, finally measured (2026-11-25)
+
+`mmccbench -dir c:\bench -only cc -t 1` on the fixed driver (4 GiB F2FS bench volume, 1 vCPU, 1 GiB RAM VM).
+Before the fix this run **never finished** (thirteen minutes and no row); now it completes in about five.
+
+```
+MMCC_DIR c:ench\ fs=F2FS
+cc_write_cached     threads=1     2.0 MB/s       (n=3 min=2.0 max=2.0)
+cc_read_hot         threads=1     4.1 MB/s       (n=3 min=4.1 max=4.1)
+cc_read_random_hot  threads=1   538.5 ops/s      (n=3 min=518.1 max=540.7)
+cc_mapped_read      threads=1  909,684.7 pages/s (n=3 min=907,443.0 max=912,932.2)
+```
+
+For comparison, the article's Windows 11 column for these rows is 7.2K MB/s, 11.7K MB/s, 253.1K ops/s and
+701.5K pages/s.  The one row that does **not** touch the disk -- a mapped read, served entirely from the page
+cache -- is where F2FS is ahead (909K vs 701K pages/s); every row that goes through the device is where the
+per-block I/O latency shows.  That is the shape the writer was after: the filesystem's own work is no longer
+the bottleneck, and the table can now be produced.
