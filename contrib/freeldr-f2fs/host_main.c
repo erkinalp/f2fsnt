@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * A host harness for the boot-stage reader: the same code, given a plain file instead of a
  * FreeLoader device, cross-checked against the Rust oracle (`f2fsnt`, built from crates/).
