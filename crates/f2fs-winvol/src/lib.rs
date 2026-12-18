@@ -343,43 +343,6 @@ pub fn probe_write_sector(_device: &str, _offset: u64, _payload: &[u8]) -> i32 {
 }
 
 
-/// The volume size the caller knows, when the platform will not answer for it.
-///
-/// ReactOS's disk driver does not implement `IOCTL_DISK_GET_LENGTH_INFO` for a volume or partition, and the
-/// setup already holds the exact sector count of the partition it is formatting.  Rather than re-deriving it
-/// through an IOCTL that does not answer, the setup publishes it in the environment it shares with this DLL
-/// (`F2FS_VOLUME_SECTORS`), and the formatter uses it when the device itself cannot say.
-#[must_use]
-#[cfg(windows)]
-pub fn length_hint() -> Option<u64> {
-    // Asked through the Win32 API, not `std::env::var`: the Rust runtime caches the environment at startup, so a
-    // value the setup publishes just before the call would be invisible to the cached lookup.  (Measured: the
-    // hint did nothing until this was changed.)
-    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
-    let mut buffer = [0u16; 32];
-    // SAFETY: the name is a NUL-terminated wide string literal and the buffer is a live local of the size passed.
-    let len = unsafe {
-        GetEnvironmentVariableW(
-            windows_sys::core::w!("F2FS_VOLUME_SECTORS"),
-            buffer.as_mut_ptr(),
-            buffer.len() as u32,
-        )
-    };
-    if len == 0 || len as usize >= buffer.len() {
-        return None;
-    }
-    let text = String::from_utf16_lossy(&buffer[..len as usize]);
-    let sectors: u64 = text.trim().parse().ok()?;
-    if sectors == 0 { None } else { Some(sectors * 512) }
-}
-
-/// No environment to ask on this platform.
-#[must_use]
-#[cfg(not(windows))]
-pub fn length_hint() -> Option<u64> {
-    None
-}
-
 /// A volume or partition opened through the NT object manager, with positioned reads and writes.
 ///
 /// `std::fs::File` is the wrong tool for these: a volume reports a size of zero through the file APIs, and the

@@ -114,6 +114,7 @@ pub unsafe extern "system" fn FormatEx(
         cluster_size,
         // `Format`/`FormatEx` take an FMIFS_MEDIA_FLAG, not an NT MEDIA_TYPE (fmifs.h:153).
         Some(MediaParam::FmifsFlag(media_flag)),
+        None,
         &cb,
     );
     if !cb.stopped() {
@@ -236,6 +237,79 @@ pub unsafe extern "system" fn provider_format(
     label: *const UnicodeString,
     cluster_size: Ulong,
 ) -> Boolean {
+    // SAFETY: forwarded unchanged from the caller's contract.
+    unsafe {
+        provider_format_with_size(
+            drive_root,
+            callback,
+            quick_format,
+            backward_compatible,
+            media_type,
+            label,
+            cluster_size,
+            0,
+        )
+    }
+}
+
+/// `FormatEx` — the provider ABI with the volume size as a real eighth parameter.
+///
+/// ```text
+/// BOOLEAN NTAPI (*PULIB_FORMAT_EX)(PUNICODE_STRING DriveRoot, PFMIFSCALLBACK Callback,
+///                                  BOOLEAN QuickFormat, BOOLEAN BackwardCompatible,
+///                                  MEDIA_TYPE MediaType, PUNICODE_STRING Label,
+///                                  ULONG ClusterSize, ULONGLONG VolumeSectors);
+/// ```
+///
+/// `VolumeSectors` is the target's size in 512-byte sectors, or 0 when the caller cannot say
+/// (then the provider asks the device, which some platforms cannot answer for a volume).  The
+/// classic 7-parameter `Format` stays as it is for fmifs callers.
+///
+/// # Safety
+/// As [`provider_format`].
+#[allow(non_snake_case)]
+#[export_name = "FormatEx"]
+pub unsafe extern "system" fn provider_format_ex(
+    drive_root: *const UnicodeString,
+    callback: Option<PfmifsCallback>,
+    quick_format: Boolean,
+    backward_compatible: Boolean,
+    media_type: MediaType,
+    label: *const UnicodeString,
+    cluster_size: Ulong,
+    volume_sectors: u64,
+) -> Boolean {
+    // SAFETY: forwarded unchanged from the caller's contract.
+    unsafe {
+        provider_format_with_size(
+            drive_root,
+            callback,
+            quick_format,
+            backward_compatible,
+            media_type,
+            label,
+            cluster_size,
+            volume_sectors,
+        )
+    }
+}
+
+/// The one body behind `Format` and `FormatEx`.
+///
+/// # Safety
+/// `drive_root`/`label` must be null or point at valid `UNICODE_STRING`s; `callback` a
+/// `PFMIFSCALLBACK` or null.
+#[allow(non_snake_case)]
+unsafe fn provider_format_with_size(
+    drive_root: *const UnicodeString,
+    callback: Option<PfmifsCallback>,
+    quick_format: Boolean,
+    backward_compatible: Boolean,
+    media_type: MediaType,
+    label: *const UnicodeString,
+    cluster_size: Ulong,
+    volume_sectors: u64,
+) -> Boolean {
     let cb = Callback::new(callback);
     // SAFETY: the caller's `UNICODE_STRING`s are read through their own `Length`, never as
     // NUL-terminated strings, and a null pointer is handled.
@@ -253,6 +327,11 @@ pub unsafe extern "system" fn provider_format(
              varies",
         );
     }
+    let length_hint = if volume_sectors == 0 {
+        None
+    } else {
+        Some(volume_sectors.saturating_mul(512))
+    };
     let outcome = run_format(
         target,
         Some(String::from("F2FS")),
@@ -261,6 +340,7 @@ pub unsafe extern "system" fn provider_format(
         cluster_size,
         // This shape's parameter really is a MEDIA_TYPE (fmifs.h:238), a different enum.
         Some(MediaParam::NtMediaType(media_type)),
+        length_hint,
         &cb,
     );
     outcome.success as Boolean

@@ -48,6 +48,7 @@ pub fn run_format(
     quick: bool,
     cluster_size: u32,
     media: Option<MediaParam>,
+    length_hint: Option<u64>,
     cb: &Callback,
 ) -> FormatOutcome {
     // 1. The file-system name.  `fmifs.dll` passes the name the caller chose (`format.com`'s
@@ -135,7 +136,7 @@ pub fn run_format(
     if cb.stopped() {
         return FormatOutcome { status: 2, success: false };
     }
-    let dev = match FileDevice::open(&path, true) {
+    let dev = match FileDevice::open_with_hint(&path, true, length_hint) {
         Ok(dev) => dev,
         Err(e) => {
             cb.output(&format!("format: cannot open {path}: {e}. Nothing written"));

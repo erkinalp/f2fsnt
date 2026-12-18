@@ -76,7 +76,7 @@ pub struct FileDevice {
 
 /// Opens a `\\Device\\...` target as an NT device; `None` when the path is not one.
 #[cfg(windows)]
-fn open_nt_target(path: &Path, writable: bool) -> Option<Result<FileDevice>> {
+fn open_nt_target(path: &Path, writable: bool, length_hint: Option<u64>) -> Option<Result<FileDevice>> {
     let text = path.to_str()?;
     if !text.starts_with(r"\Device\") {
         return None;
@@ -85,7 +85,7 @@ fn open_nt_target(path: &Path, writable: bool) -> Option<Result<FileDevice>> {
         Some(device) => device,
         None => return Some(Err(Error::unsupported("the device could not be opened"))),
     };
-    let len = f2fs_winvol::length_hint()
+    let len = length_hint
         .or_else(|| device.length())
         .unwrap_or(0);
     if len < BLK_SIZE as u64 {
@@ -120,6 +120,18 @@ impl FileDevice {
     /// Returns [`Error::Io`] if the file cannot be opened or its size cannot be
     /// determined.
     pub fn open(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
+        Self::open_with_hint(path, writable, None)
+    }
+
+    /// Opens an image or device when the caller already knows its byte length.
+    ///
+    /// `length_hint` is used for a volume or partition the platform cannot size;
+    /// `None` lets the device answer for itself.
+    pub fn open_with_hint(
+        path: impl AsRef<Path>,
+        writable: bool,
+        length_hint: Option<u64>,
+    ) -> Result<Self> {
         // Two kinds of target, two ways in:
         //
         // * an **image file** is opened with `OpenOptions` and read with `read_at`/`write_at`;
@@ -132,7 +144,7 @@ impl FileDevice {
         //   never reached its write.
         let requested = path.as_ref();
         #[cfg(windows)]
-        if let Some(opened) = open_nt_target(requested, writable) {
+        if let Some(opened) = open_nt_target(requested, writable, length_hint) {
             return opened;
         }
 
